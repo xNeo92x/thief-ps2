@@ -2,6 +2,9 @@
 #include <limits>
 
 #include "ibmapper.h"
+#ifdef DARK_PLATFORM_PS2
+extern "C" FILE *PlatformCachedFopen(const char *path, const char *mode);
+#endif
 #include <kbcook.h>
 #include <ibvarman.h>
 #include <gamepad.h>
@@ -790,7 +793,11 @@ char* cIBInputMapper::GetControlFromCmdNext(char* pszCtrlBuf)
 
 const char* cIBInputMapper::SaveBnd(const char* filename, char* header)
 {
+#ifdef DARK_PLATFORM_PS2
+	auto* fp = PlatformCachedFopen(filename, "wt");
+#else
 	auto* fp = fopen(filename, "wt");
+#endif
 	if (!fp)
 		return "Error opening file";
 

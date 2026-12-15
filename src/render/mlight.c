@@ -92,8 +92,17 @@ void ml_multi_compute_lights_in_object_space(void)
 }
 
 #define A_FLT_ENTRY(array,index,step) (*(float *)(((uchar *)array)+(step)*(index)))
+#ifdef DARK_PLATFORM_PS2
+// Normals and point indices live in packed model data (odd strides), so read
+// them with unaligned-safe accesses on the EE.
+typedef ulong __attribute__((aligned(1), may_alias)) ml_ulong_u;
+typedef ushort __attribute__((aligned(1), may_alias)) ml_ushort_u;
+#define A_ULONG_ENTRY(array,index,step) (*(const ml_ulong_u *)(((uchar *)array)+(step)*(index)))
+#define A_USHORT_ENTRY(array,index,step) (*(const ml_ushort_u *)(((uchar *)array)+(step)*(index)))
+#else
 #define A_ULONG_ENTRY(array,index,step) (*(ulong *)(((uchar *)array)+(step)*(index)))
 #define A_USHORT_ENTRY(array,index,step) (*(ushort *)(((uchar *)array)+(step)*(index)))
+#endif
 
 #define A_FLT_PTR(array,index,step) ((float *)(((uchar *)array)+(step)*(index)))
 

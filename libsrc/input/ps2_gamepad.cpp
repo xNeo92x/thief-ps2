@@ -17,7 +17,11 @@ const int kPorts = 2;
 // libpad requires a 64-byte aligned DMA area per port.
 char g_padArea[kPorts][256] __attribute__((aligned(64)));
 bool g_open[kPorts];
-bool g_configured[kPorts];
+// Pad setup is a small state machine advanced by Ps2Poll, one libpad command
+// per stable state. Every command puts the port into PAD_STATE_EXECCMD for a
+// few frames; that is not a disconnect.
+enum eCfg { kCfgIdle, kCfgWaitMode, kCfgWaitAct, kCfgReady };
+eCfg g_cfg[kPorts];
 unsigned g_packet[kPorts];
 char g_actAlign[6] = { 0, 1, (char)0xff, (char)0xff, (char)0xff, (char)0xff };
 
@@ -29,17 +33,31 @@ int Axis(unsigned char value, bool invert)
    return invert ? -v - 1 : v;
 }
 
-void Configure(int port)
+// Returns true when the port may be read this frame.
+bool AdvanceConfig(int port)
 {
-   // Force analog (DualShock) mode and lock it so the Analog button cannot
-   // drop the pad back to digital mid-game; enable both rumble motors.
-   if (padInfoMode(port, 0, PAD_MODECURID, 0) == 0)
-      return;   // controller still identifying
-   padSetMainMode(port, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
-   while (padGetState(port, 0) != PAD_STATE_STABLE &&
-          padGetState(port, 0) != PAD_STATE_FINDCTP1) {}
-   padSetActAlign(port, 0, g_actAlign);
-   g_configured[port] = true;
+   switch (g_cfg[port])
+   {
+   case kCfgIdle:
+      // Force analog (DualShock) mode and lock it so the Analog button cannot
+      // drop the pad back to digital mid-game. A pad without modes (digital)
+      // reports 0 here and is read as it is.
+      if (padInfoMode(port, 0, PAD_MODECURID, 0) == 0)
+         return true;
+      padSetMainMode(port, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
+      g_cfg[port] = kCfgWaitMode;
+      return false;
+   case kCfgWaitMode:
+      padSetActAlign(port, 0, g_actAlign);   // enable both rumble motors
+      g_cfg[port] = kCfgWaitAct;
+      return false;
+   case kCfgWaitAct:
+      g_cfg[port] = kCfgReady;
+      return true;
+   case kCfgReady:
+      return true;
+   }
+   return true;
 }
 
 int Ps2Init()
@@ -63,13 +81,15 @@ int Ps2Poll(unsigned index, sGamepadRawState *raw)
    if (index >= (unsigned)kPorts || !g_open[index])
       return 0;
    const int state = padGetState(index, 0);
-   if (state != PAD_STATE_STABLE && state != PAD_STATE_FINDCTP1)
+   if (state == PAD_STATE_DISCONN || state == PAD_STATE_ERROR)
    {
-      g_configured[index] = false;
+      g_cfg[index] = kCfgIdle;   // set the next controller up again
       return 0;
    }
-   if (!g_configured[index])
-      Configure(index);
+   if (state != PAD_STATE_STABLE && state != PAD_STATE_FINDCTP1)
+      return 0;                  // identifying, or a command still running
+   if (!AdvanceConfig(index))
+      return 0;
 
    struct padButtonStatus status;
    if (padRead(index, 0, &status) == 0)
@@ -110,7 +130,7 @@ int Ps2Poll(unsigned index, sGamepadRawState *raw)
 
 void Ps2Rumble(unsigned index, float low, float high)
 {
-   if (index >= (unsigned)kPorts || !g_configured[index])
+   if (index >= (unsigned)kPorts || g_cfg[index] != kCfgReady)
       return;
    // Motor 0 (small) is on/off; motor 1 (large) takes 0..255.
    char act[6] = { (char)(high > 0.5f ? 1 : 0),

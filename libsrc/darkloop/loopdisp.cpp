@@ -69,6 +69,12 @@ const char* LGAPI LoopGetMessageName(eLoopMessage message)
 	return ppszLoopMessageNames[iMessage];
 }
 
+#ifdef DARK_PLATFORM_PS2
+extern "C" volatile const char* g_ps2Where;
+extern "C" void Ps2ZoneAdd(const char* name, unsigned cycles);
+static inline unsigned Ps2Cycles() { unsigned c; __asm__ volatile("mfc0 %0, $9" : "=r"(c)); return c; }
+#endif
+
 eLoopMessageResult LoopProfileSend(ILoopClient* pClient, eLoopMessage message, tLoopMessageData hData)
 {
 	return pClient->ReceiveMessage(message, hData);
@@ -204,13 +210,22 @@ HRESULT cLoopDispatch::SendMessage(eLoopMessage message, tLoopMessageData hData,
 			reinterpret_cast<sClientInfo*>(targetList[idx]->pData)->timer.Start();
 
 		eLoopMessageResult clientResult{};
+#ifdef DARK_PLATFORM_PS2
+		g_ps2Where = pszClient;   // TEMP watchdog (src/entry/ps2_watchdog.c)
+#endif
 		{
 			ZoneScopedN("Loop client");
 			ZoneName(pszClient, std::strlen(pszClient));
+#ifdef DARK_PLATFORM_PS2
+			const unsigned ps2T0 = Ps2Cycles();
+#endif
 			if (m_ProfileSet & message)
 				clientResult = LoopProfileSend(pClient, message, hData);
 			else
 				clientResult = pClient->ReceiveMessage(message, hData);
+#ifdef DARK_PLATFORM_PS2
+			Ps2ZoneAdd(pszClient, Ps2Cycles() - ps2T0);
+#endif
 		}
 
 		if (fLoopTimeThisMsg)

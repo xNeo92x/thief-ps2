@@ -82,6 +82,7 @@ enum eFlags
 }; 
 
 
+
 class cObjectivesBase: public cDarkPanel
 {
 public:
@@ -843,6 +844,9 @@ public:
          {
             mpDialImages[i][j] = NULL;
             mDialPaletteSlots[i][j] = -1;
+#ifdef DARK_PLATFORM_PS2
+            mpDialCrops[i][j] = NULL;
+#endif
          }
    }
 
@@ -1063,6 +1067,33 @@ protected:
    ITagFile* mpMissionFile; 
    IDataSource* mpDialImages[kNumDials][kNumDialImages]; 
    int mDialPaletteSlots[kNumDials][kNumDialImages];
+#ifdef DARK_PLATFORM_PS2
+   // The dial frames are full 640x480 images (300 KB each, 12 MB for all
+   // 40) of which only the dial's rectangle is drawn. The PS2 keeps just
+   // that part of each frame and drops the full image.
+   grs_bitmap* mpDialCrops[kNumDials][kNumDialImages];
+
+   static grs_bitmap* CropDialFrame(const grs_bitmap* bm, const Rect& area)
+   {
+      const int bpp = bm->type == BMT_FLAT8 ? 1 : bm->type == BMT_FLAT16 ? 2 : 0;
+      if (!bpp || !bm->bits)
+         return NULL;
+      const int w = RectWidth(&area) < bm->w ? RectWidth(&area) : bm->w;
+      const int h = RectHeight(&area) < bm->h ? RectHeight(&area) : bm->h;
+      if (w <= 0 || h <= 0)
+         return NULL;
+      const int row = w * bpp;
+      grs_bitmap* crop = (grs_bitmap*)Malloc(sizeof(grs_bitmap) + row * h);
+      if (!crop)
+         return NULL;
+      uchar* bits = (uchar*)&crop[1];
+      for (int y = 0; y < h; ++y)
+         memcpy(bits + y * row, bm->bits + y * bm->row, row);
+      gr_init_bitmap(crop, bits, bm->type, bm->flags, w, h);
+      crop->align = bm->align;   // palette slot
+      return crop;
+   }
+#endif
 
    int mState; 
    uint64_t mFileTotal;
@@ -1121,10 +1152,19 @@ protected:
                      palRes->Release();
                   }
                }
+#ifdef DARK_PLATFORM_PS2
+               if (bm)
+                  mpDialCrops[i][j] = CropDialFrame(bm, mRects[kFirstDial + i]);
+#endif
                if (bm)
                   imageRes->Unlock();
                imageRes->Release();
             }
+#ifdef DARK_PLATFORM_PS2
+            // Keep the crop only; the full frame may now leave the cache.
+            if (mpDialCrops[i][j])
+               SafeRelease(mpDialImages[i][j]);
+#endif
          }
        if (missingDialImages)
        {
@@ -1155,6 +1195,13 @@ protected:
          for(int j = 0; j < kNumDialImages; j++)
          {
             SafeRelease(mpDialImages[i][j]); 
+#ifdef DARK_PLATFORM_PS2
+            if (mpDialCrops[i][j])
+            {
+               Free(mpDialCrops[i][j]);
+               mpDialCrops[i][j] = NULL;
+            }
+#endif
             if (mDialPaletteSlots[i][j] > 0)
                palmgr_release_slot(mDialPaletteSlots[i][j]);
             mDialPaletteSlots[i][j] = -1;
@@ -1173,6 +1220,17 @@ protected:
          image = kNumDialImages - 1; 
       Rect& area = mRects[dial]; 
       IDataSource* img = mpDialImages[dial-kFirstDial][image]; 
+#ifdef DARK_PLATFORM_PS2
+      if (grs_bitmap* crop = mpDialCrops[dial-kFirstDial][image])
+      {
+         GUIcompose cc;
+         GUIsetup(&cc,&area,(GUIcomposeFlags)ComposeFlagRead,GUI_CANV_ANY);
+         gr_bitmap(crop,0,0);
+         GUIdone(&cc);
+         ScrnForceUpdateRect(&area);
+         return;
+      }
+#endif
 
       // Missing UI art is an error state, but it must not terminate mission
       // loading. InitUI reports the incomplete set once; leave the already
@@ -1187,8 +1245,11 @@ protected:
       GUIsetup(&c,&area,(GUIcomposeFlags)compose_flags,GUI_CANV_ANY); 
 
       grs_bitmap* bm = (grs_bitmap*)img->Lock();
-      gr_bitmap(bm,0,0); 
-      img->Unlock(); 
+      if (bm)   // a frame that cannot be loaded keeps the background
+      {
+         gr_bitmap(bm,0,0); 
+         img->Unlock(); 
+      }
 
       GUIdone(&c); 
 

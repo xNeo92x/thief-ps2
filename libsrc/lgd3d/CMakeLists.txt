@@ -10,6 +10,9 @@ if(DARK_PLATFORM_PS2)
   )
   dark_configure_library(dark_lgd3d)
   target_link_libraries(dark_lgd3d PRIVATE gskit dmakit)
+  # Hot path (canvas conversion, GIF packets): -O2 over the size-optimized
+  # Release default (menus ran at 35 fps with -Os, 58 with -O2/-O3).
+  set_source_files_properties(ps2/gs_backend.c PROPERTIES COMPILE_OPTIONS -O2)
   return()
 endif()
 

@@ -2,6 +2,7 @@
 # Produces DARK_PS2_IRX_SOURCES.  Order matters only at load time.
 set(DARK_PS2_IRX_MODULES
   sio2man padman libsd audsrv
+  iomanX fileXio
   ps2dev9 bdm bdmfs_fatfs ata_bd usbd usbmass_bd)
 
 set(DARK_PS2_IRX_SOURCES)

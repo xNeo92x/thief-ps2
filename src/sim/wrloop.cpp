@@ -86,6 +86,10 @@ static void AllocMemBuf(ulong n)
    // 64-bit pointers make the reconstructed world representation larger.
    n += n / 2;
 #endif
+#ifdef DARK_PLATFORM_PS2
+   // Headroom for the alignment padding wrAlloc adds.
+   n += n / 8;
+#endif
    MemBuf.buf = new uchar[n]; 
    MemBuf.size = n; 
 #endif
@@ -98,6 +102,12 @@ static void AllocMemBuf(ulong n)
 
 static void* wrAlloc(ulong size)
 {
+#ifdef DARK_PLATFORM_PS2
+   // The arena hands out blocks back to back. Byte lists (vertex_list) left
+   // the next PortalCell/polygon arrays at odd addresses, which x86
+   // tolerates and the EE faults on (address store exception).
+   size = (size + 7) & ~(ulong)7;
+#endif
    if (MemBuf.next == NULL || MemBuf.buf == NULL)
       return DoMalloc(size);
    // Do not return the arena's one-past-end pointer.  wrFree uses the usual

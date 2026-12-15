@@ -71,6 +71,18 @@ typedef struct limb
 } limb;
 #pragma pack(pop)
 
+// limb is packed (it is stored that way in mission files), so seg[] and
+// seg_len[] are misaligned: after the 17 shorts of joint_id they start at
+// offset 46. A pointer to seg[j] handed to a vector function faults on the
+// EE (address load exception), so copy the vector out first.
+#include <string.h>
+static __inline void limb_scaled_seg(mxs_vector *out, const limb *l, int j)
+{
+   mxs_vector seg;
+   memcpy(&seg, (const void *)&l->seg[j], sizeof(seg));
+   mx_scale_vec(out, &seg, l->seg_len[j]);
+}
+
 #ifdef __cplusplus
 static_assert(sizeof(torso) == 268, "torso records use the legacy packed file layout");
 static_assert(sizeof(limb) == 302, "limb records use the legacy packed file layout");

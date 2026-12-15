@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <resimage.h>
 #include <material.h>
 #include <resbastm.h>
@@ -43,6 +44,9 @@ void* cImageResource::LoadData(ulong* pSize, ulong* pTimestamp, IResMemOverride*
 
 	grs_bitmap* bm = nullptr;
 	const eImageContent content = DetectImageContent(pStream);
+#ifdef DARK_PLATFORM_PS2
+	const long dbgSize = pStream->GetSize();
+#endif
 	switch (content)
 	{
 	case eImageContent::kDDS:
@@ -69,6 +73,9 @@ void* cImageResource::LoadData(ulong* pSize, ulong* pTimestamp, IResMemOverride*
 
 	// CEL, BMP, and TGA do not have signatures covered above.  Retain the
 	// resource type selected from their extension as the fallback.
+#ifdef DARK_PLATFORM_PS2
+	if (!bm) printf("[res] img %s content=%d size=%ld failed\n", GetName(), (int)content, dbgSize);
+#endif
 	if (!bm)
 	{
 		switch (m_Kind)

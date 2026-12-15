@@ -612,7 +612,7 @@ void mp_apply_motion(multiped * mp, quat * rot, mxs_vector * trans, int stop_joi
             quat_mul(op, rp, &Orients[l->joint_id[j-1]]);
          }
 		
-         mx_scale_vec(&v1, &l->seg[j], l->seg_len[j]);
+         limb_scaled_seg(&v1, l, j);
 
          quat_to_matrix(&m, op);
          mx_mat_muleq_vec(&m, &v1);

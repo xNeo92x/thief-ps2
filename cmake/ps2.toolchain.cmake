@@ -35,6 +35,10 @@ set(_ps2_flags "-D_EE -DDARK_PLATFORM_PS2 -D_GNU_SOURCE -G0 -O2 -fsingle-precisi
 set(CMAKE_C_FLAGS_INIT   "${_ps2_flags}")
 # The engine uses C++ exceptions (dbmod, lgd3d legacy paths), so keep them.
 set(CMAKE_CXX_FLAGS_INIT "${_ps2_flags}")
+# Release: -Os, not CMake's -O3. The EE has 32 MB for code, data and heap;
+# -O3 made the code 7.8 MB, -Os 5.2 MB (-O2: 7.1 MB).
+set(CMAKE_C_FLAGS_RELEASE_INIT   "-Os -DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE_INIT "-Os -DNDEBUG")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-T${PS2SDK}/ee/startup/linkfile -L${PS2SDK}/ee/lib -L${PS2SDK}/ports/lib -L${PS2DEV}/gsKit/lib -Wl,--gc-sections")
 
 include_directories(SYSTEM ${PS2SDK}/ee/include ${PS2SDK}/common/include ${PS2SDK}/ports/include ${PS2DEV}/gsKit/include)

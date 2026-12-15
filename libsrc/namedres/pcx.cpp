@@ -31,6 +31,12 @@ struct PCXHEAD
 
 static_assert(sizeof(PCXHEAD) == 128, "Invalid size");
 
+#ifdef DARK_PLATFORM_PS2
+#include <stdio.h>
+#define PCXDBG(n) printf("[pcx] fail step %d\n", n)
+#else
+#define PCXDBG(n)
+#endif
 static int readBuffIndex;
 static int readBuffValid;
 static int readRunRemaining;
@@ -148,6 +154,7 @@ bool PcxReadBody(IStoreStream* pStream, uint8* bits, uint8 type, int16 w, int16 
 		{
 			if (!PcxReadRow(pStream, &scanline[bpl * plane], bpl))
 			{
+				PCXDBG(100 + y);
 				Warning(("PCX decompression error on line: %d\n", y));
 				result = false;
 				break;
@@ -189,14 +196,14 @@ grs_bitmap* ResPcxReadImage(IStoreStream* pStream, IResMemOverride* pResMem)
 {
 	PCXHEAD pcxHeader{};
 	if (!PcxReadHeader(pStream, &pcxHeader))
-		return nullptr;
+		{ PCXDBG(1); return nullptr; }
 
 	auto w = pcxHeader.xmax - pcxHeader.xmin + 1;
 	auto h = pcxHeader.ymax - pcxHeader.ymin + 1;
 	if (w <= 0 || h <= 0 || pcxHeader.bytes_per_line < w)
 	{
 		Warning(("Invalid PCX dimensions or scanline length\n"));
-		return nullptr;
+		{ PCXDBG(2); return nullptr; }
 	}
 
 	uint8 type;
@@ -217,7 +224,7 @@ grs_bitmap* ResPcxReadImage(IStoreStream* pStream, IResMemOverride* pResMem)
 		break;
 	default:
 		Warning(("PCX file has %d planes!\n", pcxHeader.colour_planes));
-		return nullptr;
+		{ PCXDBG(3); return nullptr; }
 	}
 
 	LGALLOC_PUSH_CREDIT();
@@ -230,7 +237,7 @@ grs_bitmap* ResPcxReadImage(IStoreStream* pStream, IResMemOverride* pResMem)
 	if (!pbm)
 	{
 		Warning(("Can't allocate bitmap bits in pcx reader\n"));
-		return nullptr;
+		{ PCXDBG(4); return nullptr; }
 	}
 
 	auto* pImg = reinterpret_cast<uint8*>(&pbm[1]);
@@ -239,7 +246,7 @@ grs_bitmap* ResPcxReadImage(IStoreStream* pStream, IResMemOverride* pResMem)
 	{
 		Warning(("Can't allocate buffer in pcx reader\n"));
 		pResMem->ResFree(pbm);
-		return nullptr;
+		{ PCXDBG(5); return nullptr; }
 	}
 
 	readBuffIndex = 4096;
@@ -250,7 +257,7 @@ grs_bitmap* ResPcxReadImage(IStoreStream* pStream, IResMemOverride* pResMem)
 		Warning(("Unable to read PCX file!\n"));
 		free(readBuff);
 		pResMem->ResFree(pbm);
-		return nullptr;
+		{ PCXDBG(6); return nullptr; }
 	}
 
 	free(readBuff);

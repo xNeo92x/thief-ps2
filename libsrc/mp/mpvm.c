@@ -331,7 +331,7 @@ void TestRot(multiped * mp, mps_effector_place * ep, quat * rot)
 	quat_to_matrix(&m1, &rot[0]);
 	mx_mul_mat(&m2, &mp->orients[mp->torsos[l->torso_id].joint], &m1);
 
-	mx_scale_vec(&v2, &l->seg[0], l->seg_len[0]);
+	limb_scaled_seg(&v2, l, 0);
 	mx_mat_muleq_vec(&m2, &v2);
 
 	mx_addeq_vec(&v1, &v2);
@@ -340,7 +340,7 @@ printf("elbow: %g, %g, %g\n", v1.x, v1.y, v1.z);
 	quat_to_matrix(&m3, &rot[1]);
 	mx_mul_mat(&m1, &m2, &m3);
 
-	mx_scale_vec(&v2, &l->seg[1], l->seg_len[1]);
+	limb_scaled_seg(&v2, l, 1);
 	mx_mat_muleq_vec(&m1, &v2);
 
 	mx_addeq_vec(&v1, &v2);
@@ -349,7 +349,7 @@ printf("wrist: %g, %g, %g\n", v1.x, v1.y, v1.z);
 	quat_to_matrix(&m2, &rot[2]);
 	mx_mul_mat(&m3, &m1, &m2);
 
-	mx_scale_vec(&v2, &l->seg[2], l->seg_len[2]);
+	limb_scaled_seg(&v2, l, 2);
 	mx_mat_muleq_vec(&m3, &v2);
 	mx_addeq_vec(&v1, &v2);
 printf("end: %g, %g, %g\n", v1.x, v1.y, v1.z);

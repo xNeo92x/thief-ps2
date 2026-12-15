@@ -114,6 +114,17 @@ protected:
       static bool BListCB(ushort action, int button, void* data, LGadBox* blist); 
       void SetupUI(); 
       void CleanupUI();
+#ifdef DARK_PLATFORM_PS2
+      // Console menu navigation: the D-pad and left stick move between
+      // buttons by placing the (hidden) mouse cursor on them, so hover
+      // highlights, clicks and sounds stay those of the original menus.
+      void PadNavFrame();
+      void PadSelect(int button);
+      void PadSetCursorHidden(BOOL hidden);
+      int mPadDir;            // direction held last frame (0 = none)
+      long mPadRepeatAt;      // tm_get_millisec() of the next repeat
+      BOOL mPadCursorHidden;
+#endif
       static ILoopClient* LGAPI FactoryFunc(sLoopClientDesc*, tLoopClientData);
 
       const sLoopClientDesc* mpDesc; 

@@ -1244,7 +1244,9 @@ static void GetLengths(ObjID obj_id, const sCreatureDesc *pCDesc,torso *pTorsos,
       pCur+=(nTorsos*sizeof(torso));
       memcpy(pLimbs,pCur,nLimbs*sizeof(limb));
       pCur+=(nLimbs*sizeof(limb));
-      *pScale=*((float *)(pCur));
+      // Packed limbs (302 bytes each) leave pCur misaligned for a float
+      // load on the EE.
+      memcpy(pScale,pCur,sizeof(float));
    } else
    {
       failed=TRUE;

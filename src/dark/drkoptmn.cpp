@@ -255,6 +255,11 @@ static int GetDisplayResolutions(sDisplayResolution *resolutions, int capacity)
 // OPTIONS MENU
 //
 static class cOptions *gpOptions = NULL; 
+#ifdef DARK_PLATFORM_PS2
+extern "C" void PlatformFileCacheBegin(const char *path);
+extern "C" void PlatformFileCacheEnd(void);
+extern "C" FILE *PlatformCachedFopen(const char *path, const char *mode);
+#endif
 
 
 class cOptions: public cDarkPanel
@@ -677,9 +682,16 @@ protected:
       g_pInputBinder->GetContext (&old_context);
       g_pInputBinder->SetContext (HK_GAME_MODE,TRUE);
       cStr header = FetchUIString (panel_name, "bnd_header", mResPath);
+#ifdef DARK_PLATFORM_PS2
+      // Both writes go to RAM; the file is written once, if it changed.
+      PlatformFileCacheBegin ("user.bnd");
+#endif
       g_pInputBinder->SaveBndFile ("user.bnd", (char *)(const char *)header);
       //plop in input variable control settings
       BndAppendControls ();
+#ifdef DARK_PLATFORM_PS2
+      PlatformFileCacheEnd ();
+#endif
       g_pInputBinder->SetContext (old_context,TRUE);
 
       //remove the binding keyboard handler
@@ -824,7 +836,11 @@ protected:
 
    void BndAppendControls ()
    {
+#ifdef DARK_PLATFORM_PS2
+      FILE *fp = PlatformCachedFopen ("user.bnd", "at");
+#else
       FILE *fp = fopen ("user.bnd", "at");
+#endif
       if (fp)
       {
          fprintf (fp, "\n");

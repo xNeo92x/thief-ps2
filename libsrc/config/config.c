@@ -49,10 +49,19 @@ typedef struct _filename_rec
    char text[1];
 } filename_rec;
 
+// Every config variable holds a fixed value buffer. At the PC limit
+// (8 KB) the ~400 variables took 3.2 MB of the PS2's 32 MB; the longest
+// value in the retail config files is about 100 characters.
+#ifdef DARK_PLATFORM_PS2
+#define CONFIG_VAL_CHARS 1024
+#else
+#define CONFIG_VAL_CHARS DARK_LIMIT_RUNTIME_CONFIG_LINE_CHARS
+#endif
+
 typedef struct _config_elem
 {
    char var[VARNAME_LEN+1];
-   char val[DARK_LIMIT_RUNTIME_CONFIG_LINE_CHARS];
+   char val[CONFIG_VAL_CHARS];
    uint priority;
    filename_rec* origin;
 } config_elem;

@@ -624,10 +624,19 @@ static void tmgr_load_texture(r3s_texture bm)
 
    swapout_bitmap(&info, chain);
 
+   {
+   int dumps = 0;
    do {
       put_mono('1');
       if (do_load(&info)!=TDRV_FAILURE)
          break;
+
+      // The original loops forever when a texture can't be loaded even with
+      // texture memory empty (out of RAM on the PS2): give up on it instead.
+      if (swapout && ++dumps > 2) {
+         Warning(("tmgr_load_texture(): can't load %dx%d texture.\n", info.w, info.h));
+         return;
+      }
 
       if (swapout) {
          put_mono('2');
@@ -641,6 +650,7 @@ static void tmgr_load_texture(r3s_texture bm)
          swapout_bitmap(&info, chain);
       }
    } while (TRUE);
+   }
 
    put_mono('4');
    if ((!swapout)&&(info.id==next_id)) {

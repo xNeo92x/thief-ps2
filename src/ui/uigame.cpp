@@ -66,13 +66,6 @@ void GameInitGUI(void)
    char buf[256] = "default\\font";
    cfg_get_lang("gui_font",buf,sizeof(buf)); 
    strip_trailing(buf);
-#ifdef DARK_PLATFORM_PS2
-   {
-      char base[512] = "";
-      config_get_raw("resname_base", base, sizeof(base));
-      printf("[ps2] gui_font '%s' resname_base '%s'\n", buf, base);
-   }
-#endif
    gGUIFont = pResMan->Bind(buf,RESTYPE_FONT,NULL); 
    AssertMsg(gGUIFont,"Cannot find GUI font"); 
    LGadSetDefaultFont(gGUIFont); 

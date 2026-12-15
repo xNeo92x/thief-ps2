@@ -36,65 +36,173 @@ needs no change. The Windows recipe (`tools/ps2/build_ps2.ps1`) needs a
 short toolchain path and 32-bit MSYS2 DLLs. It is documented in
 `docs/ps2-port.md` (hardware step 0) and no longer needed on Linux.
 
+Linux build verified on 2026-12-15 (CachyOS, ps2dev v2.0.0 release
+tarball, GCC 15.2.0, extracted to `~/ps2dev`):
+`PS2DEV=~/ps2dev tools/ps2/build_ps2.sh` links with 0 errors.
+
 Last Windows build: it links with 0 errors.
 - text 7.8 MB, data 0.4 MB, bss 7.3 MB.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## Where it stands (2026-12-15)
+## Where it stands (2026-12-15, end of day)
 
-The ELF was booted in PCSX2 2.8.2 using hostfs, with the data root at
-`host:`. That run reached:
+**The training mission (`miss1.mis`) runs on the real PS2**: 3D world with
+lightmap shadows, HUD, walking/jumping/crouching with both sticks, the
+quick menu, and AI guards walking around. About 8 fps in the mission,
+menus at 55-60 fps. Scripts (`.osm`) are skipped (see below), so mission
+logic does not run yet. Started over ps2link, data on `mass:/THIEF`.
 
-- IOP reset and the embedded IRX modules loaded. In PCSX2, `ps2dev9` and
-  `ata_bd` fail because DEV9/HDD is off; that is expected.
-- The data root was found and cfg/bnd files were read.
-- The audsrv mixer started and the GS switched to 480p.
-- **It stops at `GameInitGUI`**: `Assertion: Cannot find GUI font` in
-  `src/ui/uigame.cpp`. The font is `intrface\smalfont`, which lives in
-  `RES/intrface.crf`, and no `.crf` is ever opened.
+Open issues, in the order planned:
+1. Performance. Measured in the mission (ms per second, `[zone]` lines):
+   Render Client 360-520, Screen Manager (HUD canvas) 130-160 (just
+   optimized, not measured yet), Room System 100-130, AI/physics/objects
+   ~20-30 each, vsync ~55. Next: fix the top unaligned-access callers
+   (`[ua]` dump every 10 s with $ra), find why Room System is that slow,
+   then VU1 for transform/clip/lighting of world polygons (the user asked
+   to use the VUs; CPU does portal traversal and feeds VU1 by DMA).
+2. Thin bright cracks ("Durchschimmern") between polygons while moving,
+   mostly in dark areas: T-junctions from portal clipping; check whether
+   the frame is cleared to black.
+3. Heap is at its limit in the mission (used ~17-18 MB, `brk` at the
+   stack). See "Memory" below.
+4. Slider pad navigation, briefing screen at 30 fps, memory-card saves,
+   P4 scripts.
+5. The thin blue flickering line at the bottom of the screen came from the
+   Retro GEM's upscaling mode; gone in Direct Mode. Not a port bug.
 
-Fixed so far, in `libsrc/platform/platform_ps2.cpp`, `src/entry/ps2_main.cpp`
-and `src/framewrk/contentctx.cpp`:
+Memory (32 MB EE RAM, 128 KB main stack at the top, heap below it):
+- `-Os` for everything (`cmake/ps2.toolchain.cmake`), except
+  `gs_backend.c` at `-O2` (menu 35 -> 58 fps). text 5.2 MB.
+- `src/entry/ps2_alloc.c`: slab allocator for blocks <= 256 bytes
+  (`--wrap=malloc,...`); newlib's per-block overhead cost 3-4 MB. On a
+  failed large allocation it calls `Ps2LowMemory()` (gs_backend drops the
+  1.2 MB canvas conversion cache) and retries.
+- Config values 1 KB instead of 8 KB (`libsrc/config/config.c`, saved
+  3.2 MB); command terminal 128 lines (`src/ui/cmdterm.c`, 1 MB).
+- Resource cache client capped at 2 MB (`resman.cpp`); `ResMalloc`
+  purges the shared cache and retries on failure (`defresm.cpp`);
+  `Ps2PurgeResourceCache()` lets the texture loader do the same.
+- Loading-screen dial frames are cropped and the full-screen frames
+  released (`src/dark/drkdebrf.cpp`).
+- gsKit one-shot queue 2 x 256 KB instead of 2 x 1 MB; `queue_reserve()`
+  flushes early when a packet would not fit.
+- OSM script modules are not loaded unless `ps2_osm_interpreter` is set
+  (`osm32mod.cpp`): 1.2-1.4 MB each.
+- The default resolution is 640x480 (`src/framewrk/init.cpp`).
 
-- Joins are aware of device roots: `host:` + `X` gives `host:X`, not
-  `host:/X`.
-- Retail `install.cfg` Windows paths (`C:\...\Thief Gold\RES`) are remapped
-  onto the data root. contentctx publishes the mapped `resname_base`, which
-  now reads `host:RES`.
-- `PlatformResolvePath` leaves relative paths relative, as desktop does.
-  `chdir()` to the data root works: the cwd is `host:/`, and relative
-  stat/opendir/std::filesystem calls all work.
+Mission fixes (all verified on hardware):
+- **Unaligned accesses**: the engine keeps x86 structures packed to 1 byte
+  because they are stored that way in files (`Position` is 22 bytes,
+  `limb`, `torso`, model data). The EE raises an address error instead.
+  `src/entry/ps2_unaligned.c` installs a handler for causes 4/5 that
+  emulates lh/lhu/lw/lwu/ld/sh/sw/sd/lwc1/swc1 (including in branch delay
+  slots) and resumes; it counts by pc and $ra. ~30k emulations/s in the
+  mission. Hot spots fixed in code: `limb_scaled_seg` (`motion.h`),
+  `GetLengths` scale (`creature.cpp`), normal/pmap reads in
+  `src/render/mlight.c`, `wrAlloc` 8-byte rounding (`wrloop.cpp`).
+- **Texture manager hang**: `tmgr_load_texture` retried forever when a
+  texture could not be loaded; it now gives up after 3 rounds, and
+  `LegacyTextureLoad` reclaims queued textures and purges the resource
+  cache before failing.
+- **No shadows**: with `RGB_LIGHTING` the lightmaps are 32-bit; ones with
+  more than 256 colours became CT32 and the lightmap pass (needs T8 for the
+  luma CLUT) skipped them. They are now stored as grey T8 of their
+  luminance (`g_ps2TexLumaFallback`).
+- **Texture swimming**: per triangle the integer part of the smallest u/v
+  is subtracted for repeating textures (`emit_vertices`).
 
-**Next suspect, not yet verified:** the code in
-`libsrc/cpptools/filesystem.cpp` probably doesn't handle PS2 device roots.
+Diagnostics (TEMP, remove before release): `[perf]`/`[heap]`/`[tex]`/
+`[stack]` per second from `gs_backend.c`; `[zone]` ms per loop client
+every 5 s and `[ua]` top 16 every 10 s (`src/entry/ps2_watchdog.c`,
+`libsrc/darkloop/loopdisp.cpp`); a watchdog thread prints `[wd]` lines
+(thread state, GIF/DMA registers, last loop client) when frames stop;
+`[res]` prints in resman/resimage/respall; `PCXDBG` in pcx.cpp.
+To find a hang: build the suspect libraries with `-finstrument-functions`;
+the hooks in `ps2_watchdog.c` keep a ring of the last 64 entries/exits and
+the watchdog prints it (decode with addr2line).
 
-- `fs::path("host:RES/").is_absolute()` is false on POSIX.
-- So `cFilePath::GetFullPath` / `MakeFullPath`, called from
-  `cDirectoryStorage::SetParent` in `libsrc/namedres/storedir.cpp`, likely
-  prepend the cwd and produce `host:/host:RES/`.
-- `AddRelativePath` and `cFileSpec::IsRelativePath` probably have the same
-  problem.
-- Fix: on `DARK_PLATFORM_PS2`, treat `<device>:` prefixes as absolute in
-  those helpers.
-- Verify by printing `m_pFilePath` in `cDirectoryStorage::SetParent` and the
-  name built in `StreamExists`.
+Earlier fixes (menu stage), all verified on hardware:
 
-Other things seen in the PCSX2 log:
+Paths and files (`libsrc/platform/platform_ps2.cpp`, `src/entry/ps2_main.cpp`,
+`src/framewrk/contentctx.cpp`, `libsrc/cpptools/filesystem.cpp`):
+- Joins are aware of device roots (`host:` + `X` = `host:X`). Retail
+  `install.cfg` Windows paths are remapped onto the data root.
+- `filesystem.cpp` treats `<device>:` prefixes as absolute on
+  `DARK_PLATFORM_PS2` (`HasDeviceRoot` / `IsAbsolutePath` / `AbsolutePath`);
+  POSIX `fs::path("host:RES/").is_absolute()` is false.
+- `stat()` returned mode 0777 without type bits: libcglue reads the old
+  `FIO_SO_*` bits while iomanX/BDM report `FIO_S_*`. So nothing was a
+  directory, the `.crf` resources were never found ("Cannot find GUI font")
+  and the object system crashed later. Fix: load `iomanX` + `fileXio` and
+  call `fileXioInit()` (`cmake/ps2_irx.cmake`, link `fileXio`).
+- `cdrom0:` answers `stat()` without a disc; `HasGameData` reads `DARK.GAM`,
+  and `host:`/`cdrom0:` are tried only after 10 s of BDM retries.
+- The ROM FILEIO falls through from remove into mkdir (empty
+  `togame.cow` etc.): `InitIop` calls `sbv_patch_fileio()`.
+- FAT on BDM commits the size only on close: both logs open, append and
+  close per line.
+- `target_link_libraries(... debug ...)` is a CMake keyword; now `-ldebug`.
+- `ps2_main` shows a boot status screen (ps2sdk `init_scr`).
 
-- `remove`/`mkdir` on `host:` returned "Unknown device 'host'". Because of
-  that, the `togame.cow` cleanup created a directory. This is a PCSX2 HLE
-  quirk; recheck it on real hardware against `mass0:`.
-- Temporary debug output to remove once it works:
-  - The `[ps2] probe` and `[ps2] cwd` blocks in `src/entry/ps2_main.cpp`.
-  - The `[ps2] gui_font` printf in `src/ui/uigame.cpp`.
+GS backend (`libsrc/lgd3d/ps2/gs_backend.c`):
+- **PRIM in REGLIST packets:** the GIF only applies a tag's PRIM field
+  (PRE=1) in PACKED mode. All draws use REGLIST, so nothing (not even the
+  clear) was drawn. `set_prim()` writes PRIM via A+D before every draw.
+- `gsKit_heap_alloc(qsize, bsize)` sizes exclude the GIF tag qword; too
+  large a size left stale qwords that hung the GIF (`clear_rect`).
+- `G.gs->OffsetX/Y` are already 12.4 fixed point: XYZ = `x * 16 + OffsetX`.
+- Context-1 environment set explicitly at open (XYOFFSET, SCISSOR,
+  PRMODECONT, COLCLAMP, FBA, PABE); CLAMP and TEXFLUSH before texture
+  sprites.
+- The engine opens 800x600 and switches the menus to 640x480; the canvas
+  scale now follows the canvas size.
+- Output path: draw to the CT32 buffer, then copy to the CT16 display
+  buffer. `ps2_display_direct 1` shows the draw buffer itself (flickers).
+- Known: 480 lines are squeezed into 448 (the 480p mode is 640x448).
+- `flush_queue` waits for the GIF DMA (`dmaKit_wait`): `gsKit_queue_exec`
+  only starts it, and strip buffers reused right after showed wrong rows.
+- Canvas presents: rect flushes outside 3D scenes are deferred to the end
+  of the frame (one present per frame, no cursor flicker). Opaque 16-bit
+  canvases keep a CT32 copy; only rows whose checksum changed are
+  converted (split 2 KB lookup tables at gamma 1.0, UCAB writes). Menu:
+  ~55-57 fps on hardware, was 3.
+
+Input (`libsrc/input/ps2_gamepad.cpp`): pad setup is a non-blocking state
+machine. The old code busy-waited for the mode change and then took the
+EXECCMD state after `padSetActAlign` for a disconnect, so it reconfigured
+every frame (27 ms per frame, menu at 18 fps until the first hover).
+
+Menus on PS2 (`src/ui/buttpanl.cpp`): D-pad and left stick step between
+the buttons of every live button list (`ButtonListNavTargets` in
+`libsrc/gadget/uibutton.c`, so option tabs and sub-panels count) by
+placing the hidden mouse cursor on them; Cross clicks, Circle/Start back.
+The right stick still moves a visible cursor. Sliders are not reachable by
+D-pad yet.
+
+File writes on PS2 devices: creating/closing a file on FAT over BDM costs
+~0.3-1.6 s. The user settings store (`PlatformWriteUserUInt`) is cached
+in RAM and only written on change (the options exit took 11 s), and
+`PlatformFileCacheBegin/PlatformCachedFopen/PlatformFileCacheEnd` collect
+the two `user.bnd` writes on options exit into one, written only if it
+changed (3.2 s -> 0.1 s).
+
+Measuring: `[perf]` lines from `gs_backend.c` (TEMP) print per-second
+present counts and times. EE cycle counter: `mfc0 $9` (294.912 MHz).
+COP0 EPC in an INTC/alarm handler is the kernel's, so PC sampling does not
+work, and a `-pg` (libprofglue) build crashed at start (jump to 0).
 
 ## Testing on the real PS2
 
 1. Format a USB stick as FAT32 (exFAT also works through bdmfs_fatfs).
    Create `THIEF/` on it.
-2. Copy the user's whole Thief Gold install into `THIEF/`. `MOVIES/` is
-   optional, because movies are skipped for now. Then add `thief.elf`.
+2. Copy the user's Thief Gold install into `THIEF/`, then add `thief.elf`.
+   Leave out what the PS2 can't use: `MOVIES/` (movies are skipped for
+   now), `GOODIES/`, `MAKING/`, and the Windows files (`*.exe`, `*.dll`,
+   `LGVID.AX`, `*.ico`, `*.pdf`, `*.txt`, `README.WRI`, `*.vdf`,
+   `unins000.dat`, `ddfix.ini`, `page001.pcx`, `Steam_install.cfg`,
+   `SCHEMA.ZIP`). Keep every `.cfg`, `.bnd`, `.res`, `.mis`, `.osm`,
+   `motiondb.bin`, `DARK.GAM`, `USER.*`, `RES/` and `SAVES/`.
 3. Start `thief.elf` from the stick with wLaunchELF, or from any ELF
    launcher. `ps2_main` searches for data in this order:
    - `game_path=`
@@ -110,9 +218,29 @@ Other things seen in the PCSX2 log:
    - `docs/ps2-port.md` section 6 lists the on-hardware benchmarks
      (ptbench, io_bench) and what to compare.
 
+## Testing over Ethernet (ps2link)
+
+The console has the original network adapter. Set up 2026-12-15:
+- Stick: `PS2LINK/PS2LINK.ELF`, built by `tools/ps2/build_ps2link.sh` with
+  `192.168.178.250 255.255.255.0 192.168.178.1` compiled in. The release
+  ELF ignores `IPCONFIG.DAT` when started from USB (wLaunchELF resets the
+  IOP first, so `mass:` is gone) and uses 192.168.1.10. An unpacked
+  ps2link does not boot from wLaunchELF; it must be ps2-packer'd.
+- The user starts PS2LINK.ELF with wLaunchELF once per power-on.
+- `tools/ps2/run_ps2link.sh` resets the PS2 to ps2link, runs
+  `build-ps2/thief.elf` as `host:thief.elf` and prints its console output
+  (copy in `build-ps2/ps2link-last.log`). Game data stays on `mass:/THIEF`.
+- When argv[0] starts with `host`, `ps2_main` skips the IOP reset and
+  ps2dev9, so ps2link's network modules survive, and stdout is not moved
+  into `ps2-stdout.log`.
+- Not verified yet: on the USB boot `ps2dev9` reported FAILED (result 1),
+  so DEV9/the adapter may not be detected.
+
 ## After it boots
 
-- Memory-card saves (`mc0:`).
+- Memory-card saves (`mc0:`): savegames and also the game configuration
+  (`user.bnd`, `*.usr` user settings, changed `.cfg` values), which now go
+  to the data root. Keep writes to changed content only (see above).
 - Read data only from `cdrom0:`.
 - The ISO builder: asset baking, SYSTEM.CNF, ISO9660 layout, PSBBN install.
 - IPU movie player.

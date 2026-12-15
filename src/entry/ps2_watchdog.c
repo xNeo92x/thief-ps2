@@ -1,0 +1,154 @@
+// TEMP diagnostics: stack high-water mark and a watchdog thread that reports
+// what the main thread is doing when frames stop (GIF DMA state, thread wait
+// state, emulated unaligned accesses, heap).
+
+#include <kernel.h>
+#include <delaythread.h>
+#include <malloc.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define STACK_PAINT 0x57AC57ACu
+
+static uint32_t *g_paintLo, *g_paintHi;
+static int g_mainThread;
+static uint8_t g_wdStack[16 * 1024] __attribute__((aligned(16)));
+extern void *_gp;
+
+volatile const char *g_ps2Where = "start";   // breadcrumb set by hot paths
+unsigned Ps2GsBatch(void);
+void Ps2UnalignedStats(uint32_t *total, uint32_t *topPc, uint32_t *topCount);
+void Ps2UnalignedDump(void);
+void Ps2FnRingDump(void);
+
+// Fills the unused part of the 128 KB main stack with a pattern. Called from
+// main() with a shallow stack.
+void Ps2StackPaint(void)
+{
+   uint32_t sp, *p;
+   __asm__ volatile("move %0, $sp" : "=r"(sp));
+   g_paintHi = (uint32_t *)((sp - 2048) & ~15u);
+   g_paintLo = (uint32_t *)((sp - 0x1E000) & ~15u);
+   for (p = g_paintLo; p < g_paintHi; ++p) *p = STACK_PAINT;
+}
+
+// Deepest stack use so far in bytes (below main's frame).
+unsigned Ps2StackUsed(void)
+{
+   uint32_t *p = g_paintLo;
+   if (!p) return 0;
+   while (p < g_paintHi && *p == STACK_PAINT) ++p;
+   return (unsigned)((uint8_t *)g_paintHi - (uint8_t *)p) + 2048;
+}
+
+static void watchdog(void *arg)
+{
+   unsigned lastBatch = Ps2GsBatch(), stalled = 0, ticks = 0;
+   uint32_t lastUa = 0;
+   (void)arg;
+   for (;;) {
+      unsigned b;
+      DelayThread(1000 * 1000);
+      b = Ps2GsBatch();
+      ++ticks;
+      if (b != lastBatch) { lastBatch = b; stalled = 0; continue; }
+      if (++stalled > 2 && stalled < 8) {
+         ee_thread_status_t st;
+         uint32_t ua, pc, c;
+         struct mallinfo mi = mallinfo();
+         memset(&st, 0, sizeof(st));
+         ReferThreadStatus(g_mainThread, &st);
+         Ps2UnalignedStats(&ua, &pc, &c);
+         printf("[wd] stalled %us batch=%u where=%s main: status=%d wait=%u id=%u "
+                "GIF_STAT=%08x D2_CHCR=%08x D2_QWC=%x ua=+%u stack=%u heap=%d brk=%p\n",
+                stalled, b, g_ps2Where, st.status, (unsigned)st.waitType, (unsigned)st.waitId,
+                (unsigned)*(volatile uint32_t *)0x10003020, (unsigned)*(volatile uint32_t *)0x1000A000,
+                (unsigned)*(volatile uint32_t *)0x1000A020, (unsigned)(ua - lastUa),
+                Ps2StackUsed(), mi.uordblks, sbrk(0));
+         lastUa = ua;
+         if (stalled == 3) Ps2UnalignedDump();
+         Ps2FnRingDump();
+      }
+   }
+}
+
+void Ps2WatchdogStart(void)
+{
+   ee_thread_t t;
+   int id;
+   g_mainThread = GetThreadId();
+   memset(&t, 0, sizeof(t));
+   t.func = (void *)watchdog;
+   t.stack = g_wdStack;
+   t.stack_size = sizeof(g_wdStack);
+   t.gp_reg = &_gp;
+   t.initial_priority = 16;     // above the mixer (32) and the game (64)
+   id = CreateThread(&t);
+   if (id >= 0) StartThread(id, NULL);
+}
+
+// -finstrument-functions hooks (TEMP, see src/CMakeLists.txt): ring of the
+// last function entries (bit 0 clear) and exits (bit 0 set).
+#define FN_RING 64
+static volatile uint32_t g_fnRing[FN_RING];
+static volatile uint32_t g_fnPos;
+
+void __cyg_profile_func_enter(void *fn, void *site) __attribute__((no_instrument_function));
+void __cyg_profile_func_exit(void *fn, void *site) __attribute__((no_instrument_function));
+
+void __cyg_profile_func_enter(void *fn, void *site)
+{
+   (void)site;
+   g_fnRing[g_fnPos++ & (FN_RING - 1)] = (uint32_t)fn;
+}
+
+void __cyg_profile_func_exit(void *fn, void *site)
+{
+   (void)site;
+   g_fnRing[g_fnPos++ & (FN_RING - 1)] = (uint32_t)fn | 1u;
+}
+
+void Ps2FnRingDump(void)
+{
+   uint32_t pos = g_fnPos, i;
+   printf("[fn] pos=%u:", (unsigned)pos);
+   for (i = 0; i < FN_RING; ++i)
+      printf(" %08x", (unsigned)g_fnRing[(pos + i) & (FN_RING - 1)]);
+   printf("\n");
+}
+
+// TEMP: time per loop client (libsrc/darkloop/loopdisp.cpp), in EE cycles.
+#define ZONES 48
+static struct { const char *name; uint32_t cycles, calls; } g_zones[ZONES];
+
+void Ps2ZoneAdd(const char *name, uint32_t cycles)
+{
+   int i;
+   for (i = 0; i < ZONES; ++i) {
+      if (!g_zones[i].name || g_zones[i].name == name || !strcmp(g_zones[i].name, name)) {
+         if (!g_zones[i].name) g_zones[i].name = strdup(name);
+         g_zones[i].cycles += cycles;
+         ++g_zones[i].calls;
+         return;
+      }
+   }
+}
+
+// Called once a second; prints the clients above 5 ms/s every 5 seconds.
+void Ps2ZoneReport(void)
+{
+   static int tick;
+   int i;
+   if (++tick % 5) return;
+   if (tick % 10 == 0) Ps2UnalignedDump();
+   printf("[zone] ms/s:");
+   for (i = 0; i < ZONES && g_zones[i].name; ++i) {
+      unsigned ms = (unsigned)(g_zones[i].cycles / 294912u / 5);
+      if (ms >= 5) printf(" %s=%u", g_zones[i].name, ms);
+      g_zones[i].cycles = g_zones[i].calls = 0;
+   }
+   printf("\n");
+}

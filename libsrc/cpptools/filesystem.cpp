@@ -111,29 +111,55 @@ BOOL CopyAllocated(const std::string &value, char **output)
     *output = DuplicateString(value.c_str());
     return *output != nullptr;
 }
+
+// On the PS2, "host:RES/", "mass0:/THIEF" or "cdrom0:" name a device root.
+// std::filesystem only knows POSIX roots there, so it calls them relative and
+// fs::absolute() would prepend the cwd ("host:/host:RES/").
+bool HasDeviceRoot(const fs::path &path)
+{
+#if defined(DARK_PLATFORM_PS2)
+    const std::string text = path.generic_string();
+    const size_t colon = text.find(':');
+    return colon != std::string::npos && colon > 0 && text.find('/') > colon;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+bool IsAbsolutePath(const fs::path &path)
+{
+    return path.is_absolute() || HasDeviceRoot(path);
+}
+
+fs::path AbsolutePath(const fs::path &path, std::error_code &error)
+{
+    error.clear();
+    return HasDeviceRoot(path) ? path : fs::absolute(path, error);
+}
 }
 
 BOOL __stdcall GetFullPath(const char *path, char **output)
 {
     std::error_code error;
-    fs::path full = fs::absolute(NativePath(path), error).lexically_normal();
+    fs::path full = AbsolutePath(NativePath(path), error).lexically_normal();
     return error ? FALSE : CopyAllocated(full.generic_string(), output);
 }
 
 BOOL __stdcall AddFileSpec(const char *path, const char *file, char **output)
 {
     fs::path child(NativePath(file));
-    fs::path result = child.is_absolute() ? child : fs::path(NativePath(path)) / child;
+    fs::path result = IsAbsolutePath(child) ? child : fs::path(NativePath(path)) / child;
     return CopyAllocated(result.lexically_normal().generic_string(), output);
 }
 
 BOOL __stdcall ComputeAnchoredPath(const char *anchor, const char *target, char **output)
 {
     std::error_code error;
-    fs::path base = fs::absolute(NativePath(anchor), error).lexically_normal();
+    fs::path base = AbsolutePath(NativePath(anchor), error).lexically_normal();
     if (error)
         return FALSE;
-    fs::path goal = fs::absolute(NativePath(target), error).lexically_normal();
+    fs::path goal = AbsolutePath(NativePath(target), error).lexically_normal();
     if (error)
         return FALSE;
     fs::path relative = fs::relative(goal, base, error);
@@ -218,7 +244,7 @@ BOOL cFilePath::SetCurrentPath() const
 BOOL cFilePath::AddRelativePath(const cFilePath &relative)
 {
     fs::path addition(NativePath(relative.GetPathName()));
-    if (addition.is_absolute())
+    if (IsAbsolutePath(addition))
         return FALSE;
     m_path = DirectoryText(fs::path(NativePath(m_path)) / addition).c_str();
     return TRUE;
@@ -236,10 +262,10 @@ BOOL cFilePath::MakeFullPath()
 BOOL cFilePath::GetFullPath(cStr &result, const cFilePath &base) const
 {
     fs::path path(NativePath(m_path));
-    if (!path.is_absolute())
+    if (!IsAbsolutePath(path))
         path = fs::path(NativePath(base.GetPathName())) / path;
     std::error_code error;
-    path = fs::absolute(path, error).lexically_normal();
+    path = AbsolutePath(path, error).lexically_normal();
     if (error)
         return FALSE;
     result = DirectoryText(path).c_str();
@@ -441,7 +467,7 @@ void cFileSpec::Set(const cFilePath &path, const char *name)
 
 void cFileSpec::SetRelativePath(const char *path) { SetOwnedName(*this, NativePath(path)); }
 void cFileSpec::GetRelativePath(cStr &result) const { result = pName ? pName : ""; }
-BOOL cFileSpec::IsRelativePath() const { return pName && fs::path(NativePath(pName)).is_relative(); }
+BOOL cFileSpec::IsRelativePath() const { return pName && !IsAbsolutePath(fs::path(NativePath(pName))); }
 
 const char *cFileSpec::GetFileName() const
 {
@@ -491,7 +517,7 @@ BOOL cFileSpec::GetFullPath(cStr &result) const
     if (!pName)
         return FALSE;
     std::error_code error;
-    fs::path full = fs::absolute(NativePath(pName), error).lexically_normal();
+    fs::path full = AbsolutePath(NativePath(pName), error).lexically_normal();
     if (error)
         return FALSE;
     result = full.generic_string().c_str();
@@ -503,10 +529,10 @@ BOOL cFileSpec::GetFullPath(cStr &result, const cFilePath &base) const
     if (!pName)
         return FALSE;
     fs::path path(NativePath(pName));
-    if (path.is_relative())
+    if (!IsAbsolutePath(path))
         path = fs::path(NativePath(base.GetPathName())) / path;
     std::error_code error;
-    path = fs::absolute(path, error).lexically_normal();
+    path = AbsolutePath(path, error).lexically_normal();
     if (error)
         return FALSE;
     result = path.generic_string().c_str();

@@ -4,6 +4,10 @@
 
 #include <osm_emu/osm32env.h>
 #include <appagg.h>
+#ifdef DARK_PLATFORM_PS2
+#include <config.h>
+#include <stdio.h>
+#endif
 #include <bintrait.h>
 #include <linkman.h>
 #include <mprintf.h>
@@ -3655,6 +3659,19 @@ BOOL LoadOsm32Module(const char *path, const char *moduleName,
    if (!module)
       return FALSE;
    *module = 0;
+#ifdef DARK_PLATFORM_PS2
+   // Each module is a ~1.2 MB x86 image loaded whole for the interpreter;
+   // a mission needs three (3.7 MB) and does not fit in the PS2's 32 MB.
+   // Scripts are to be recompiled to native code (P4 in docs/ps2-port.md).
+   // Until then they are off unless "ps2_osm_interpreter" is set.
+   if (!config_is_defined("ps2_osm_interpreter"))
+   {
+      if (error)
+         *error = "script modules are disabled on the PS2 (ps2_osm_interpreter)";
+      printf("[osm] skipping %s\n", moduleName ? moduleName : path);
+      return FALSE;
+   }
+#endif
    cOsm32Module *adapter = new cOsm32Module(scriptManager, guestAbi);
    if (!adapter->Load(path, moduleName, error))
    {

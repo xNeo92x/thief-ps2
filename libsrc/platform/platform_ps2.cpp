@@ -25,6 +25,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <string>
+
 #include <kernel.h>
 #include <timer.h>
 
@@ -40,8 +42,16 @@ namespace
 BOOL g_batchMode;
 char g_clipboard[1024];
 BOOL g_textInput;
-FILE *g_diagnostics;
+FILE *g_diagnostics;   // non-null once a session has started; never a real stream
 char g_diagnosticsPath[300];
+
+void DiagnosticsAppend(const char *text)
+{
+   const int fd = open(g_diagnosticsPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+   if (fd < 0) return;
+   write(fd, text, strlen(text));
+   close(fd);
+}
 uint64_t g_clockPausedAt;
 uint64_t g_clockPausedTotal;
 uint32 g_resumeGeneration;
@@ -234,47 +244,148 @@ static void UserStorePath(const char *store, char *path, size_t capacity)
    snprintf(path, capacity, "%s%s%s.usr", g_ps2DataRoot, Sep(g_ps2DataRoot), store ? store : "dark");
 }
 
+// The store is cached in memory. File operations on the memory card and on
+// FAT over BDM are slow (creating, removing and renaming a file each take a
+// noticeable fraction of a second), and the options menu writes seven
+// values on exit, usually unchanged: only a real change rewrites the file.
+namespace {
+struct sUserStore { std::string name, text; bool loaded = false; };
+sUserStore g_userStore;
+
+sUserStore &LoadUserStore(const char *store)
+{
+   const char *name = store ? store : "dark";
+   if (!g_userStore.loaded || g_userStore.name != name)
+   {
+      char path[300];
+      g_userStore.name = name;
+      g_userStore.text.clear();
+      g_userStore.loaded = true;
+      UserStorePath(store, path, sizeof(path));
+      if (FILE *f = fopen(path, "r"))
+      {
+         char buf[512];
+         size_t n;
+         while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+            g_userStore.text.append(buf, n);
+         fclose(f);
+      }
+   }
+   return g_userStore;
+}
+
+// Offset of the "name=" line in text, or npos.
+size_t FindUserLine(const std::string &text, const char *name)
+{
+   const size_t len = strlen(name);
+   for (size_t pos = 0; pos < text.size();)
+   {
+      if (!text.compare(pos, len, name) && pos + len < text.size() && text[pos + len] == '=')
+         return pos;
+      const size_t nl = text.find('\n', pos);
+      if (nl == std::string::npos) break;
+      pos = nl + 1;
+   }
+   return std::string::npos;
+}
+}
+
 EXTERN BOOL PlatformReadUserUInt(const char *store, const char *name, uint32 *value)
 {
-   char path[300], line[160];
-   size_t len = name ? strlen(name) : 0;
-   FILE *f;
    if (!name || !value) return FALSE;
-   UserStorePath(store, path, sizeof(path));
-   f = fopen(path, "r");
-   if (!f) return FALSE;
-   while (fgets(line, sizeof(line), f))
-      if (!strncmp(line, name, len) && line[len] == '=')
-      {
-         *value = (uint32)strtoul(line + len + 1, NULL, 10);
-         fclose(f);
-         return TRUE;
-      }
-   fclose(f);
-   return FALSE;
+   const std::string &text = LoadUserStore(store).text;
+   const size_t pos = FindUserLine(text, name);
+   if (pos == std::string::npos) return FALSE;
+   *value = (uint32)strtoul(text.c_str() + pos + strlen(name) + 1, NULL, 10);
+   return TRUE;
 }
 
 EXTERN BOOL PlatformWriteUserUInt(const char *store, const char *name, uint32 value)
 {
-   char path[300], tmp[310], line[160];
-   size_t len = name ? strlen(name) : 0;
-   FILE *in, *out;
    if (!name) return FALSE;
-   UserStorePath(store, path, sizeof(path));
-   snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-   out = fopen(tmp, "w");
-   if (!out) return FALSE;
-   if ((in = fopen(path, "r")) != NULL)
+   sUserStore &us = LoadUserStore(store);
+   char line[160];
+   snprintf(line, sizeof(line), "%s=%u\n", name, (unsigned)value);
+   const size_t pos = FindUserLine(us.text, name);
+   if (pos != std::string::npos)
    {
-      while (fgets(line, sizeof(line), in))
-         if (strncmp(line, name, len) || line[len] != '=')
-            fputs(line, out);
-      fclose(in);
+      size_t end = us.text.find('\n', pos);
+      end = end == std::string::npos ? us.text.size() : end + 1;
+      if (!us.text.compare(pos, end - pos, line))
+         return TRUE;   // unchanged: no file write
+      us.text.replace(pos, end - pos, line);
    }
-   fprintf(out, "%s=%u\n", name, (unsigned)value);
-   fclose(out);
-   remove(path);
-   return rename(tmp, path) == 0;
+   else
+      us.text += line;
+
+   char path[300];
+   UserStorePath(store, path, sizeof(path));
+   FILE *out = fopen(path, "w");
+   if (!out) return FALSE;
+   const bool ok = fwrite(us.text.data(), 1, us.text.size(), out) == us.text.size();
+   return fclose(out) == 0 && ok;
+}
+
+// Write cache for one file. Opening, creating and closing files on the
+// memory card or on FAT over BDM costs far more than the data: the options
+// menu rewrote user.bnd twice (bindings, then appended controls) for ~3 s.
+// Between Begin and End, PlatformCachedFopen of that path writes to RAM;
+// End writes the file once, and only if its content changed.
+namespace {
+struct sFileCache { bool active = false; std::string path, data; };
+sFileCache g_fileCache;
+
+ssize_t FileCacheWrite(void *, const char *buf, size_t size)
+{
+   g_fileCache.data.append(buf, size);
+   return (ssize_t)size;
+}
+
+bool ReadWholeFile(const char *path, std::string &out)
+{
+   FILE *f = fopen(path, "rb");
+   if (!f) return false;
+   char buf[1024];
+   size_t n;
+   out.clear();
+   while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+      out.append(buf, n);
+   fclose(f);
+   return true;
+}
+}
+
+extern "C" void PlatformFileCacheBegin(const char *path)
+{
+   g_fileCache.active = true;
+   g_fileCache.path = path;
+   if (!ReadWholeFile(path, g_fileCache.data))
+      g_fileCache.data.clear();
+}
+
+extern "C" FILE *PlatformCachedFopen(const char *path, const char *mode)
+{
+   if (!g_fileCache.active || g_fileCache.path != path || (mode[0] != 'w' && mode[0] != 'a'))
+      return fopen(path, mode);
+   if (mode[0] == 'w')
+      g_fileCache.data.clear();
+   cookie_io_functions_t functions = {};
+   functions.write = FileCacheWrite;
+   return fopencookie(nullptr, "a", functions);
+}
+
+extern "C" void PlatformFileCacheEnd(void)
+{
+   if (!g_fileCache.active) return;
+   g_fileCache.active = false;
+   std::string old;
+   if (ReadWholeFile(g_fileCache.path.c_str(), old) && old == g_fileCache.data)
+      return;   // unchanged
+   if (FILE *f = fopen(g_fileCache.path.c_str(), "wb"))
+   {
+      fwrite(g_fileCache.data.data(), 1, g_fileCache.data.size(), f);
+      fclose(f);
+   }
 }
 
 EXTERN const char *PlatformGetLanguageCode(void) { return "en"; }
@@ -355,9 +466,14 @@ EXTERN void PlatformDiagnosticsStartSession(const char *application, int, const 
 {
    snprintf(g_diagnosticsPath, sizeof(g_diagnosticsPath),
             "%s%sdarkengine-diagnostics.log", g_ps2DataRoot, Sep(g_ps2DataRoot));
-   g_diagnostics = fopen(g_diagnosticsPath, "w");
-   if (g_diagnostics)
-      fprintf(g_diagnostics, "session %s (ps2)\n", application ? application : "");
+   // Opened per line and closed again (see DiagnosticsAppend): FAT on BDM
+   // only records the file size on close, and the console is usually
+   // switched off with the game still running.
+   remove(g_diagnosticsPath);
+   g_diagnostics = (FILE *)1;
+   char line[300];
+   snprintf(line, sizeof(line), "session %s (ps2)\n", application ? application : "");
+   DiagnosticsAppend(line);
 }
 
 EXTERN void PlatformDiagnosticsInstallCrashHandlers(void) {}
@@ -366,9 +482,10 @@ EXTERN void PlatformDiagnosticsLog(const char *severity, const char *subsystem,
                                    const char *message)
 {
    if (!g_diagnostics) return;
-   fprintf(g_diagnostics, "[%s] %s: %s\n", severity ? severity : "",
-           subsystem ? subsystem : "", message ? message : "");
-   fflush(g_diagnostics);
+   char line[1024];
+   snprintf(line, sizeof(line), "[%s] %s: %s\n", severity ? severity : "",
+            subsystem ? subsystem : "", message ? message : "");
+   DiagnosticsAppend(line);
 }
 
 EXTERN void PlatformDiagnosticsLogStack(const char *, const char *, int) {}
@@ -385,7 +502,7 @@ EXTERN void PlatformDebugBreak(void) { __builtin_trap(); }
 
 EXTERN void PlatformExitProcess(int status)
 {
-   if (g_diagnostics) fclose(g_diagnostics);
+   g_diagnostics = NULL;
    exit(status);
 }
 

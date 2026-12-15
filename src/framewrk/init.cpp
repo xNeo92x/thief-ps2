@@ -139,6 +139,15 @@ static void LoadUserVideoSettings(void)
    uint32 fit;
    uint32 gamma_milli;
 
+#ifdef DARK_PLATFORM_PS2
+   // The retail cam.cfg asks for 800x600. The PS2 outputs 640x448/480
+   // and the larger canvas costs ~1 MB of its 32 MB, so default to
+   // 640x480; a resolution chosen in the options still overrides this.
+   {
+      int dimensions[2] = { 640, 480 };
+      config_set_value("game_screen_size", CONFIG_INT_TYPE, dimensions, 2);
+   }
+#endif
    if (PlatformReadUserUInt(kUserSettingsStore, "VideoSettingsVersion",
                             &version) &&
        (version == 1 || version == 2))

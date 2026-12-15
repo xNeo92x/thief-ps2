@@ -1,3 +1,8 @@
+#ifdef DARK_PLATFORM_PS2
+#include <malloc.h>
+#include <unistd.h>
+#include <stdio.h>
+#endif
 #include <storeapi.h>
 #include <storeman.h>
 #include <resman.h>
@@ -223,7 +228,13 @@ HRESULT cResMan::Init()
 	cacheDesc.pID = &IID_IResMan;
 	cacheDesc.pContext = this;
 	cacheDesc.pfnCallback = ResCacheCallback;
+#ifdef DARK_PLATFORM_PS2
+	// Unlocked resources stay cached until this limit. Unlimited on the PC;
+	// on the PS2 (32 MB, no paging) the cache otherwise fills the heap.
+	cacheDesc.nMaxBytes = 2 * 1024 * 1024;
+#else
 	cacheDesc.nMaxBytes = -1;
+#endif
 	cacheDesc.nMaxItems = -1;
 	cacheDesc.flags = 0;
 
@@ -1314,7 +1325,20 @@ void* cResMan::DoLockResource(IRes* pResource, cResourceTypeData* pData)
 					pData->m_pData = pResControl->LoadData(&pData->m_nSize, 0, &m_DefResMem);
 
 				if (!pData->m_pData)
+				{
+#ifdef DARK_PLATFORM_PS2
+					// TEMP: is the heap exhausted?
+					{
+						struct mallinfo mi = mallinfo();
+						size_t big = 0;
+						for (size_t sz = 16u << 20; sz >= 4096; sz /= 2)
+							if (void* t = malloc(sz)) { free(t); big = sz; break; }
+						printf("[res] fail %s arena=%d free=%d largest>=%u brk=%p\n", pData->GetName(),
+						       mi.arena, mi.fordblks, (unsigned)big, sbrk(0));
+					}
+#endif
 					CriticalMsg1("Failed to load resource data %s", pData->GetName());
+				}
 
 				m_pResStats->LogStatRes(pResource, eResourceStats::NewLoad);
 				m_pResStats->LogStatRes(pResource, eResourceStats::MemAlloced);

@@ -387,12 +387,19 @@ static void MoveGamepadMenuCursor(const sGamepadState *state)
 
    // Either stick can point the menu cursor.  If both are displaced, use the
    // one moved farther so the two inputs cannot fight or double the speed.
+#ifdef DARK_PLATFORM_PS2
+   // The left stick steps between menu buttons (cModalButtonPanel); only the
+   // right stick points the cursor.
+   const float x = state->right_x;
+   const float y = state->right_y;
+#else
    const float leftMagnitude = state->left_x * state->left_x +
       state->left_y * state->left_y;
    const float rightMagnitude = state->right_x * state->right_x +
       state->right_y * state->right_y;
    const float x = rightMagnitude > leftMagnitude ? state->right_x : state->left_x;
    const float y = rightMagnitude > leftMagnitude ? state->right_y : state->left_y;
+#endif
    const float scaledX = x * (float)fabs(x) * gGamepadMenuCursorSpeed;
    const float scaledY = -y * (float)fabs(y) * gGamepadMenuCursorSpeed;
 

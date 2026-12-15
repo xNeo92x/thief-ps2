@@ -7,6 +7,9 @@
 
 #include <appagg.h>
 #include <drksavui.h>
+#ifdef DARK_PLATFORM_PS2
+extern "C" FILE *PlatformCachedFopen(const char *path, const char *mode);
+#endif
 #include <gadtext.h>
 #include <drkpanl.h>
 #include <drkmislp.h>
@@ -617,7 +620,11 @@ void cSaveBndPanel::DoFileOp(int which)
 
 void cSaveBndPanel::BndAppendControls (char *fname)
 {
+#ifdef DARK_PLATFORM_PS2
+   FILE *fp = PlatformCachedFopen (fname, "ab");
+#else
    FILE *fp = fopen (fname, "ab");
+#endif
 
    if (fp)
    {

@@ -250,6 +250,11 @@ EXTERN errtype RadioButtonSetSelection(ButtonList* bl, int new_sel);
 
 extern errtype ButtonListDestroy(ButtonList* button);
 
+// Pad/console menu navigation: the absolute rectangles of every button in
+// every live, visible button list (tabs and sub-panels included). Returns
+// the number written to out.
+EXTERN int ButtonListNavTargets(Rect* out, int max);
+
 //--------------------------------------------
 // ButtonListEnableKeyboard
 //

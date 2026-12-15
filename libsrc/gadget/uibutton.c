@@ -604,6 +604,51 @@ void buttonlist_draw_func(void* data, LGadBox* box)
 
 
 
+// Live button lists, for ButtonListNavTargets.
+#define kMaxNavLists 32
+static ButtonList* gNavLists[kMaxNavLists];
+
+static void nav_register(ButtonList* list)
+{
+   int i;
+   for (i = 0; i < kMaxNavLists; i++)
+      if (gNavLists[i] == list) return;
+   for (i = 0; i < kMaxNavLists; i++)
+      if (!gNavLists[i]) { gNavLists[i] = list; return; }
+}
+
+static void nav_unregister(ButtonList* list)
+{
+   int i;
+   for (i = 0; i < kMaxNavLists; i++)
+      if (gNavLists[i] == list) gNavLists[i] = NULL;
+}
+
+int ButtonListNavTargets(Rect* out, int max)
+{
+   int i, b, count = 0;
+   for (i = 0; i < kMaxNavLists; i++)
+   {
+      ButtonList* list = gNavLists[i];
+      Region* reg;
+      int ox = 0, oy = 0;
+      if (!list || !list->rvec) continue;
+      reg = &ButtonListRegion(list);
+      if (reg->status_flags & INVISIBLE_FLAG) continue;
+      // rvec is in the coordinates of the list's parent region.
+      if (reg->parent) { ox = reg->parent->abs_x; oy = reg->parent->abs_y; }
+      for (b = 0; b < list->num_buttons && count < max; b++)
+      {
+         Rect r = list->rvec[b];
+         if (RectWidth(&r) <= 0 || RectHeight(&r) <= 0) continue;
+         r.ul.x += ox; r.lr.x += ox;
+         r.ul.y += oy; r.lr.y += oy;
+         out[count++] = r;
+      }
+   }
+   return count;
+}
+
 errtype ButtonListInit(Region* parent, ButtonList* list, int z, int n, Rect rvec[], ButtonDisplay dvec[],ulong flags)
 {
    errtype err;
@@ -648,6 +693,7 @@ errtype ButtonListInit(Region* parent, ButtonList* list, int z, int n, Rect rvec
    list->flags = flags;
    if (flags & BLIST_RADIO_FLAG)
       RadioButtonSetSelection(list,0);
+   nav_register(list);
    return OK;
 }
 
@@ -665,6 +711,7 @@ errtype RadioButtonSetSelection(ButtonList* list, int new_sel)
 errtype ButtonListDestroy(ButtonList* list)
 {
    //   uiReleaseFocus(&ButtonListRegion(list),UI_EVENT_MOUSE_MOVE);
+   nav_unregister(list);
    Free(list->statevec);
    list->statevec = 0;
    return ButtonGadgDestroy(&list->gadg);

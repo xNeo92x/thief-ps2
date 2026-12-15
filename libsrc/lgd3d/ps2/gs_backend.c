@@ -125,6 +125,8 @@ static struct
    uint32_t displayBuffer;     // CT16 display buffer VRAM address
    int poolFirstPage, poolPages;
    int clutFirstPage;
+   struct { const void *pixels; int width, height, rowBytes, depth; const uint8_t *palette; } pending;
+   int displayDirect;
    uint8_t pageOwner[MAX_VRAM_PAGES];   // 1 = used
    sGsTex *clutOwner[CLUT_PAGES * CLUTS_PER_PAGE];
    uint32_t clutOwnerKind;              // bit per slot: 1 = luma clut
@@ -144,7 +146,8 @@ static struct
    uint32_t statUploadBytes, statDraws, statFlushes;
    FILE *trace;
    // canvas strips
-   sGsTex *strip8, *strip16;
+   sGsTex *strip8[2], *strip16[2];
+   int stripNext;
    const uint8_t *canvas; int canvasW, canvasH, canvasRow, canvasDepth;
    uint32_t canvasPal[256];
 } G;
@@ -194,10 +197,50 @@ static void lru_touch(sGsTex *t)
    if (!G.lruTail) G.lruTail = t;
 }
 
+// RGB565 canvas pixel -> gamma-corrected GS RGBA32 (alpha 0x80), built lazily.
+static uint32_t g_lut565[65536] __attribute__((aligned(64)));
+static int g_lut565Valid;
+// Without gamma the RGB565 channels map to disjoint output bits, so one
+// table per source byte (2 KB, fits the EE's 8 KB data cache) suffices:
+// out = hi[c >> 8] | lo[c & 0xff].
+static uint32_t g_lut565Hi[256] __attribute__((aligned(64)));
+static uint32_t g_lut565Lo[256] __attribute__((aligned(64)));
+static int g_lutLinear;
+
+// Opaque 16-bit canvases (menus, loading screens) keep their converted CT32
+// copy and the 16-bit source of the last frame: only rows that changed are
+// converted again, and the strips upload straight from the CT32 copy.
+static struct {
+   uint32_t *conv;     // w * h CT32, 128-byte aligned (DMA source); written
+                       // through UCAB only, so it is never in the D-cache
+   uint64_t *hash;     // h * 2 row checksums of the last converted source
+   int w, h, valid;
+} g_canvasCache;
+static int g_canvasCacheOff;
+
+// Called when the heap runs out (src/entry/ps2_alloc.c): the 1.2 MB canvas
+// copy only speeds up animated menus, so it goes first. Canvases are then
+// converted strip by strip without the cache.
+void Ps2LowMemory(void)
+{
+   if (g_canvasCache.conv || g_canvasCache.hash) {
+      free(g_canvasCache.conv);
+      free(g_canvasCache.hash);
+      g_canvasCache.conv = NULL;
+      g_canvasCache.hash = NULL;
+      g_canvasCache.valid = 0;
+      g_canvasCache.w = g_canvasCache.h = 0;
+      printf("[gs] low memory: canvas cache released\n");
+   }
+   g_canvasCacheOff = 1;
+}
+
 static void build_gamma(float gamma)
 {
    int i;
    G.gamma = gamma;
+   g_lut565Valid = 0;
+   g_canvasCache.valid = 0;
    for (i = 0; i < 256; ++i)
       G.gammaLut[i] = clamp_u8(powf(i / 255.0f, gamma) * 255.0f + 0.5f);
 }
@@ -205,21 +248,55 @@ static void build_gamma(float gamma)
 // ---------------------------------------------------------------------------
 // GIF packet emission (into gsKit's current draw queue)
 
+static void flush_queue(void);
+
+// The one-shot queue is 2 x 256 KB instead of gsKit's 2 x 1 MB default
+// (the PS2 has 32 MB for everything). Run the queue early when a packet
+// would not fit.
+#define GS_QUEUE_BYTES (256 * 1024)
+static void queue_reserve(int bytes)
+{
+   GSQUEUE *q = G.gs->CurQueue;
+   if ((uint8_t *)q->pool_cur + bytes + 256 > (uint8_t *)q->pool_max[q->dbuf])
+      flush_queue();
+}
+#define gs_heap_alloc(qsize, bsize, type) \
+   (queue_reserve((bsize) + 16), gsKit_heap_alloc(G.gs, (qsize), (bsize), (type)))
+
 static void ad_regs(int count, const uint64_t *pairs)   // pairs: value, reg
 {
    int i;
-   uint64_t *p = gsKit_heap_alloc(G.gs, count, count * 16, GIF_AD);
+   uint64_t *p = gs_heap_alloc(count, count * 16, GIF_AD);
    *p++ = GIF_TAG_AD(count);
    *p++ = GIF_AD;
    for (i = 0; i < count * 2; ++i)
       *p++ = pairs[i];
 }
 
+// The GIF only outputs a tag's PRIM field (PRE=1) in PACKED mode; REGLIST
+// packets ignore it and draw with whatever PRIM was last written (usually
+// nothing visible). Every REGLIST draw sets PRIM through A+D first.
+static void set_prim(uint64_t prim)
+{
+   uint64_t r[2] = { prim, GS_PRIM };
+   ad_regs(1, r);
+}
+
+unsigned Ps2GsBatch(void) { return (unsigned)G.batch; }
+extern volatile const char *g_ps2Where;
+
 static void flush_queue(void)
 {
    FlushCache(0);              // EE texture copies are DMA REF sources
+   g_ps2Where = "gif";
    gsKit_queue_exec(G.gs);
+   // gsKit_queue_exec only starts the GIF DMA. Strip and texture uploads are
+   // REF tags into EE buffers that get rewritten right after a flush, so wait
+   // until the DMA has read them (otherwise the first canvas strip showed
+   // rows of a later strip).
+   dmaKit_wait(DMA_CHANNEL_GIF, 0);
    ++G.batch;
+   g_ps2Where = "game";
    ++G.statFlushes;
    // Free textures that were destroyed while still queued.
    while (G.pendingFree) {
@@ -330,6 +407,7 @@ static void upload_clut(sGsTex *t, int luma)
       return;
    }
    // 16x16 CT32 block; TEXFLUSH is appended by gsKit.
+   queue_reserve(4096);
    gsKit_texture_send_inline(G.gs, (u32 *)src, 16, 16, clut_addr(*slot),
                              GS_PSM_CT32, 1, GS_CLUT_PALLETE);
    G.statUploadBytes += CLUT_BYTES;
@@ -345,6 +423,7 @@ static int make_resident(sGsTex *t, int luma)
       t->dirty = 1;
    }
    if (t->dirty) {
+      queue_reserve(4096);
       gsKit_texture_send_inline(G.gs, (u32 *)t->mem, t->w, t->h,
          (u32)t->vramPage * GS_PAGE_BYTES, t->psm, t->tbw, GS_CLUT_TEXTURE);
       G.statUploadBytes += t->bytes;
@@ -474,13 +553,35 @@ static int palettize(const uint8_t *rgba, int w, int h, int rowBytes,
    return 1;
 }
 
+// Set by the texture loader for lightmaps (src/portal/porthw.c makes them
+// 32-bit with RGB_LIGHTING). Lightmaps are only ever applied through their
+// luminance (lumaClut), so one with more than 256 colours is stored as a grey
+// T8 of its luminance instead of CT32, which the lightmap passes can't use.
+int g_ps2TexLumaFallback;
+
+static int luma_texture(const uint8_t *rgba, int w, int h, int rowBytes,
+                        uint8_t *idx, uint32_t *pal)
+{
+   int x, y;
+   for (y = 0; y < h; ++y) {
+      const uint8_t *s = rgba + y * rowBytes;
+      for (x = 0; x < w; ++x, s += 4)
+         idx[y * w + x] = (uint8_t)((s[0] * 77 + s[1] * 150 + s[2] * 29) >> 8);
+   }
+   for (x = 0; x < 256; ++x)
+      pal[x] = 0xff000000u | (x << 16) | (x << 8) | x;
+   return 1;
+}
+
 static int fill_texture(sGsTex *t, const void *rgba, int rowBytes)
 {
    uint8_t *idx = aligned_alloc128(t->w * t->h);
    uint32_t pal[256];
    int grey;
    if (!idx) return 0;
-   if (palettize((const uint8_t *)rgba, t->w, t->h, rowBytes, idx, pal, &grey)) {
+   if (palettize((const uint8_t *)rgba, t->w, t->h, rowBytes, idx, pal, &grey) ||
+       (g_ps2TexLumaFallback &&
+        (grey = luma_texture((const uint8_t *)rgba, t->w, t->h, rowBytes, idx, pal)))) {
       free(t->mem);
       t->mem = idx;
       t->psm = GS_PSM_T8;
@@ -512,6 +613,7 @@ static int fill_texture(sGsTex *t, const void *rgba, int rowBytes)
                GS_PAGE_BYTES - 1) / GS_PAGE_BYTES;
    SyncDCache(t->mem, t->mem + t->bytes);
    t->dirty = 1;
+   g_ps2TexLumaFallback = 0;     // the hint covers one texture only
    return 1;
 }
 
@@ -577,7 +679,14 @@ static void emit_vertices(int primitive, const sRenderBackendVertex *v, int coun
    uint64_t primReg = GS_SETREG_PRIM(prim, 1, textured, fog, abe, 0, 0, 0, 0);
    uint64_t regs = ((uint64_t)GS_RGBAQ) | ((uint64_t)GS_ST << 4) |
                    ((uint64_t)GS_XYZF2 << 8);
-   int done = 0;
+   int done = 0, tri = -1;
+   // Repeating textures on big surfaces (floors, columns) have texture
+   // coordinates far from 0. The GS turns S/Q into a fixed-point texel
+   // address with limited range and precision, so large coordinates make the
+   // texture swim. Shift each triangle by the integer part of its smallest
+   // u and v; with REPEAT wrapping this samples the same texels.
+   const int rebase = textured && step == 3 && G.st.wrap[useUv1 ? 1 : 0];
+   float du = 0.0f, dv = 0.0f;
    count -= count % step;
 
    while (done < count) {
@@ -586,16 +695,30 @@ static void emit_vertices(int primitive, const sRenderBackendVertex *v, int coun
       if (n > VERTS_PER_PACKET) n = VERTS_PER_PACKET;
       words = n * 3;
       qw = (words + 1) / 2;
-      p = gsKit_heap_alloc(G.gs, qw, qw * 16, GIF_AD);
+      set_prim(primReg);
+      p = gs_heap_alloc(qw, qw * 16, GIF_AD);
       *p++ = GIF_TAG(n, 1, 1, primReg, GSKIT_GIF_FLG_REGLIST, 3);
       *p++ = regs;
       for (i = 0; i < n; ++i) {
          const sRenderBackendVertex *s = &v[done + i];
          float q = s->rhw > 0.0f ? s->rhw : 1.0f;
          float u = useUv1 ? s->u1 : s->u0, vv = useUv1 ? s->v1 : s->v0;
+         if (rebase && (done + i) / 3 != tri) {
+            const sRenderBackendVertex *t0 = &v[(done + i) / 3 * 3];
+            float mu = useUv1 ? t0[0].u1 : t0[0].u0, mv = useUv1 ? t0[0].v1 : t0[0].v0;
+            int k;
+            for (k = 1; k < 3; ++k) {
+               float tu = useUv1 ? t0[k].u1 : t0[k].u0, tv = useUv1 ? t0[k].v1 : t0[k].v0;
+               if (tu < mu) mu = tu;
+               if (tv < mv) mv = tv;
+            }
+            du = floorf(mu); dv = floorf(mv);
+            tri = (done + i) / 3;
+         }
+         if (rebase) { u -= du; vv -= dv; }
          union { float f; uint32_t u; } qf, sf, tf;
-         uint32_t x = (uint32_t)((s->x * G.sx + G.gs->OffsetX) * 16.0f);
-         uint32_t y = (uint32_t)((s->y * G.sy + G.gs->OffsetY) * 16.0f);
+         uint32_t x = (uint32_t)(s->x * G.sx * 16.0f + G.gs->OffsetX);
+         uint32_t y = (uint32_t)(s->y * G.sy * 16.0f + G.gs->OffsetY);
          float zf = s->z < 0.0f ? 0.0f : (s->z > 1.0f ? 1.0f : s->z);
          uint32_t z = (uint32_t)((1.0f - zf) * 16777215.0f);   // GEQUAL depth
          uint8_t fogv = clamp_u8(s->fog * 255.0f + 0.5f);
@@ -649,7 +772,15 @@ int RenderBackendGetLogicalSize(int *width, int *height)
 int RenderBackendClientToLogicalPoint(int *x, int *y) { return x && y && G.open; }
 int RenderBackendLogicalToClientPoint(int *x, int *y) { return x && y && G.open; }
 
+static const uint32_t g_clearRGB = 0;   // clear colour, 0xBBGGRR
+
+static void fill_rect(int x0, int y0, int x1, int y1, int color, int depth, uint32_t rgb);
 static void clear_rect(int x0, int y0, int x1, int y1, int color, int depth)
+{
+   fill_rect(x0, y0, x1, y1, color, depth, g_clearRGB);
+}
+
+static void fill_rect(int x0, int y0, int x1, int y1, int color, int depth, uint32_t rgb)
 {
    // Untextured sprite; Z = 0 is "farthest" in GEQUAL.
    uint64_t r[8];
@@ -662,16 +793,20 @@ static void clear_rect(int x0, int y0, int x1, int y1, int color, int depth)
    r[4] = GS_SETREG_TEST_1(0, 0, 0, 0, 0, 0, 1, ZTST_ALWAYS);
    r[5] = GS_TEST_1;
    ad_regs(3, r);
-   p = gsKit_heap_alloc(G.gs, 3, 48, GIF_AD);
+   // gsKit_heap_alloc sizes exclude the GIF tag qword it reserves itself:
+   // 3 regs + padding = 2 qwords. A larger size leaves stale qwords in the
+   // packet that the GIF parses as tags and can stall on.
+   set_prim(GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 0, 0, 0, 0, 0, 0, 0));
+   p = gs_heap_alloc(2, 32, GIF_AD);
    *p++ = GIF_TAG(1, 1, 1, GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 0, 0, 0, 0, 0, 0, 0),
                   GSKIT_GIF_FLG_REGLIST, 3);
    *p++ = GS_RGBAQ | ((uint64_t)GS_XYZ2 << 4) | ((uint64_t)GS_XYZ2 << 8) |
           ((uint64_t)GIF_NOP << 12);
-   *p++ = GS_SETREG_RGBAQ(0, 0, 0, 0x80, 0x3f800000);
-   *p++ = GS_SETREG_XYZ((uint32_t)((x0 * G.sx + G.gs->OffsetX) * 16.0f),
-                        (uint32_t)((y0 * G.sy + G.gs->OffsetY) * 16.0f), 0);
-   *p++ = GS_SETREG_XYZ((uint32_t)((x1 * G.sx + G.gs->OffsetX) * 16.0f),
-                        (uint32_t)((y1 * G.sy + G.gs->OffsetY) * 16.0f), 0);
+   *p++ = GS_SETREG_RGBAQ(rgb & 0xff, (rgb >> 8) & 0xff, (rgb >> 16) & 0xff, 0x80, 0x3f800000);
+   *p++ = GS_SETREG_XYZ((uint32_t)(x0 * G.sx * 16.0f + G.gs->OffsetX),
+                        (uint32_t)(y0 * G.sy * 16.0f + G.gs->OffsetY), 0);
+   *p++ = GS_SETREG_XYZ((uint32_t)(x1 * G.sx * 16.0f + G.gs->OffsetX),
+                        (uint32_t)(y1 * G.sy * 16.0f + G.gs->OffsetY), 0);
    *p++ = 0;
 }
 
@@ -744,6 +879,15 @@ int RenderBackendUpdateTexture(void *texture, int width, int height,
    oldPages = t->pages;
    if (!fill_texture(t, rgba, rowBytes ? rowBytes : width * 4)) return 0;
    if (t->pages != oldPages) release_vram(t);
+   return 1;
+}
+
+// Runs the GS queue if textures destroyed while queued are waiting to be
+// freed. Returns 1 if that released memory.
+int RenderBackendReclaim(void)
+{
+   if (!G.pendingFree) return 0;
+   flush_queue();
    return 1;
 }
 
@@ -865,12 +1009,13 @@ void RenderBackendPs2FrameStats(uint32_t *uploadBytes, uint32_t *draws, uint32_t
 // pixels are sent while a 3D scene is under the overlay.
 
 #define STRIP_LINES 32
+#define TRACE(...) do { } while (0)
 
 static void draw_strip_sprite(sGsTex *t, int y0, int lines, int srcW,
                               int dstX0, int dstY0, int dstX1, int dstY1,
                               int alphaTest)
 {
-   uint64_t r[10], *p;
+   uint64_t r[14], *p;
    r[0] = GS_SETREG_FRAME_1(G.gs->ScreenBuffer[0] / 8192, G.width / 64, GS_PSM_CT32, 0);
    r[1] = GS_FRAME_1;
    r[2] = GS_SETREG_ZBUF_1(G.gs->ZBuffer / 8192, G.gs->PSMZ, 1);
@@ -881,24 +1026,36 @@ static void draw_strip_sprite(sGsTex *t, int y0, int lines, int srcW,
    r[7] = GS_TEX0_1;
    r[8] = GS_SETREG_TEX1_1(0, 0, 0, 0, 0, 0, 0);
    r[9] = GS_TEX1_1;
-   ad_regs(5, r);
-   p = gsKit_heap_alloc(G.gs, 2, 32, GIF_AD);
+   // CLAMP is left over from earlier draws (or a 0..0 region clamp after
+   // reset, which samples only texel 0,0); the strip was just uploaded, so
+   // drop stale texture-cache lines too.
+   r[10] = GS_SETREG_CLAMP(WRAP_CLAMP, WRAP_CLAMP, 0, 0, 0, 0);
+   r[11] = GS_CLAMP_1;
+   r[12] = 0;
+   r[13] = GS_TEXFLUSH;
+   ad_regs(7, r);
+   set_prim(GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 1, 0, 0, 0, 1, 0, 0));
+   p = gs_heap_alloc(2, 32, GIF_AD);
    *p++ = GIF_TAG(1, 1, 1, GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 1, 0, 0, 0, 1, 0, 0),
                   GSKIT_GIF_FLG_REGLIST, 4);
    *p++ = GS_UV | ((uint64_t)GS_XYZ2 << 4) | ((uint64_t)GS_UV << 8) |
           ((uint64_t)GS_XYZ2 << 12);
    *p++ = GS_SETREG_UV(0, 0);
-   *p++ = GS_SETREG_XYZ((uint32_t)((dstX0 + G.gs->OffsetX) * 16),
-                        (uint32_t)((dstY0 + G.gs->OffsetY) * 16), 0);
+   *p++ = GS_SETREG_XYZ((uint32_t)(dstX0 * 16 + G.gs->OffsetX),
+                        (uint32_t)(dstY0 * 16 + G.gs->OffsetY), 0);
    *p++ = GS_SETREG_UV(srcW << 4, lines << 4);
-   *p++ = GS_SETREG_XYZ((uint32_t)((dstX1 + G.gs->OffsetX) * 16),
-                        (uint32_t)((dstY1 + G.gs->OffsetY) * 16), 0);
+   *p++ = GS_SETREG_XYZ((uint32_t)(dstX1 * 16 + G.gs->OffsetX),
+                        (uint32_t)(dstY1 * 16 + G.gs->OffsetY), 0);
    (void)y0;
 }
 
-static sGsTex *strip_texture(int psm)
+// Canvas strips alternate between two textures. A queue flush only waits
+// for the DMA, not for the GS to finish drawing, so uploading the next strip
+// over the one still being drawn showed rows of the next strip at the top
+// of the previous one.
+static sGsTex *strip_texture_n(int psm, int n)
 {
-   sGsTex **slot = psm == GS_PSM_T8 ? &G.strip8 : &G.strip16;
+   sGsTex **slot = psm == GS_PSM_T8 ? &G.strip8[n] : &G.strip16[n];
    if (!*slot) {
       sGsTex *t = (sGsTex *)calloc(1, sizeof(*t));
       t->w = 640; t->h = STRIP_LINES;
@@ -919,7 +1076,70 @@ static sGsTex *strip_texture(int psm)
    return *slot;
 }
 
+static sGsTex *strip_texture(int psm)
+{
+   G.stripNext ^= 1;
+   return strip_texture_n(psm, G.stripNext);
+}
+
 // Draw a legacy canvas (8-bit + palette, or 16-bit RGB565) to the frame.
+static int g_convRows;   // TEMP perf
+static uint32_t g_tRows, g_tUpload, g_tSprite;
+static inline uint32_t perf_ticks(void);
+static void draw_canvas_cached(const void *pixels, int height, int rowBytes, int y0, int y1)
+{
+   const int w = g_canvasCache.w;
+   int y;
+   for (y = y0 - y0 % STRIP_LINES; y < y1; y += STRIP_LINES) {
+      const int lines = height - y < STRIP_LINES ? height - y : STRIP_LINES;
+      sGsTex *t = strip_texture(GS_PSM_CT32);
+      uint8_t *ownMem = t->mem;
+      int l, x;
+      uint32_t ta = perf_ticks(), tb;
+      for (l = 0; l < lines; ++l) {
+         const uint16_t *s16 = (const uint16_t *)((const uint8_t *)pixels + (y + l) * rowBytes);
+         const uint64_t *s64 = (const uint64_t *)s16;
+         uint64_t *hh = g_canvasCache.hash + (y + l) * 2;
+         uint64_t h1 = 0, h2 = 0;
+         uint32_t *d;
+         for (x = 0; x < w / 4; ++x) {
+            const uint64_t v = s64[x];
+            h1 += v;
+            h2 = ((h2 << 7) | (h2 >> 57)) ^ v;
+         }
+         if (g_canvasCache.valid && hh[0] == h1 && hh[1] == h2) continue;
+         hh[0] = h1; hh[1] = h2;
+         ++g_convRows;
+         // The row is in the D-cache now; write the result uncached
+         // accelerated (no line fills, no write-back before the DMA).
+         d = (uint32_t *)((uintptr_t)(g_canvasCache.conv + (y + l) * w) | 0x30000000u);
+         if (g_lutLinear) {
+            const uint32_t *s32 = (const uint32_t *)s16;
+            for (x = 0; x < w / 2; ++x) {
+               const uint32_t c2 = s32[x];
+               d[2 * x] = g_lut565Hi[(c2 >> 8) & 0xff] | g_lut565Lo[c2 & 0xff];
+               d[2 * x + 1] = g_lut565Hi[c2 >> 24] | g_lut565Lo[(c2 >> 16) & 0xff];
+            }
+         } else
+            for (x = 0; x < w; ++x) d[x] = g_lut565[s16[x]];
+      }
+      tb = perf_ticks(); g_tRows += tb - ta; ta = tb;
+      // The strip texture only lends its VRAM pages here: the upload reads
+      // the cached rows directly, so no EE buffer is reused within a batch.
+      t->mem = (uint8_t *)(g_canvasCache.conv + y * w);
+      t->w = w;
+      t->h = lines;
+      t->dirty = 1;
+      if (!make_resident(t, 0)) { t->mem = ownMem; return; }
+      t->mem = ownMem;
+      tb = perf_ticks(); g_tUpload += tb - ta; ta = tb;
+      draw_strip_sprite(t, y, lines, w,
+                        0, (int)(y * G.sy), (int)(w * G.sx), (int)((y + lines) * G.sy), 0);
+      g_tSprite += perf_ticks() - ta;
+   }
+   g_canvasCache.valid = 1;
+}
+
 static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
                         int depth, const uint8_t *palette, int transparent,
                         int y0, int y1)
@@ -927,17 +1147,60 @@ static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
    int psm = depth == 8 ? GS_PSM_T8 : GS_PSM_CT32;
    sGsTex *t = strip_texture(psm);
    int y, x, w = width > 1024 ? 1024 : width;
+   // The engine opens the display at one size (800x600) and later switches
+   // its screen mode (the menus run at 640x480); follow the canvas size.
+   if (width > 0 && height > 0 && (width != G.logicalW || height != G.logicalH)) {
+      G.logicalW = width;
+      G.logicalH = height;
+      G.sx = (float)G.width / width;
+      G.sy = (float)G.height / height;
+   }
    if (y0 < 0) y0 = 0;
    if (y1 > height) y1 = height;
+   if (psm != GS_PSM_T8 && !g_lut565Valid) {
+      uint32_t c;
+      for (c = 0; c < 65536; ++c) {
+         uint32_t r = (c >> 11) << 3, g = ((c >> 5) & 63) << 2, b = (c & 31) << 3;
+         g_lut565[c] = gamma_rgba(r | (g << 8) | (b << 16) | 0xff000000u, 1);
+      }
+      for (c = 0; c < 256; ++c) {
+         g_lut565Hi[c] = (((c >> 3) << 3) | (((c & 7) << 5) << 8)) | 0x80000000u;   // R, G high bits
+         g_lut565Lo[c] = (((c >> 5) << 2) << 8) | ((c & 31) << 19);                   // G low bits, B
+      }
+      g_lutLinear = G.gamma == 1.0f;
+      g_lut565Valid = 1;
+   }
    if (psm == GS_PSM_T8 && palette) {
-      int i;
-      for (i = 0; i < 256; ++i)
-         t->rawPal[i] = palette[i * 3] | (palette[i * 3 + 1] << 8) |
-                        (palette[i * 3 + 2] << 16) |
-                        ((transparent && i == 0) ? 0u : 0xff000000u);
-      build_cluts(t);
+      int i, n;
+      for (n = 0; n < 2; ++n) {
+         t = strip_texture_n(psm, n);
+         for (i = 0; i < 256; ++i)
+            t->rawPal[i] = palette[i * 3] | (palette[i * 3 + 1] << 8) |
+                           (palette[i * 3 + 2] << 16) |
+                           ((transparent && i == 0) ? 0u : 0xff000000u);
+         build_cluts(t);
+      }
+   }
+   if (psm != GS_PSM_T8 && !transparent && !g_canvasCacheOff) {
+      if (g_canvasCache.w != w || g_canvasCache.h != height) {
+         free(g_canvasCache.conv);
+         free(g_canvasCache.hash);
+         g_canvasCache.conv = (uint32_t *)aligned_alloc128(w * height * 4);
+         g_canvasCache.hash = (uint64_t *)malloc(height * 16);
+         // Drop any cache lines malloc left on the block before UCAB writes.
+         if (g_canvasCache.conv) SyncDCache(g_canvasCache.conv, g_canvasCache.conv + w * height);
+         g_canvasCache.w = w;
+         g_canvasCache.h = height;
+         g_canvasCache.valid = 0;
+      }
+      if (g_canvasCache.conv && g_canvasCache.hash && !(w & 3)) {
+         draw_canvas_cached(pixels, height, rowBytes, y0, y1);
+         return;
+      }
    }
    for (y = y0 - y0 % STRIP_LINES; y < y1; y += STRIP_LINES) {
+      t = strip_texture(psm);
+      TRACE("[gs] strip y=%d batch=%u upl=%u\n", y, (unsigned)G.batch, (unsigned)t->uploadBatch);
       int lines = height - y < STRIP_LINES ? height - y : STRIP_LINES, any = !transparent, l;
       // Reuse of the strip's EE buffer requires the previous strip's upload
       // to have executed.
@@ -951,13 +1214,42 @@ static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
          } else {
             uint32_t *d = (uint32_t *)t->mem + l * w;
             const uint16_t *s16 = (const uint16_t *)s;
-            for (x = 0; x < w; ++x) {
-               uint16_t c = s16[x];
-               uint32_t r = (c >> 11) << 3, g = ((c >> 5) & 63) << 2, b = (c & 31) << 3;
-               d[x] = gamma_rgba(r | (g << 8) | (b << 16) |
-                                 ((transparent && !c) ? 0u : 0xff000000u), 1);
-               any |= c != 0;
+            uint32_t orAll = 0;
+            if (!((uintptr_t)s & 7) && !(w & 3)) {
+               // Overlay canvases (the in-game HUD) are mostly empty rows:
+               // test a row with 64-bit loads before converting it.
+               const uint64_t *q = (const uint64_t *)s;
+               uint64_t o = 0;
+               for (x = 0; x < w / 4; ++x) o |= q[x];
+               if (!o) {
+                  memset(d, 0, w * 4);
+                  continue;
+               }
             }
+            if (g_lutLinear) {
+               // Two 1 KB tables instead of the 256 KB one: no D-cache misses.
+               const uint32_t *s32 = (const uint32_t *)s16;
+               for (x = 0; x < w / 2; ++x) {
+                  const uint32_t c2 = s32[x], lo = c2 & 0xffff, hi = c2 >> 16;
+                  d[2 * x] = (lo || !transparent) ? (g_lut565Hi[lo >> 8] | g_lut565Lo[lo & 0xff]) : 0;
+                  d[2 * x + 1] = (hi || !transparent) ? (g_lut565Hi[hi >> 8] | g_lut565Lo[hi & 0xff]) : 0;
+                  orAll |= c2;
+               }
+               if (w & 1) {
+                  const uint32_t c = s16[w - 1];
+                  d[w - 1] = (c || !transparent) ? (g_lut565Hi[c >> 8] | g_lut565Lo[c & 0xff]) : 0;
+                  orAll |= c;
+               }
+            } else {
+               for (x = 0; x < w; ++x) {
+                  uint32_t c = s16[x];
+                  d[x] = g_lut565[c];
+                  orAll |= c;
+               }
+               if (transparent)   // colour key: pixel 0 becomes fully transparent
+                  for (x = 0; x < w; ++x) if (!s16[x]) d[x] = 0;
+            }
+            if (orAll) any = 1;
          }
       }
       if (!any) continue;
@@ -965,7 +1257,9 @@ static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
       t->h = lines;
       SyncDCache(t->mem, t->mem + t->bytes);
       t->dirty = 1;
-      if (!make_resident(t, 0)) return;
+      TRACE("[gs]   upload %dx%d psm=%d page=%d bytes=%d\n", t->w, t->h, t->psm, t->vramPage, t->bytes);
+      if (!make_resident(t, 0)) { TRACE("[gs]   make_resident failed\n"); return; }
+      TRACE("[gs]   resident page=%d\n", t->vramPage);
       draw_strip_sprite(t, y, lines, w,
                         0, (int)(y * G.sy), (int)(w * G.sx), (int)((y + lines) * G.sy),
                         transparent);
@@ -993,8 +1287,16 @@ int RenderBackendClearOverlayPixels(void *pixels, int width, int height,
 
 static void blit_to_display(void)
 {
-   uint64_t r[12], *p;
+   uint64_t r[16], *p;
    int x;
+   // Region clamp to the draw buffer: the 1024x512 texture window would
+   // otherwise reach into the Z buffer below row G.height.
+   r[12] = GS_SETREG_CLAMP(GS_CMODE_REGION_CLAMP, GS_CMODE_REGION_CLAMP,
+                           0, G.width - 1, 0, G.height - 1);
+   r[13] = GS_CLAMP_1;
+   r[14] = 0;
+   r[15] = GS_TEXFLUSH;
+   ad_regs(2, r + 12);
    r[0] = GS_SETREG_FRAME_1(G.displayBuffer / 8192, G.width / 64, GS_PSM_CT16, 0);
    r[1] = GS_FRAME_1;
    r[2] = GS_SETREG_ZBUF_1(G.gs->ZBuffer / 8192, G.gs->PSMZ, 1);
@@ -1011,29 +1313,88 @@ static void blit_to_display(void)
    ad_regs(6, r);
    // 32-pixel columns keep the GS texture cache page-friendly.
    for (x = 0; x < G.width; x += 32) {
-      p = gsKit_heap_alloc(G.gs, 2, 32, GIF_AD);
+      set_prim(GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 1, 0, 0, 0, 1, 0, 0));
+      p = gs_heap_alloc(2, 32, GIF_AD);
       *p++ = GIF_TAG(1, 1, 1, GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 1, 0, 0, 0, 1, 0, 0),
                      GSKIT_GIF_FLG_REGLIST, 4);
       *p++ = GS_UV | ((uint64_t)GS_XYZ2 << 4) | ((uint64_t)GS_UV << 8) |
              ((uint64_t)GS_XYZ2 << 12);
       *p++ = GS_SETREG_UV(x << 4, 0);
-      *p++ = GS_SETREG_XYZ((uint32_t)((x + G.gs->OffsetX) * 16),
-                           (uint32_t)(G.gs->OffsetY * 16), 0);
+      *p++ = GS_SETREG_XYZ((uint32_t)(x * 16 + G.gs->OffsetX),
+                           (uint32_t)(G.gs->OffsetY), 0);
       *p++ = GS_SETREG_UV((x + 32) << 4, G.height << 4);
-      *p++ = GS_SETREG_XYZ((uint32_t)((x + 32 + G.gs->OffsetX) * 16),
-                           (uint32_t)((G.height + G.gs->OffsetY) * 16), 0);
+      *p++ = GS_SETREG_XYZ((uint32_t)((x + 32) * 16 + G.gs->OffsetX),
+                           (uint32_t)(G.height * 16 + G.gs->OffsetY), 0);
    }
    r[0] = 0;
    r[1] = GS_DTHE;
    ad_regs(1, r);
 }
 
+// TEMP perf: COP0 Count runs at the EE clock (294.912 MHz).
+static inline uint32_t perf_ticks(void) { uint32_t c; __asm__ volatile("mfc0 %0, $9" : "=r"(c)); return c; }
+static struct { uint32_t start, conv, flush, vsync, blit; int presents, full, rects, canvas, rectArea; } P;
+// TEMP profiler: a -pg build (DARK_PS2_GPROF, see build-ps2-prof) writes
+// gmon.out to host: after 15 s of menu.
+#ifdef DARK_PS2_GPROF
+#include <ps2prof.h>
+#endif
+static void prof_tick(void)
+{
+#ifdef DARK_PS2_GPROF
+   static int seconds;
+   ++seconds;
+   if (seconds == 5) { gprof_start(); printf("[prof] start\n"); }
+   if (seconds == 20) { gprof_stop("host:gmon.out", 1); printf("[prof] end\n"); }
+#endif
+}
+
+static void perf_report(void)
+{
+   uint32_t now = perf_ticks();
+   if (!P.start) { P.start = now; return; }
+   if (now - P.start < 294912000u) return;
+   printf("[perf] convRows=%d rows=%ums upload=%ums sprite=%ums linear=%d ", g_convRows,
+          (unsigned)(g_tRows / 294912u), (unsigned)(g_tUpload / 294912u), (unsigned)(g_tSprite / 294912u), g_lutLinear);
+   g_convRows = 0; g_tRows = g_tUpload = g_tSprite = 0;
+   { extern void Ps2AllocStats(unsigned *, unsigned *); unsigned pg, sb; struct mallinfo mi = mallinfo(); Ps2AllocStats(&pg, &sb); printf("[heap] used=%d arena=%d brk=%p slabPages=%u slabUsed=%u ", mi.uordblks, mi.arena, sbrk(0), pg, sb); }
+   { extern void Ps2UnalignedStats(uint32_t *, uint32_t *, uint32_t *); uint32_t n, pc, c; Ps2UnalignedStats(&n, &pc, &c); if (n) printf("[ua] total=%u top=%08x:%u ", (unsigned)n, (unsigned)pc, (unsigned)c); }
+   { extern unsigned Ps2StackUsed(void); printf("[stack] %u ", Ps2StackUsed()); }
+   { extern void Ps2ZoneReport(void); Ps2ZoneReport(); }
+   {
+      sGsTex *t; unsigned n = 0, bytes = 0, grey = 0, small = 0;
+      for (t = G.lruHead; t; t = t->next) {
+         ++n;
+         bytes += t->w * t->h * (t->psm == GS_PSM_T8 ? 1 : 4) + (t->rawPal ? 1024 : 0) + (t->clut ? 1024 : 0) + (t->lumaClut ? 1024 : 0);
+         grey += t->grey; small += t->w * t->h <= 4096;
+      }
+      printf("[tex] n=%u bytes=%u grey=%u small=%u ", n, bytes, grey, small);
+   }
+   printf("[perf] 1s: presents=%d full=%d rects=%d canvas=%d rectRows=%d | ms conv=%u flush=%u vsync=%u blit=%u\n",
+          P.presents, P.full, P.rects, P.canvas, P.rectArea,
+          P.conv / 294912u, P.flush / 294912u, P.vsync / 294912u, P.blit / 294912u);
+   memset(&P, 0, sizeof(P));
+   P.start = now;
+   prof_tick();
+}
+
 static void present_frame(void)
 {
+   uint32_t t0 = perf_ticks(), t1, t2;
+   ++P.presents;
+   TRACE("[gs] present: flush\n");
    flush_queue();            // render the frame into the CT32 draw buffer
+   t1 = perf_ticks(); P.flush += t1 - t0;
+   TRACE("[gs] present: vsync\n");
    gsKit_vsync_wait();       // VERIFY: blit must finish inside vblank
+   t2 = perf_ticks(); P.vsync += t2 - t1;
+   TRACE("[gs] present: blit\n");
+   if (G.displayDirect) { perf_report(); return; }
    blit_to_display();
    flush_queue();
+   P.blit += perf_ticks() - t2;
+   perf_report();
+
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,7 +1411,7 @@ bool Ps2DarkRenderOpen(int width, int height, const char *title)
    config_get_raw("ps2_video_height", lines, sizeof(lines));
    config_get_raw("ps2_lightmap_alpha", trick, sizeof(trick));
 
-   G.gs = gsKit_init_global();
+   G.gs = gsKit_init_global_custom(GS_QUEUE_BYTES, 64 * 1024);
    if (!strcmp(mode, "480p")) {
       // Progressive 31 kHz: best input for HDMI mods such as Retro GEM,
       // no interlace combing, full vertical resolution every frame.
@@ -1091,8 +1452,35 @@ bool Ps2DarkRenderOpen(int width, int height, const char *title)
    // CT16 display buffer, then CLUT pages, then the texture pool.
    G.displayBuffer = gsKit_vram_alloc(G.gs,
       gsKit_texture_size(G.width, G.height, GS_PSM_CT16), GSKIT_ALLOC_SYSBUFFER);
-   GS_SET_DISPFB1(G.displayBuffer / 8192, G.width / 64, GS_PSM_CT16, 0, 0);
-   GS_SET_DISPFB2(G.displayBuffer / 8192, G.width / 64, GS_PSM_CT16, 0, 0);
+   {
+      char direct[8] = "0";   // 1: display the CT32 draw buffer itself (single-buffered, flickers)
+      config_get_raw("ps2_display_direct", direct, sizeof(direct));
+      G.displayDirect = atoi(direct) != 0;
+   }
+   if (G.displayDirect) {
+      GS_SET_DISPFB1(G.gs->ScreenBuffer[0] / 8192, G.width / 64, GS_PSM_CT32, 0, 0);
+      GS_SET_DISPFB2(G.gs->ScreenBuffer[0] / 8192, G.width / 64, GS_PSM_CT32, 0, 0);
+   } else {
+      GS_SET_DISPFB1(G.displayBuffer / 8192, G.width / 64, GS_PSM_CT16, 0, 0);
+      GS_SET_DISPFB2(G.displayBuffer / 8192, G.width / 64, GS_PSM_CT16, 0, 0);
+   }
+   {
+      // gsKit shows the mode's full height (480 lines in 480p) even when the
+      // frame buffer has 448: the GS then scans out the 32 rows below the
+      // display buffer, i.e. the CLUT pages (a flickering coloured line at
+      // the bottom). Show exactly the buffer's rows, centred.
+      const int dh = G.height * (G.gs->MagV + 1);
+      if (G.gs->DH > dh) {
+         const int dx = G.gs->StartX + G.gs->StartXOffset;
+         const int dy = G.gs->StartY + G.gs->StartYOffset + (G.gs->DH - dh) / 2;
+         printf("[gs] display height %d -> %d\n", G.gs->DH, dh);
+         GS_SET_DISPLAY1(dx, dy, G.gs->MagH, G.gs->MagV, G.gs->DW - 1, dh - 1);
+         GS_SET_DISPLAY2(dx, dy, G.gs->MagH, G.gs->MagV, G.gs->DW - 1, dh - 1);
+      }
+   }
+   printf("[gs] display DW=%d DH=%d MagH=%d MagV=%d StartY=%d+%d\n", G.gs->DW, G.gs->DH, G.gs->MagH, G.gs->MagV, G.gs->StartY, G.gs->StartYOffset);
+   printf("[gs] open %dx%d mode=%s screen=0x%x display=0x%x direct=%d\n", G.width, G.height,
+          mode, (unsigned)G.gs->ScreenBuffer[0], (unsigned)G.displayBuffer, G.displayDirect);
    texBase = (G.gs->CurrentPointer + GS_PAGE_BYTES - 1) & ~(GS_PAGE_BYTES - 1);
    G.clutFirstPage = texBase / GS_PAGE_BYTES;
    G.poolFirstPage = G.clutFirstPage + CLUT_PAGES;
@@ -1111,6 +1499,25 @@ bool Ps2DarkRenderOpen(int width, int height, const char *title)
       ad_regs(1, r);
    }
    build_gamma(1.0f);
+   {
+      // Drawing environment for context 1. gsKit's OffsetX/OffsetY are
+      // already in GS 12.4 fixed point (2048 << 4): vertices are
+      // x * 16 + OffsetX, and XYOFFSET takes them unshifted.
+      uint64_t r[12];
+      r[0] = GS_SETREG_XYOFFSET_1(G.gs->OffsetX, G.gs->OffsetY);
+      r[1] = GS_XYOFFSET_1;
+      r[2] = GS_SETREG_SCISSOR_1(0, G.width - 1, 0, G.height - 1);
+      r[3] = GS_SCISSOR_1;
+      r[4] = 1;                   // PRMODECONT: attributes from PRIM
+      r[5] = GS_PRMODECONT;
+      r[6] = 1;                   // COLCLAMP: clamp, don't wrap
+      r[7] = GS_COLCLAMP;
+      r[8] = 0;                   // FBA_1 off
+      r[9] = GS_FBA_1;
+      r[10] = 0;                  // PABE off
+      r[11] = GS_PABE;
+      ad_regs(6, r);
+   }
    G.st.depthCompare = G.st.depthWrite = 1;
    G.st.wrap[0] = G.st.wrap[1] = 1;
    G.overlayEnabled = 1;
@@ -1135,8 +1542,12 @@ void Ps2DarkRenderPresent(const void *pixels, int width, int height, int rowByte
                        int bitDepth, const uint8_t *palette)
 {
    if (!G.open) return;
+   G.pending.pixels = NULL;   // this present covers any deferred rect
+   uint32_t tc;
    if (!G.sceneActive) clear_rect(0, 0, G.logicalW, G.logicalH, 1, 0);
+   tc = perf_ticks(); ++P.canvas;
    draw_canvas(pixels, width, height, rowBytes, bitDepth, palette, G.sceneActive, 0, height);
+   P.conv += perf_ticks() - tc;
    // Scene frames are presented once, by DarkRenderEndApplicationFrame.
    if (!G.sceneActive) present_frame();
 }
@@ -1144,9 +1555,26 @@ void Ps2DarkRenderPresent(const void *pixels, int width, int height, int rowByte
 void Ps2DarkRenderPresentRect(const void *pixels, int width, int height, int rowBytes,
    int bitDepth, const uint8_t *palette, int x0, int y0, int x1, int y1)
 {
-   (void)x0; (void)x1; (void)y0; (void)y1;
-   // The CT32 draw buffer is redrawn every frame, so present everything.
+   (void)x0; (void)x1;
+   ++P.rects; P.rectArea += y1 - y0;
+   // The CT32 draw buffer is redrawn every frame, so a rect update means a
+   // full canvas present. Outside 3D scenes the engine sends several per
+   // frame (cursor hide/show, buttons); presenting each one showed the
+   // in-between states (cursor flicker) and cost a canvas upload and a vsync
+   // each. Keep only the last one and present it at the end of the frame.
+   if (!G.sceneActive) {
+      G.pending.pixels = pixels; G.pending.width = width; G.pending.height = height;
+      G.pending.rowBytes = rowBytes; G.pending.depth = bitDepth; G.pending.palette = palette;
+      return;
+   }
    Ps2DarkRenderPresent(pixels, width, height, rowBytes, bitDepth, palette);
+}
+
+static void present_pending(void)
+{
+   if (!G.pending.pixels) return;
+   Ps2DarkRenderPresent(G.pending.pixels, G.pending.width, G.pending.height,
+                        G.pending.rowBytes, G.pending.depth, G.pending.palette);
 }
 
 bool Ps2DarkRenderTakeResize(int *width, int *height)
@@ -1154,9 +1582,16 @@ bool Ps2DarkRenderTakeResize(int *width, int *height)
 void Ps2DarkRenderBeginApplicationFrame(void) {}
 void Ps2DarkRenderEndApplicationFrame(void)
 {
+   ++P.full;
+   if (G.open && !G.sceneActive) present_pending();
    if (G.open && G.sceneActive) present_frame();
 }
-void Ps2DarkRenderPresentProgress(void) { if (G.open) present_frame(); }
+void Ps2DarkRenderPresentProgress(void)
+{
+   if (!G.open) return;
+   if (G.pending.pixels && !G.sceneActive) present_pending();
+   else present_frame();
+}
 bool Ps2DarkRenderHasDirectCanvas() { return false; }
 void Ps2DarkRenderInvalidateCanvas() {}
 
@@ -1167,10 +1602,10 @@ bool Ps2DarkRenderPresentMovieFrame(const void *rgba, int width, int height, int
    sGsTex *t;
    int y, lines;
    if (!G.open || !rgba || width > 1024) return false;
-   t = strip_texture(GS_PSM_CT32);
    clear_rect(0, 0, G.logicalW, G.logicalH, 1, 0);
    for (y = 0; y < height; y += STRIP_LINES) {
       int l;
+      t = strip_texture(GS_PSM_CT32);
       lines = height - y < STRIP_LINES ? height - y : STRIP_LINES;
       if (t->uploadBatch == G.batch) flush_queue();
       for (l = 0; l < lines; ++l) {

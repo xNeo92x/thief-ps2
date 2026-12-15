@@ -238,8 +238,10 @@ endif()
 
 if(DARK_PLATFORM_PS2)
   include("${PROJECT_SOURCE_DIR}/cmake/ps2_irx.cmake")
-  target_sources(thief2 PRIVATE entry/ps2_main.cpp ${DARK_PS2_IRX_SOURCES})
-  target_link_libraries(thief2 PRIVATE patches debug kernel)
+  target_sources(thief2 PRIVATE entry/ps2_main.cpp entry/ps2_alloc.c entry/ps2_unaligned.c entry/ps2_watchdog.c ${DARK_PS2_IRX_SOURCES})
+  # Small-block allocator (src/entry/ps2_alloc.c).
+  target_link_options(thief2 PRIVATE -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=malloc_usable_size)
+  target_link_libraries(thief2 PRIVATE fileXio patches -ldebug kernel)
   set_target_properties(thief2 PROPERTIES OUTPUT_NAME thief SUFFIX ".elf")
 else()
   target_sources(thief2 PRIVATE entry/main.cpp)

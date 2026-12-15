@@ -102,7 +102,11 @@ enum eCmdTermSuggestionMode
 #define CMDTERM_MAX_ARGUMENT_OPTIONS \
    (sizeof(CmdTerm.argumentoptions) / sizeof(CmdTerm.argumentoptions[0]))
 
+#ifdef DARK_PLATFORM_PS2
+#define CMDTERM_MAX_LINES 128   // 4096 lines took 1 MB of the PS2's 32 MB
+#else
 #define CMDTERM_MAX_LINES 4096
+#endif
 #define CMDTERM_LINE_LENGTH 256
 
 static char CmdTermLines[CMDTERM_MAX_LINES][CMDTERM_LINE_LENGTH];

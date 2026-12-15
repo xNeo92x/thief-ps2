@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <respall.h>
 #include <resbastm.h>
 #include <tmgr.h>
@@ -33,6 +34,9 @@ void* cPaletteResource::LoadData(ulong* pSize, ulong* pTimestamp, IResMemOverrid
 
 	void* pData = nullptr;
 	const eImageContent content = DetectImageContent(pStream);
+#ifdef DARK_PLATFORM_PS2
+	const long dbgSize = pStream->GetSize();
+#endif
 	switch (content)
 	{
 	case eImageContent::kDDS:
@@ -52,6 +56,9 @@ void* cPaletteResource::LoadData(ulong* pSize, ulong* pTimestamp, IResMemOverrid
 	default:
 		break;
 	}
+#ifdef DARK_PLATFORM_PS2
+	if (!pData) printf("[res] pal %s content=%d size=%ld failed\n", GetName(), (int)content, dbgSize);
+#endif
 	if (!pData)
 	{
 		switch (m_Kind)

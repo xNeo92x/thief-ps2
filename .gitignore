@@ -89,4 +89,5 @@ redist
 
 # PS2 build outputs
 /build-ps2/
+/build-ps2-*/
 *.elf

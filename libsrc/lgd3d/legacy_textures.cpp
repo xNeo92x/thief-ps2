@@ -3,6 +3,7 @@
 #include <lgd3d.h>
 #include "legacy_texture_driver.h"
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <rsdcfg.h>
@@ -283,17 +284,59 @@ extern "C" void LegacyTextureCook(tdrv_texture_info *info) {
   info->cookie ^= (ulong)info->w * 0x9e3779b1u;
   info->cookie ^= (ulong)info->h * 0x85ebca6bu;
 }
+#ifdef DARK_PLATFORM_PS2
+extern "C" int RenderBackendReclaim(void);
+extern "C" unsigned long Ps2PurgeResourceCache(unsigned long nBytes);
+extern "C" int g_ps2TexLumaFallback;
+#define PS2_LUMA_HINT(info) (g_ps2TexLumaFallback = (info)->bm && (info)->bm->type == BMT_FLAT32)
+static int g_texFailPrints;
+
+// Frees memory for a texture that failed to convert or upload: textures
+// waiting for the GS queue first, then unused cached resources.
+static int ReclaimForTexture(const tdrv_texture_info *info) {
+  if (RenderBackendReclaim())
+    return 1;
+  return Ps2PurgeResourceCache((unsigned long)info->w * info->h * 8 + 64 * 1024) != 0;
+}
+#else
+#define PS2_LUMA_HINT(info) ((void)0)
+#endif
 extern "C" int LegacyTextureLoad(tdrv_texture_info *info) {
   uchar *pixels;
-  if (info->id < 0 || info->id >= LGD3D_MAX_TEXTURES)
+  if (info->id < 0 || info->id >= LGD3D_MAX_TEXTURES) {
+#ifdef DARK_PLATFORM_PS2
+    if (++g_texFailPrints <= 20)
+      printf("[tex] load failed: id %d out of range\n", info->id);
+#endif
     return TDRV_FAILURE;
+  }
   pixels = ConvertTexture(info);
-  if (!pixels)
+#ifdef DARK_PLATFORM_PS2
+  // Textures destroyed while still queued are only freed after the GS queue
+  // runs; reclaim them and retry before reporting failure.
+  while (!pixels && ReclaimForTexture(info))
+    pixels = ConvertTexture(info);
+#endif
+  if (!pixels) {
+#ifdef DARK_PLATFORM_PS2
+    if (++g_texFailPrints <= 20)
+      printf("[tex] load failed: convert %dx%d type %d\n", info->w, info->h,
+           info->bm ? info->bm->type : -1);
+#endif
     return TDRV_FAILURE;
+  }
+  PS2_LUMA_HINT(info);
   if (g_legacyTextures[info->id])
     RenderBackendDestroyTexture(g_legacyTextures[info->id]);
   g_legacyTextures[info->id] =
       RenderBackendCreateTexture(info->w, info->h, pixels, info->w * 4);
+#ifdef DARK_PLATFORM_PS2
+  while (!g_legacyTextures[info->id] && ReclaimForTexture(info))
+    g_legacyTextures[info->id] =
+        RenderBackendCreateTexture(info->w, info->h, pixels, info->w * 4);
+  if (!g_legacyTextures[info->id] && ++g_texFailPrints <= 20)
+    printf("[tex] load failed: backend %dx%d\n", info->w, info->h);
+#endif
   free(pixels);
   g_legacyBitmaps[info->id] = info->bm;
   if (g_legacyTextures[info->id]) {
@@ -307,6 +350,7 @@ extern "C" void LegacyTextureReload(tdrv_texture_info *info) {
   uchar *pixels = ConvertTexture(info);
   if (!pixels)
     return;
+  PS2_LUMA_HINT(info);
   if (!RenderBackendUpdateTexture(g_legacyTextures[info->id], info->w, info->h,
                                 pixels, info->w * 4)) {
     if (g_legacyTextures[info->id]) {
