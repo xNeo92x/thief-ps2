@@ -34,6 +34,7 @@ extern "C" {
 #endif
 
 const sGamepadBackendOps *GamepadSDLBackend(void);
+const sGamepadBackendOps *GamepadPs2Backend(void);
 
 #ifdef __cplusplus
 }

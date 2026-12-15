@@ -92,6 +92,7 @@ r3s_point   *cur_ph;    // list of pointers to r3s_points for current pool
 Vector      *cur_pool;  // list of untransformed vectors
 PortalCell  *cur_cell;
 float *portal_current_wrext_u_base;
+#include <ptflatlm.h>
 float *portal_current_wrext_v_base;
 ushort      *cur_anim_light_index_list;
 extern int   cur_cell_num;
@@ -833,6 +834,7 @@ void portal_preload_lightmaps(int cell)
    cur_pool = r->vpool;
    cur_cell = r;
    portal_current_wrext_u_base = portal_wrext_u_base[cell];
+   portal_current_flatlm = portal_flatlm[cell];
    portal_current_wrext_v_base = portal_wrext_v_base[cell];
    cur_anim_light_index_list = r->anim_light_index_list;
    r_vertex_list = r->vertex_list;
@@ -844,7 +846,10 @@ void portal_preload_lightmaps(int cell)
 
       if (!(poly->flags & RENDER_DOESNT_LIGHT))
          if (check_surface_visible(r, poly, voff))
-            porthw_preload_lightmap(render, light);
+            // flat lightmaps are drawn as vertex intensity: no cache slot,
+            // no texture upload
+            if (portal_flatlm_level((int)(render - r->render_list), light) < 0)
+               porthw_preload_lightmap(render, light);
 
       voff += poly->num_vertices;
       ++poly;
@@ -912,6 +917,7 @@ void draw_region(int cell)
    cur_pool = r->vpool;
    cur_cell = r;
    portal_current_wrext_u_base = portal_wrext_u_base[cell];
+   portal_current_flatlm = portal_flatlm[cell];
    portal_current_wrext_v_base = portal_wrext_v_base[cell];
    cur_anim_light_index_list = r->anim_light_index_list;
    r_vertex_list = r->vertex_list;
@@ -1121,6 +1127,7 @@ void draw_region_lgd3d(int cell)
    cur_pool = r->vpool;
    cur_cell = r;
    portal_current_wrext_u_base = portal_wrext_u_base[cell];
+   portal_current_flatlm = portal_flatlm[cell];
    portal_current_wrext_v_base = portal_wrext_v_base[cell];
    r_vertex_list = r->vertex_list;
 
@@ -1306,6 +1313,7 @@ void draw_region_lightmap_only(int cell)
    cur_pool = r->vpool;
    cur_cell = r;
    portal_current_wrext_u_base = portal_wrext_u_base[cell];
+   portal_current_flatlm = portal_flatlm[cell];
    portal_current_wrext_v_base = portal_wrext_v_base[cell];
    cur_anim_light_index_list = r->anim_light_index_list;
    r_vertex_list = r->vertex_list;

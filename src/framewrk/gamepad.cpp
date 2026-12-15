@@ -186,7 +186,11 @@ int GamepadInit(void)
       return 0;
    if (!StrEqualNoCase(backend_name, "auto") && !StrEqualNoCase(backend_name, "sdl"))
       return 0;
+#if defined(DARK_PLATFORM_PS2)
+   g_backend = GamepadPs2Backend();
+#else
    g_backend = GamepadSDLBackend();
+#endif
    if (!g_backend || !g_backend->init())
    {
       g_backend = 0;

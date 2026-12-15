@@ -1,3 +1,18 @@
+if(DARK_PLATFORM_PS2)
+  # PlayStation 2: Graphics Synthesizer backend through gsKit (no Vulkan).
+  add_library(dark_lgd3d STATIC
+    legacy_driver.cpp
+    legacy_textures.cpp
+    legacy_primitives.c
+    legacy_texture_manager.c
+    ps2/gs_backend.c
+    ps2/gs_runtime.cpp
+  )
+  dark_configure_library(dark_lgd3d)
+  target_link_libraries(dark_lgd3d PRIVATE gskit dmakit)
+  return()
+endif()
+
 add_library(dark_lgd3d STATIC
   legacy_driver.cpp
   legacy_textures.cpp

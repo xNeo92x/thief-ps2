@@ -13,6 +13,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <win32_platform.h>
+#elif defined(DARK_PLATFORM_PS2)
+#include <stdint.h>
 #else
 #include <stdint.h>
 #include <sys/statvfs.h>
@@ -26,6 +28,11 @@ extern "C" int compute_free_diskspace(char *path)
    if (GetDiskFreeSpaceExA(path, &freeBytesAvailable, NULL, NULL))
       return freeBytesAvailable.QuadPart > INT_MAX
          ? INT_MAX : (int)freeBytesAvailable.QuadPart;
+#elif defined(DARK_PLATFORM_PS2)
+   // No statvfs on the EE.  Saves will move to the memory card, which
+   // reports its own free space; until then never block a save here.
+   (void)path;
+   return INT_MAX;
 #else
    struct statvfs info;
    unsigned long long bytes;

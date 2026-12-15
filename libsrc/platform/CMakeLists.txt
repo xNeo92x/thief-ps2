@@ -1,5 +1,7 @@
 add_library(dark_platform STATIC)
-if(WIN32)
+if(DARK_PLATFORM_PS2)
+ target_sources(dark_platform PRIVATE platform_ps2.cpp)
+elseif(WIN32)
  target_sources(dark_platform PRIVATE platform_win32.cpp)
 else()
  target_sources(dark_platform PRIVATE platform_posix.cpp)
@@ -10,7 +12,9 @@ target_include_directories(dark_platform PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
-target_link_libraries(dark_platform PUBLIC SDL3::SDL3)
+if(NOT DARK_PLATFORM_PS2)
+  target_link_libraries(dark_platform PUBLIC SDL3::SDL3)
+endif()
 target_link_libraries(dark_platform PRIVATE dark_sanitizers)
 
 target_compile_definitions(dark_platform INTERFACE
@@ -19,7 +23,7 @@ target_compile_definitions(dark_platform INTERFACE
 
 target_link_libraries(dark_platform PUBLIC
   $<$<PLATFORM_ID:Windows>:advapi32 user32 ws2_32>
-  ${CMAKE_DL_LIBS}
+  $<$<NOT:$<BOOL:${DARK_PLATFORM_PS2}>>:${CMAKE_DL_LIBS}>
 )
 
 if(ANDROID)

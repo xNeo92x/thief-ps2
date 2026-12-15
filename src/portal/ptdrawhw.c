@@ -22,6 +22,7 @@
 #include <portsky.h>
 #include <texmem.h>
 #include <wrdbrend.h>
+#include <ptflatlm.h>
 
 #include <profile.h>
 #include <memall.h>
@@ -118,6 +119,29 @@ extern mxs_vector *get_cached_vector(mxs_vector *where, mxs_vector *v);
 typedef struct scale_info {
    double u0, v0, scale_u, scale_v;
 } scale_info;
+
+// Flat-lightmap fast path (ptflatlm.h): one Gouraud pass, texel * level/255,
+// identical to the texture*lightmap modulate of the two-stage path.
+static void draw_flat_lit(r3s_texture tex, int n, r3s_phandle *final, int level)
+{
+   int k;
+   float i = level * (1.0f / 255.0f);
+   for (k = 0; k < n; ++k)
+      final[k]->grp.i = i;
+   lgd3d_set_texture_wrapping(0, TRUE);
+   lgd3d_lit_tmap_setup(tex);
+   lgd3d_lit_trifan(n, final);
+   r3d_do_setup = TRUE;
+   ++portal_flatlm_stats.frame_flat_draws;
+}
+
+static int flat_level_for(PortalPolygonCore *poly, PortalPolygonRenderInfo *render,
+                          PortalLightMap *lt)
+{
+   if (lt == NULL || (poly->flags & (RENDER_DOESNT_LIGHT | PORTAL_SPLITS_OBJECT)))
+      return -1;
+   return portal_flatlm_level((int)(render - cur_cell->render_list), lt);
+}
 
 static mxs_real portal_texture_base_u(PortalPolygonRenderInfo *render)
 {
@@ -489,6 +513,7 @@ bool portal_is_star_sky_texture(ushort texture_id)
 void draw_surface_lgd3d(PortalPolygonCore *poly, PortalPolygonRenderInfo *render,
                         PortalLightMap *lt, int voff, void *clip)
 {
+   int flat_level = -1;
    int i,n;
    int desired_mip;
    hw_render_info hw;
@@ -638,10 +663,12 @@ void draw_surface_lgd3d(PortalPolygonCore *poly, PortalPolygonRenderInfo *render
       Error(1, "Texture non-power-of-two in h!\n");
 #endif
 
-   if ((lt == NULL)||(poly->flags & RENDER_DOESNT_LIGHT)) {
+   flat_level = flat_level_for(poly, render, lt);
+   if ((lt == NULL)||(poly->flags & RENDER_DOESNT_LIGHT)||(flat_level >= 0)) {
       hw.lm = NULL;
    } else {
       porthw_get_cached_lightmap(&hw, render, lt);
+      if (hw.lm) ++portal_flatlm_stats.frame_lightmap_draws;
    }
 
    if (star_sky)
@@ -779,6 +806,8 @@ void draw_surface_lgd3d(PortalPolygonCore *poly, PortalPolygonRenderInfo *render
       }
       temp_free(zw_save);
    }
+   else if (flat_level >= 0 && !star_sky)
+      draw_flat_lit(hw.tex, n, final, flat_level);
    else
       r3_draw_poly(n, final);
 
@@ -840,6 +869,7 @@ poly_done:
 void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo *render,
                         PortalLightMap *lt, int voff, void *clip)
 {
+   int flat_level = -1;
    int i,n;
    int desired_mip;
    hw_render_info hw;
@@ -989,10 +1019,12 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       Error(1, "Texture non-power-of-two in h!\n");
 #endif
 
-   if ((lt == NULL)||(poly->flags & RENDER_DOESNT_LIGHT)) {
+   flat_level = flat_level_for(poly, render, lt);
+   if ((lt == NULL)||(poly->flags & RENDER_DOESNT_LIGHT)||(flat_level >= 0)) {
       hw.lm = NULL;
    } else {
       porthw_get_cached_lightmap(&hw, render, lt);
+      if (hw.lm) ++portal_flatlm_stats.frame_lightmap_draws;
    }
 
    if (star_sky)
@@ -1132,6 +1164,8 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
             }
             temp_free(zw_save);
          }
+         else if (flat_level >= 0 && !star_sky)
+            draw_flat_lit(hw.tex, n, final, flat_level);
          else
             r3_draw_poly(n, final);
       }

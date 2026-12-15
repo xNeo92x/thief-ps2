@@ -6,7 +6,7 @@
 #pragma code_seg("lgalloc")
 #elif defined(__APPLE__)
 #include <malloc/malloc.h>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(DARK_PLATFORM_PS2)
 #include <malloc.h>
 #endif
 

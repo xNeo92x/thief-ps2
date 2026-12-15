@@ -27,6 +27,7 @@
 #include <uigame.h>
 
 #include <wrbsp.h>
+#include <ptbench.h>
 #include <portal_.h>
 #include <portdraw.h>
 #include <portclip.h>
@@ -1660,6 +1661,7 @@ void portal_render_scene(Position *pos, float zoom)
    zero_stats();
 #endif
 
+   portal_bench_frame_begin(cell);
    cache_mem_this_frame = 0;
    background_setup = FALSE;
 

@@ -10,12 +10,18 @@ if(APPLE)
 endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Bison.cmake")
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibFFmpeg.cmake")
+# PS2 (cmake/ps2.toolchain.cmake) replaces SDL, Vulkan, OpenAL and FFmpeg
+# with the GS backend, libpad, audsrv and a movie placeholder.
+if(NOT DARK_PLATFORM_PS2)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibFFmpeg.cmake")
+endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Zlib.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibPng.cmake")
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/OpenALSoft.cmake")
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SDL.cmake")
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Vulkan.cmake")
+if(NOT DARK_PLATFORM_PS2)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/OpenALSoft.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SDL.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Vulkan.cmake")
+endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Squirrel.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/OggVorbis.cmake")
 

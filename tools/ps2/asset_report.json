@@ -1,0 +1,132 @@
+{
+ "fam.crf": {
+  "count": 1439,
+  "rgba32_bytes": 79672676,
+  "psmt8_bytes": 21363232,
+  "psmt8_mip_bytes": 28483751,
+  "psmt4_bytes_saved": 349712,
+  "non_pow2": 36,
+  "psmt4_candidates": 100,
+  "top_sizes": {
+   "64x64": 603,
+   "128x128": 398,
+   "64x128": 118,
+   "256x256": 100,
+   "128x256": 65,
+   "32x32": 42,
+   "640x36": 34,
+   "128x64": 24
+  }
+ },
+ "obj.crf": {
+  "count": 1061,
+  "rgba32_bytes": 34765920,
+  "psmt8_bytes": 9831336,
+  "psmt8_mip_bytes": 13107979,
+  "psmt4_bytes_saved": 524288,
+  "non_pow2": 39,
+  "psmt4_candidates": 1,
+  "top_sizes": {
+   "64x64": 305,
+   "32x32": 128,
+   "128x128": 113,
+   "64x128": 91,
+   "128x256": 65,
+   "32x64": 51,
+   "16x16": 43,
+   "64x32": 36
+  }
+ },
+ "mesh.crf": {
+  "count": 188,
+  "rgba32_bytes": 23693312,
+  "psmt8_bytes": 5923328,
+  "psmt8_mip_bytes": 7897649,
+  "non_pow2": 0,
+  "psmt4_candidates": 0,
+  "top_sizes": {
+   "128x256": 169,
+   "16x32": 5,
+   "256x256": 5,
+   "64x64": 4,
+   "32x64": 2,
+   "128x128": 2,
+   "64x32": 1
+  }
+ },
+ "intrface.crf": {
+  "count": 585,
+  "rgba32_bytes": 146230092,
+  "psmt8_bytes": 74635424,
+  "psmt8_mip_bytes": 99513579,
+  "psmt4_bytes_saved": 3664,
+  "non_pow2": 578,
+  "psmt4_candidates": 16,
+  "top_sizes": {
+   "640x480": 67,
+   "552x360": 50,
+   "48x283": 32,
+   "44x34": 28,
+   "33x31": 24,
+   "300x168": 21,
+   "43x215": 18,
+   "333x42": 16
+  }
+ },
+ "books.crf": {
+  "count": 87,
+  "rgba32_bytes": 24563840,
+  "psmt8_bytes": 10392064,
+  "psmt8_mip_bytes": 13856042,
+  "psmt4_bytes_saved": 59648,
+  "non_pow2": 87,
+  "psmt4_candidates": 44,
+  "top_sizes": {
+   "640x480": 19,
+   "52x56": 4,
+   "28x26": 4,
+   "55x48": 4,
+   "44x40": 4,
+   "28x41": 4,
+   "32x34": 4,
+   "59x471": 4
+  }
+ },
+ "bitmap.crf": {
+  "count": 153,
+  "rgba32_bytes": 1929216,
+  "psmt8_bytes": 482304,
+  "psmt8_mip_bytes": 643021,
+  "psmt4_bytes_saved": 79360,
+  "non_pow2": 0,
+  "psmt4_candidates": 65,
+  "top_sizes": {
+   "64x64": 101,
+   "32x32": 51,
+   "128x128": 1
+  }
+ },
+ "snd.crf": {
+  "files": 4533,
+  "seconds": 14337.080725623551,
+  "bytes_disk": 164364438,
+  "spu_adpcm_bytes": 170147744,
+  "pcm16_bytes": 595406686,
+  "formats": {
+   "tag17/1ch/22050Hz/4bit": 3926,
+   "tag1/1ch/22050Hz/8bit": 339,
+   "tag17/1ch/11025Hz/4bit": 98,
+   "tag1/1ch/11025Hz/8bit": 85,
+   "tag1/1ch/11025Hz/16bit": 61,
+   "tag1/2ch/11025Hz/16bit": 8,
+   "tag1/1ch/22050Hz/16bit": 7,
+   "tag1/2ch/11025Hz/8bit": 4,
+   "tag17/1ch/44100Hz/4bit": 3,
+   "tag1/2ch/22050Hz/8bit": 2
+  }
+ },
+ "movies": {
+  "files": 24,
+  "bytes": 428605570
+ }
+}

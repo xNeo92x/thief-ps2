@@ -9,6 +9,8 @@ set(dark_portal_sources
   portclip.c
   portdraw.c
   porthw.c
+  ptflatlm.c
+  ptbench.cpp
   portlit.c
   portpick.c
   portsky.c

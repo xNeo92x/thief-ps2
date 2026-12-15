@@ -118,6 +118,19 @@ static void JoinPath(char* output, int size, const char* root, const char* leaf)
       if (*character == '\\')
          *character = '/';
 #endif
+#ifdef DARK_PLATFORM_PS2
+   // Retail install.cfg names Windows install folders ("C:\...\RES").  The
+   // PS2 platform layer maps those onto the data device; publish the mapped
+   // form so the resource store never sees a foreign drive letter.
+   if (isalpha((unsigned char)output[0]) && output[1] == ':' &&
+       (output[2] == '/' || output[2] == '\\'))
+   {
+      char mapped[DARK_CONTENT_MAX_PATH];
+      PlatformResolvePath(output, mapped, sizeof(mapped));
+      strncpy(output, mapped, (size_t)size - 1);
+      output[size - 1] = '\0';
+   }
+#endif
 }
 
 static BOOL DirectoryExists(const char* path)

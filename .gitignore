@@ -86,3 +86,7 @@ thief-console.log
 script-debug.log
 
 redist
+
+# PS2 build outputs
+/build-ps2/
+*.elf

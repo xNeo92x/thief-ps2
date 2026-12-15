@@ -228,7 +228,7 @@ ulong *objGetShadows(ObjID obj)
 
    if (shadow_cache[obj].cell_id != cell)
    {
-      int *shadPtr=&shadow_cache[obj].shadows[0];
+      int *shadPtr=(int *)&shadow_cache[obj].shadows[0];
       int i,k,n,inner_frac;
       ushort *lt = WR_CELL(cell)->light_indices;
       n = *lt++;
@@ -430,7 +430,7 @@ void setup_object_lighting(ObjID o, mxs_vector *newlight, float bright)
    }
 
    if (!mld_multi_unlit && CellFromLoc(loc) != CELL_INVALID)
-      setup_location_lighting(loc,newlight,objGetShadows(o),ObjGetRadius(o));
+      setup_location_lighting(loc,newlight,(int *)objGetShadows(o),ObjGetRadius(o));
 }
 
 // apply light index i to an obj at location loc
@@ -475,7 +475,7 @@ float compute_object_lighting(ObjID o)
    num = num_light + num_dyn;
 
    // first iterate over non-dynamic lights
-   shadPtr = objGetShadows(o);
+   shadPtr = (int *)objGetShadows(o);
    for (i=0; i <= lt[0]; i += 32, shadPtr++)
    {
       if (i+32<=lt[0])
@@ -584,7 +584,7 @@ float blame_object_lighting(ObjID o)
    num = num_light + num_dyn;
 
    // first iterate over non-dynamic lights
-   shadPtr = objGetShadows(o);
+   shadPtr = (int *)objGetShadows(o);
 
    for (i=0; i <= lt[0]; i += 32, shadPtr++)
    {

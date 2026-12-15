@@ -18,6 +18,7 @@
 #include <rendloop.h>
 
 #include <animlgt.h>
+#include <ptflatlm.h>
 #include <csg.h>
 #include <mprintf.h>
 #include <physapi.h>
@@ -440,6 +441,7 @@ void FreeWR(void)
       delete [] portal_wrext_v_base[ci];
       portal_wrext_u_base[ci] = NULL;
       portal_wrext_v_base[ci] = NULL;
+      portal_flatlm_free_cell(ci);
       if (wr_cell[ci] != NULL) {
          p = wr_cell[ci];
            
@@ -943,6 +945,10 @@ void ReadWR(PortalReadWrite func)
       p->changed_anim_light_bitmask = 0;
       p->num_full_bright = 0;
       // and decal and dynamic in PortalLightMap
+
+      // PS2: precompute which static lightmaps are a single level so the
+      // renderer can skip their lightmap texture (see ptflatlm.h).
+      portal_flatlm_classify_cell(ci);
 
 #ifdef DEBUG
       g_pMalloc->PopCredit(); 

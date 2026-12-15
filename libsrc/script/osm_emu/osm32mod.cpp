@@ -616,7 +616,7 @@ bool ReadGuestParm(osm32::cMemory *memory, uint32_t address,
          value->Clear();
          return true;
       case kMT_Int:
-         *value = static_cast<int32_t>(data);
+         *value = static_cast<int>(static_cast<int32_t>(data));
          return true;
       case kMT_Float:
       {

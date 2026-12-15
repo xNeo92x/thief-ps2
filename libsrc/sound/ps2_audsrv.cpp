@@ -1,0 +1,793 @@
+// PlayStation 2 sound backend: an EE software mixer feeding ps2sdk audsrv.
+//
+// All voices are mixed in 16.16 fixed point into one stereo 16-bit stream at
+// 22050 Hz (the highest rate Thief's assets use; audsrv upsamples to the
+// SPU2's 48 kHz on the IOP).  Semantics mirror cALSndSample in openal.cpp:
+// static vs. streamed buffers, AvailToWrite/LoadBufferIndirect/CheckStream,
+// millibel volume, DirectSound-style pan, pitch, inverse-distance-clamped 3D
+// attenuation and occlusion as a one-pole low-pass.  Reverb is not offered
+// (the game falls back to its dry mix, as with DirectSound without EAX).
+//
+// Threading: a mixer thread with higher priority than the game is woken by
+// audsrv's fill-buffer callback.  It never spins on the mixer lock: if the
+// game holds it, the thread sleeps 1 ms and retries, so the lower-priority
+// thread can release it.  Stream refills still happen in cSndMixer::Update()
+// on the game thread (mpThread stays NULL), as in the original non-threaded
+// path.
+//
+// STATUS: written against ps2sdk headers; not yet compiled with the EE
+// toolchain or run on hardware.
+#if defined(_EE) || defined(DARK_PLATFORM_PS2)
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+// ps2sdk's kernel.h declares Exit(s32), which clashes with lg's
+// Exit(int, const char*); rename the kernel one, which is unused here.
+#define Exit ps2_kernel_Exit
+#include <kernel.h>
+#undef Exit
+#include <delaythread.h>
+#include <audsrv.h>
+
+#include <lgsndi.h>
+#include <comtools.h>
+#include <lg.h>
+#include <mixerlck.h>
+#include <mprintf.h>
+
+#define IS_STREAM  (mStateFlags & kSndFlagStream)
+#define IS_LOOP    (mStateFlags & kSndFlagLooped)
+#define IS_AUDIBLE (mStateFlags & kSndFlagAudible)
+#define MIXER_MUTEX cMixerAutoLock mixerLock(mpMixer->MutexRef())
+
+namespace
+{
+const int kOutputRate = 22050;
+const int kChunkFrames = 512;                  // ~23 ms per mix chunk
+const int kChunkBytes = kChunkFrames * 4;      // stereo s16
+// Lower number = higher priority.  ps2_main.cpp drops the game thread to 64.
+const int kMixerThreadPriority = 32;
+const int kMixerStackSize = 16 * 1024;
+
+float MillibelsToGain(int32 millibels)
+{
+   if (millibels <= kSndMinVolume)
+      return 0.0f;
+   if (millibels >= 0)
+      return 1.0f;
+   return std::pow(10.0f, static_cast<float>(millibels) / 2000.0f);
+}
+
+int32 GainToQ15(float gain)
+{
+   if (gain <= 0.0f) return 0;
+   if (gain >= 1.0f) return 32768;
+   return static_cast<int32>(gain * 32768.0f);
+}
+
+float Dot(const sSndVector &a, const sSndVector &b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+sSndVector Cross(const sSndVector &a, const sSndVector &b)
+{
+   sSndVector r;
+   r.x = a.y * b.z - a.z * b.y;
+   r.y = a.z * b.x - a.x * b.z;
+   r.z = a.x * b.y - a.y * b.x;
+   return r;
+}
+}
+
+class cPs2SndSample;
+
+class cPs2SndMixer : public cSndMixer
+{
+   DECLARE_UNAGGREGATABLE();
+
+public:
+   cPs2SndMixer();
+   virtual ~cPs2SndMixer();
+
+   STDMETHOD_(eSndError, Init)(sSndSetup *setup, uint32 channels, sSndAttribs *attribs);
+   STDMETHOD_(ISndSample *, CreateRawSample)(eSndSampleCreateFlagSet flags, void *data,
+                                              uint32 len, uint32 samples, sSndAttribs *attribs);
+   STDMETHOD_(void, Pause)(void) { mPaused = true; }
+   STDMETHOD_(void, Resume)(void) { mPaused = false; }
+   STDMETHOD_(void, Set3DPosition)(sSndVector *position) { m3DPosition = *position; Respatialize(); }
+   STDMETHOD_(void, Set3DOrientation)(sSndVector *front, sSndVector *top)
+   { m3DFrontVector = *front; m3DTopVector = *top; Respatialize(); }
+   STDMETHOD_(void, Set3DVelocity)(sSndVector *velocity) { m3DVelocity = *velocity; }
+   STDMETHOD_(void, Set3DEnvironment)(sSndEnvironment *environment)
+   { m3DEnvironment = *environment; Respatialize(); }
+   STDMETHOD_(void, Set3DMethod)(eSnd3DMethod method) { m3DMixMethod = method; }
+   STDMETHOD_(void, Get3DMethodCapabilities)(uint32 *methods)
+   { if (methods) *methods = kSnd3DMethodNone | kSnd3DMethodPanVol | kSnd3DMethodSoftware; }
+   STDMETHOD_(void, Set3DDeferMode)(BOOL defer) { m3DDeferFlag = defer != FALSE; }
+   STDMETHOD_(void, FreeHWChannelCount)(int32 *channels, int32 *channels3D)
+   { if (channels) *channels = 0; if (channels3D) *channels3D = 0; }
+   STDMETHOD_(int32, Init3DReverb)(void) { return kREVERB_InitFail; }
+   STDMETHOD_(void, Shutdown3DReverb)(void) {}
+   STDMETHOD_(BOOL, Have3DReverb)(void) { return FALSE; }
+   STDMETHOD_(BOOL, CanDo3DReverb)(void) { return FALSE; }
+   STDMETHOD_(BOOL, Set3DReverbSettings)(ReverbSettings *) { return FALSE; }
+   STDMETHOD_(BOOL, Get3DReverbSettings)(ReverbSettings *settings)
+   { if (settings) std::memset(settings, 0, sizeof(*settings)); return FALSE; }
+   STDMETHOD_(BOOL, Have3DOcclusion)(void) { return m3DMixMethod != kSnd3DMethodNone; }
+   STDMETHOD_(const char *, GetBackendName)(void) { return "ps2-audsrv"; }
+   STDMETHOD_(uint32, GetCapabilities)(void) { return kSndCapPositional | kSndCapOcclusion; }
+   STDMETHOD_(int32, Kludge)(int, void *, int32) { return 0; }
+
+   const sSndVector &ListenerPosition() const { return m3DPosition; }
+   const sSndVector &ListenerFront() const { return m3DFrontVector; }
+   const sSndVector &ListenerTop() const { return m3DTopVector; }
+   float Rolloff() const { return m3DEnvironment.rolloffFactor; }
+
+   // Statistics for the bench overlay / CSV.
+   uint32 mMixedVoicesLastChunk;
+   uint32 mUnderruns;
+
+private:
+   static int FillCallback(void *arg);
+   static void ThreadEntry(void *arg);
+   void ThreadLoop();
+   void MixChunk();
+   void Respatialize();
+
+   int mSema;
+   int mThread;
+   bool mRunning;
+   volatile bool mPaused;
+   int32 mAccum[kChunkFrames * 2];
+   short mOut[kChunkFrames * 2] __attribute__((aligned(64)));
+   unsigned char mStack[kMixerStackSize] __attribute__((aligned(16)));
+};
+
+class cPs2SndSample : public cSndSample
+{
+   DECLARE_UNAGGREGATABLE();
+
+public:
+   cPs2SndSample(cPs2SndMixer *mixer, eSndSampleCreateFlagSet flags);
+   virtual ~cPs2SndSample();
+
+   STDMETHOD_(void, SetPan)(int32 pan);
+   STDMETHOD_(void, SetFrequency)(uint32 frequency);
+   STDMETHOD_(uint32, AvailToWrite)(void);
+   STDMETHOD_(void, CheckStream)(void);
+   STDMETHOD_(BOOL, BufferReady)(uint32 len);
+   STDMETHOD_(eSndError, LoadBufferIndirect)(SndLoadFunction loader, void *data, uint32 len);
+   STDMETHOD_(void, SilenceFill)(uint32 bytes);
+   STDMETHOD_(void, Set3DPosition)(sSndVector *p) { m3DPosition = *p; Spatialize(); }
+   STDMETHOD_(void, Set3DVelocity)(sSndVector *v) { m3DVelocity = *v; }
+   STDMETHOD_(void, Set3DConeAngles)(uint32 inside, uint32 outside)
+   { m3DConeInnerAngle = inside; m3DConeOuterAngle = outside; }
+   STDMETHOD_(void, Set3DConeOrientation)(sSndVector *o) { m3DConeOrientation = *o; }
+   STDMETHOD_(void, Set3DDistanceRange)(float minimum, float maximum)
+   { m3DMinDistance = minimum; m3DMaxDistance = maximum; Spatialize(); }
+   STDMETHOD_(void, Set3DMode)(eSnd3DMode mode) { m3DMode = mode; Spatialize(); }
+   STDMETHOD_(void, SetAmbientVolume)(int32 volume) { mAmbientVolume = volume; }
+   STDMETHOD_(void, Set3DMethod)(eSnd3DMethod method) { m3DMethod = method; Spatialize(); }
+   STDMETHOD_(eSnd3DMethod, Get3DMethod)(void) { return m3DMethod; }
+   STDMETHOD_(void, Set3DReverbMix)(float) {}
+   STDMETHOD_(void, Set3DOcclusion)(int32 millibels);
+   STDMETHOD_(int32, Kludge)(int, void *, int32) { return 0; }
+
+   virtual BOOL IsPlaying(void) { return mVoiceActive; }
+   virtual BOOL MakeAudible(void);
+
+   void Spatialize(void);
+   // Called by the mixer thread with the mixer lock held.  Returns false when
+   // the voice has finished.
+   bool Mix(int32 *accum, int frames);
+
+protected:
+   virtual void LLStop(void) { mVoiceActive = false; }
+   virtual void LLRelease(void);
+   virtual void LLInit(void) {}
+   virtual eSndError LLStart(void);
+   virtual void LLPause(void) { mVoicePaused = true; }
+   virtual void LLResume(void) { mVoicePaused = false; }
+   virtual void LLUnMute(void);
+   virtual void LLSetPosition(uint32 pos);
+   virtual uint32 LLGetPosition(void);
+   virtual void LLSetVolume(int32 volume);
+
+private:
+   cPs2SndMixer *mPs2Mixer;
+   uint8 *mData;              // static sample or stream ring
+   uint32 mDataLen;           // bytes valid (static) / ring size (stream)
+   uint32 mWritePos;          // stream ring write offset (bytes)
+   uint32 mQueuedBytes;       // stream bytes written but not consumed
+   uint32 mPlayedBytes;       // stream bytes consumed in total
+   uint32 mFrames;            // static sample length in frames
+   uint64_t mCursor;          // 32.32 position in frames (static) or ring frames
+   uint32 mStep;              // 16.16 frames per output frame
+   int32 mVolumeMb;
+   int32 mGainL, mGainR;      // Q15 final gains
+   int32 mSpatialMb;          // extra attenuation from distance
+   int32 mSpatialPan;         // pan from 3D position (kSndPan units)
+   int32 mOcclusion;
+   int32 mLowpassCoef;        // Q15; 32768 = bypass
+   int32 mLowpassL, mLowpassR;
+   volatile bool mVoiceActive;
+   volatile bool mVoicePaused;
+
+   uint32 FrameBytes() const { return mBytesPerSample ? mBytesPerSample : 1; }
+   void UpdateGains(void);
+   void Write(const void *data, uint32 len);
+   void Fetch(uint32 offset, int32 &left, int32 &right) const;
+};
+
+BOOL SndCreatePs2Mixer(ISndMixer **mixer, IUnknown *outer)
+{
+   if (mixer == NULL || outer != NULL)
+      return FALSE;
+   *mixer = new cPs2SndMixer;
+   return *mixer != NULL;
+}
+
+IMPLEMENT_UNAGGREGATABLE_SELF_DELETE(cPs2SndMixer, ISndMixer);
+IMPLEMENT_UNAGGREGATABLE_SELF_DELETE(cPs2SndSample, ISndSample);
+
+// ---------------------------------------------------------------------------
+// Mixer
+
+cPs2SndMixer::cPs2SndMixer()
+   : mMixedVoicesLastChunk(0), mUnderruns(0), mSema(-1), mThread(-1),
+     mRunning(false), mPaused(false)
+{
+}
+
+cPs2SndMixer::~cPs2SndMixer()
+{
+   if (mRunning)
+   {
+      mRunning = false;
+      audsrv_on_fillbuf(0, NULL, NULL);
+      SignalSema(mSema);
+      // The thread exits its loop on the next wake-up; give it a moment.
+      DelayThread(30 * 1000);
+      TerminateThread(mThread);
+      DeleteThread(mThread);
+      audsrv_stop_audio();
+   }
+   if (mSema >= 0)
+      DeleteSema(mSema);
+   Destroy();
+}
+
+STDMETHODIMP_(eSndError) cPs2SndMixer::Init(sSndSetup *, uint32 channels, sSndAttribs *)
+{
+   if (mRunning)
+      return kSndDeviceAlready;
+   if (audsrv_init() != 0)
+   {
+      mprintf("audsrv: init failed (%s); audio is disabled\n", audsrv_get_error_string());
+      return kSndCantCreateDevice;
+   }
+   struct audsrv_fmt_t format;
+   format.freq = kOutputRate;
+   format.bits = 16;
+   format.channels = 2;
+   if (audsrv_set_format(&format) != 0)
+      return kSndCantSetupDevice;
+   audsrv_set_volume(MAX_VOLUME);
+
+   mNumMixerChans = static_cast<int32>(channels);
+   mNumFreeMixerChans = static_cast<int32>(channels);
+   std::memset(&mPrimaryAttribs, 0, sizeof(mPrimaryAttribs));
+   mPrimaryAttribs.sampleRate = kOutputRate;
+   mPrimaryAttribs.bitsPerSample = 16;
+   mPrimaryAttribs.nChannels = 2;
+   mPrimaryAttribs.dataType = kSndDataPCM;
+   mPrimaryAttribs.bytesPerBlock = 4;
+   mPrimaryAttribs.samplesPerBlock = 1;
+   mPrimaryAttribs.numSamples = ~0u;
+   for (int group = 0; group <= kSndNumGroups; ++group)
+      mGroupVolumes[group] = 0;
+   mGroupFadesActive = FALSE;
+   mMasterVolume = 0;
+   mTimerState = eSndTimerUnknown;
+
+   ee_sema_t sema;
+   std::memset(&sema, 0, sizeof(sema));
+   sema.init_count = 0;
+   sema.max_count = 1;
+   mSema = CreateSema(&sema);
+
+   ee_thread_t thread;
+   std::memset(&thread, 0, sizeof(thread));
+   thread.func = reinterpret_cast<void *>(&cPs2SndMixer::ThreadEntry);
+   thread.stack = mStack;
+   thread.stack_size = sizeof(mStack);
+   thread.gp_reg = &_gp;
+   thread.initial_priority = kMixerThreadPriority;
+   mThread = CreateThread(&thread);
+   if (mSema < 0 || mThread < 0)
+      return kSndCantSetupDevice;
+   mRunning = true;
+   StartThread(mThread, this);
+
+   // Prime ~70 ms of silence so the first real chunk never underruns.
+   std::memset(mOut, 0, sizeof(mOut));
+   for (int i = 0; i < 3; ++i)
+      audsrv_play_audio(reinterpret_cast<const char *>(mOut), kChunkBytes);
+   audsrv_on_fillbuf(kChunkBytes, &cPs2SndMixer::FillCallback, this);
+   mprintf("audsrv: software mixer, %u voices, %d Hz stereo\n",
+           static_cast<unsigned>(channels), kOutputRate);
+   return kSndOk;
+}
+
+int cPs2SndMixer::FillCallback(void *arg)
+{
+   // Runs in interrupt context.
+   iSignalSema(static_cast<cPs2SndMixer *>(arg)->mSema);
+   return 0;
+}
+
+void cPs2SndMixer::ThreadEntry(void *arg)
+{
+   static_cast<cPs2SndMixer *>(arg)->ThreadLoop();
+   ExitDeleteThread();
+}
+
+void cPs2SndMixer::ThreadLoop()
+{
+   while (mRunning)
+   {
+      WaitSema(mSema);
+      while (mRunning && audsrv_available() >= kChunkBytes)
+      {
+         // Never spin on the lock at high priority: the holder is a lower
+         // priority thread and would never run.
+         while (!mMutex.try_lock())
+            DelayThread(1000);
+         MixChunk();
+         mMutex.unlock();
+         audsrv_play_audio(reinterpret_cast<const char *>(mOut), kChunkBytes);
+      }
+      if (audsrv_queued() < kChunkBytes)
+         ++mUnderruns;
+   }
+}
+
+void cPs2SndMixer::MixChunk()
+{
+   std::memset(mAccum, 0, sizeof(mAccum));
+   uint32 voices = 0;
+   if (!mPaused)
+   {
+      for (cSndSample *sample = mpAudibleListHead; sample != NULL; sample = sample->Next())
+         if (static_cast<cPs2SndSample *>(sample)->Mix(mAccum, kChunkFrames))
+            ++voices;
+   }
+   mMixedVoicesLastChunk = voices;
+   for (int i = 0; i < kChunkFrames * 2; ++i)
+   {
+      const int32 v = mAccum[i];
+      mOut[i] = static_cast<short>(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+   }
+}
+
+void cPs2SndMixer::Respatialize()
+{
+   for (cSndSample *sample = mpAudibleListHead; sample != NULL; sample = sample->Next())
+      static_cast<cPs2SndSample *>(sample)->Spatialize();
+}
+
+STDMETHODIMP_(ISndSample *) cPs2SndMixer::CreateRawSample(
+   eSndSampleCreateFlagSet flags, void *data, uint32 len, uint32 samples,
+   sSndAttribs *attribs)
+{
+   if (attribs != NULL && attribs->dataType != kSndDataPCM)
+      return NULL;   // ADPCM is decoded by sndutil before it reaches the mixer
+   cPs2SndSample *sample = new cPs2SndSample(this, flags);
+   if (sample == NULL || !sample->Init(attribs, data, len, samples))
+   {
+      SafeRelease(sample);
+      return NULL;
+   }
+   if (flags != kSndSampleStream && flags != kSndSampleInternal && data != NULL)
+   {
+      if (sample->MakeAudible())
+         sample->LoadBuffer(static_cast<uint8 *>(data), len);
+      else
+         SafeRelease(sample);
+   }
+   if (sample != NULL)
+      sample->SetGroupVolume(mMasterVolume + mGroupVolumes[0]);
+   return sample;
+}
+
+// ---------------------------------------------------------------------------
+// Sample
+
+cPs2SndSample::cPs2SndSample(cPs2SndMixer *mixer, eSndSampleCreateFlagSet flags)
+   : cSndSample(mixer, flags), mPs2Mixer(mixer), mData(NULL), mDataLen(0),
+     mWritePos(0), mQueuedBytes(0), mPlayedBytes(0), mFrames(0), mCursor(0),
+     mStep(1u << 16), mVolumeMb(0), mGainL(32768), mGainR(32768), mSpatialMb(0),
+     mSpatialPan(0), mOcclusion(0), mLowpassCoef(32768), mLowpassL(0), mLowpassR(0),
+     mVoiceActive(false), mVoicePaused(false)
+{
+}
+
+cPs2SndSample::~cPs2SndSample()
+{
+   MIXER_MUTEX;
+   if (mData != NULL || IS_AUDIBLE)
+   {
+      mpMixer->DoTrace(reinterpret_cast<void *>(static_cast<uintptr_t>(mBufferLen)),
+                       kSndBufferFree);
+      LLRelease();
+      mpMixer->FreeChannel();
+   }
+}
+
+BOOL cPs2SndSample::MakeAudible(void)
+{
+   MIXER_MUTEX;
+   if (IS_AUDIBLE)
+      return TRUE;
+   if (!mpMixer->AllocChannel(this))
+      return FALSE;
+   mDataLen = mBufferLen;
+   mData = static_cast<uint8 *>(std::malloc(mDataLen ? mDataLen : 1));
+   if (mData == NULL)
+   {
+      mpMixer->FreeChannel();
+      return FALSE;
+   }
+   mWritePos = mQueuedBytes = mPlayedBytes = 0;
+   mCursor = 0;
+   mFrames = 0;
+   mLowpassL = mLowpassR = 0;
+   MoveToList(mpMixer->AudibleHead());
+   SetFlags(kSndFlagAudible);
+   mpMixer->DoTrace(reinterpret_cast<void *>(static_cast<uintptr_t>(mBufferLen)),
+                    kSndBufferAllocate);
+   mGroupVolume = mpMixer->GetGroupVolume(mGroup) + mpMixer->GetMasterVolume();
+   SetVolume(mVolume);
+   SetFrequency(static_cast<uint32>(mFrequency));
+   Spatialize();
+   return TRUE;
+}
+
+void cPs2SndSample::LLRelease(void)
+{
+   mVoiceActive = false;
+   std::free(mData);
+   mData = NULL;
+   mDataLen = mQueuedBytes = mWritePos = 0;
+}
+
+eSndError cPs2SndSample::LLStart(void)
+{
+   if (mData == NULL)
+      return kSndUnknownError;
+   if (fnFillCB != NULL && AvailToWrite() != 0)
+      fnFillCB(this, mpFillCBData, AvailToWrite());
+   if (mInitBuffPos != -1)
+   {
+      SetPosition(static_cast<uint32>(mInitBuffPos));
+      mInitBuffPos = -1;
+   }
+   mVoicePaused = false;
+   mVoiceActive = true;
+   return kSndOk;
+}
+
+void cPs2SndSample::LLUnMute(void)
+{
+   if (MakeAudible() && fnFillCB != NULL)
+      fnFillCB(this, mpFillCBData, AvailToWrite());
+}
+
+void cPs2SndSample::LLSetPosition(uint32 frame)
+{
+   cMixerAutoLock lock(mpMixer->MutexRef());
+   if (!IS_STREAM)
+      mCursor = static_cast<uint64_t>(std::min(frame, mFrames)) << 32;
+}
+
+uint32 cPs2SndSample::LLGetPosition(void)
+{
+   if (mData == NULL)
+      return mBasePos;
+   if (IS_STREAM)
+      return mPlayedBytes / FrameBytes();
+   return static_cast<uint32>(mCursor >> 32);
+}
+
+void cPs2SndSample::LLSetVolume(int32 volume)
+{
+   mVolumeMb = volume;
+   UpdateGains();
+}
+
+STDMETHODIMP_(void) cPs2SndSample::SetPan(int32 pan)
+{
+   mPan = std::max(static_cast<int32>(kSndPanLeft), std::min(pan, static_cast<int32>(kSndPanRight)));
+   UpdateGains();
+}
+
+STDMETHODIMP_(void) cPs2SndSample::SetFrequency(uint32 frequency)
+{
+   frequency = std::max(static_cast<uint32>(kSndMinFrequency),
+                        std::min(frequency, static_cast<uint32>(kSndMaxFrequency)));
+   mFrequency = static_cast<int32>(frequency);
+   // mFrequency is the playback rate in frames/s; resample to the output rate.
+   mStep = static_cast<uint32>((static_cast<uint64_t>(frequency) << 16) / kOutputRate);
+}
+
+STDMETHODIMP_(void) cPs2SndSample::Set3DOcclusion(int32 millibels)
+{
+   mOcclusion = std::max(static_cast<int32>(kSndMinVolume), std::min(millibels, static_cast<int32>(0)));
+   // OpenAL maps occlusion to the low-pass GAINHF.  A one-pole filter with
+   // coefficient = HF gain gives a comparable muffling for ~1 cycle/sample.
+   const float hf = mPs2Mixer->Have3DOcclusion() ? MillibelsToGain(mOcclusion) : 1.0f;
+   mLowpassCoef = std::max(GainToQ15(hf), static_cast<int32>(1024));
+}
+
+void cPs2SndSample::Spatialize(void)
+{
+   const bool positional = m3DMethod == kSnd3DMethodSoftware ||
+                           m3DMethod == kSnd3DMethodHardware;
+   if (!positional)
+   {
+      mSpatialMb = 0;
+      mSpatialPan = 0;
+      UpdateGains();
+      return;
+   }
+   sSndVector rel = m3DPosition;
+   sSndVector front = mPs2Mixer->ListenerFront();
+   sSndVector top = mPs2Mixer->ListenerTop();
+   if (m3DMode != kSnd3DModeHeadRelative)
+   {
+      const sSndVector &listener = mPs2Mixer->ListenerPosition();
+      rel.x -= listener.x; rel.y -= listener.y; rel.z -= listener.z;
+   }
+   else
+   {
+      front.x = 0; front.y = 0; front.z = -1;
+      top.x = 0; top.y = 1; top.z = 0;
+   }
+   const float dist = std::sqrt(Dot(rel, rel));
+   // AL_INVERSE_DISTANCE_CLAMPED, matching openal.cpp's distance model.
+   const float ref = m3DMinDistance > 0.0f ? m3DMinDistance : 1.0f;
+   const float maxd = m3DMaxDistance > ref ? m3DMaxDistance : ref;
+   const float clamped = std::max(ref, std::min(dist, maxd));
+   const float rolloff = mPs2Mixer->Rolloff();
+   const float gain = ref / (ref + rolloff * (clamped - ref));
+   mSpatialMb = gain <= 0.0001f ? kSndMinVolume
+                                : static_cast<int32>(2000.0f * std::log10(gain));
+   // Equal-power-ish pan from the lateral component.
+   sSndVector right = Cross(front, top);
+   const float rlen = std::sqrt(Dot(right, right));
+   float lateral = 0.0f;
+   if (dist > 0.001f && rlen > 0.0001f)
+      lateral = Dot(rel, right) / (dist * rlen);
+   // Full side = -20 dB on the far ear, like DirectSound's pan law region
+   // used by the game for 2D sounds.
+   mSpatialPan = static_cast<int32>(lateral * 2000.0f);
+   UpdateGains();
+}
+
+void cPs2SndSample::UpdateGains(void)
+{
+   const int32 total = mVolumeMb + mSpatialMb;
+   // DirectSound pan: positive attenuates the left channel and vice versa.
+   const int32 pan = std::max(static_cast<int32>(kSndPanLeft),
+                              std::min(static_cast<int32>(kSndPanRight), mPan + mSpatialPan));
+   const int32 left = total - (pan > 0 ? pan : 0);
+   const int32 right = total + (pan < 0 ? pan : 0);
+   mGainL = GainToQ15(MillibelsToGain(left));
+   mGainR = GainToQ15(MillibelsToGain(right));
+}
+
+STDMETHODIMP_(uint32) cPs2SndSample::AvailToWrite(void)
+{
+   if (!IS_AUDIBLE || mData == NULL)
+      return 0;
+   if (!IS_STREAM)
+      return mLastWrite == 0 ? mBufferLen : 0;
+   const uint32 freeBytes = mDataLen > mQueuedBytes ? mDataLen - mQueuedBytes : 0;
+   return freeBytes > 4 ? freeBytes - 4 : 0;
+}
+
+STDMETHODIMP_(BOOL) cPs2SndSample::BufferReady(uint32 len)
+{
+   return len == 0 || (mData != NULL && len <= AvailToWrite());
+}
+
+void cPs2SndSample::Write(const void *data, uint32 len)
+{
+   cMixerAutoLock lock(mpMixer->MutexRef());
+   const uint8 *src = static_cast<const uint8 *>(data);
+   if (!IS_STREAM)
+   {
+      std::memcpy(mData, src, len);
+      mFrames = len / FrameBytes();
+      mLastWrite = len;
+      return;
+   }
+   while (len > 0)
+   {
+      const uint32 n = std::min(len, mDataLen - mWritePos);
+      std::memcpy(mData + mWritePos, src, n);
+      mWritePos = (mWritePos + n) % mDataLen;
+      mQueuedBytes += n;
+      src += n;
+      len -= n;
+   }
+}
+
+STDMETHODIMP_(eSndError) cPs2SndSample::LoadBufferIndirect(
+   SndLoadFunction loader, void *loaderData, uint32 len)
+{
+   if (IS_STREAM && len == 0)
+   {
+      SetFlags(kSndFlagEndOfData);
+      return kSndOk;
+   }
+   if (loader == NULL || len > AvailToWrite())
+      return kSndUnknownError;
+   if (!IS_STREAM)
+   {
+      void *source = loader(loaderData, mData, len);
+      if (source != mData)
+         std::memcpy(mData, source, len);
+      mFrames = len / FrameBytes();
+      mLastWrite = len;
+      return kSndOk;
+   }
+   // Streams: decode into a bounce buffer then copy into the ring, since the
+   // write may wrap.
+   static uint8 *bounce = NULL;
+   static uint32 bounceLen = 0;
+   if (bounceLen < len)
+   {
+      std::free(bounce);
+      bounce = static_cast<uint8 *>(std::malloc(len));
+      bounceLen = bounce ? len : 0;
+      if (!bounce)
+         return kSndUnknownError;
+   }
+   void *source = loader(loaderData, bounce, len);
+   Write(source, len);
+   return kSndOk;
+}
+
+STDMETHODIMP_(void) cPs2SndSample::SilenceFill(uint32 bytes)
+{
+   if (bytes == 0 || bytes > AvailToWrite())
+      return;
+   const uint8 silence = mAttribs.bitsPerSample == 8 ? 0x80 : 0;
+   uint8 block[256];
+   std::memset(block, silence, sizeof(block));
+   while (bytes > 0)
+   {
+      const uint32 n = std::min<uint32>(bytes, sizeof(block));
+      Write(block, n);
+      bytes -= n;
+   }
+}
+
+STDMETHODIMP_(void) cPs2SndSample::CheckStream(void)
+{
+   if (!IS_STREAM || mData == NULL)
+      return;
+   if ((mStateFlags & kSndFlagEndOfData) && mQueuedBytes < FrameBytes())
+   {
+      DeferredStop();
+      return;
+   }
+   const uint32 available = AvailToWrite();
+   if (!(mStateFlags & kSndFlagEndOfData) && fnFillCB != NULL && available != 0)
+      fnFillCB(this, mpFillCBData, available);
+}
+
+// offset is a byte offset already wrapped into [0, mDataLen).
+void cPs2SndSample::Fetch(uint32 offset, int32 &left, int32 &right) const
+{
+   const uint8 *p = mData + offset;
+   if (mAttribs.bitsPerSample == 8)
+   {
+      left = (static_cast<int32>(p[0]) - 128) << 8;
+      right = mAttribs.nChannels == 2 ? (static_cast<int32>(p[1]) - 128) << 8 : left;
+   }
+   else
+   {
+      const short *s = reinterpret_cast<const short *>(p);
+      left = s[0];
+      right = mAttribs.nChannels == 2 ? s[1] : left;
+   }
+}
+
+bool cPs2SndSample::Mix(int32 *accum, int frames)
+{
+   if (!mVoiceActive || mVoicePaused || mData == NULL)
+      return false;
+   if (mGainL == 0 && mGainR == 0 && !IS_STREAM && !IS_LOOP)
+   {
+      // Inaudible one-shot: advance time only.
+      mCursor += static_cast<uint64_t>(mStep) * frames << 16;
+      if ((mCursor >> 32) >= mFrames)
+         mVoiceActive = false;
+      return false;
+   }
+
+   const int32 gl = mGainL, gr = mGainR, lp = mLowpassCoef;
+   const bool filtered = lp < 32768;
+   const uint64_t step = static_cast<uint64_t>(mStep) << 16;   // 32.32
+   uint32 consumed = 0;   // stream frames consumed this call
+   const uint32 fb = FrameBytes();
+   // Stream read base; no modulo in the inner loop (the R5900 divide costs
+   // ~37 cycles and would dominate the mix).
+   uint32 readBase = 0;
+   if (IS_STREAM)
+   {
+      readBase = mWritePos + mDataLen - mQueuedBytes;
+      if (readBase >= mDataLen) readBase -= mDataLen;
+   }
+   const uint32 queuedFrames = IS_STREAM ? mQueuedBytes / fb : 0;
+
+   for (int i = 0; i < frames; ++i)
+   {
+      uint32 frame = static_cast<uint32>(mCursor >> 32);
+      if (IS_STREAM)
+      {
+         if (frame + 1 >= queuedFrames)
+            break;   // starved: wait for the game thread to refill
+      }
+      else if (frame >= mFrames)
+      {
+         if (!IS_LOOP || mFrames == 0)
+         {
+            mVoiceActive = false;
+            break;
+         }
+         mCursor -= static_cast<uint64_t>(mFrames) << 32;
+         frame -= mFrames;
+      }
+      // Linear interpolation between this frame and the next.
+      int32 l0, r0, l1, r1;
+      const uint32 next = IS_STREAM ? frame + 1
+                        : (frame + 1 < mFrames ? frame + 1 : (IS_LOOP ? 0 : frame));
+      uint32 o0 = frame * fb, o1 = next * fb;
+      if (IS_STREAM)
+      {
+         o0 += readBase; if (o0 >= mDataLen) o0 -= mDataLen;
+         o1 += readBase; if (o1 >= mDataLen) o1 -= mDataLen;
+      }
+      Fetch(o0, l0, r0);
+      Fetch(o1, l1, r1);
+      const int32 t = static_cast<int32>((mCursor >> 17) & 0x7fff);   // Q15 fraction
+      int32 l = l0 + (((l1 - l0) * t) >> 15);
+      int32 r = r0 + (((r1 - r0) * t) >> 15);
+      if (filtered)
+      {
+         mLowpassL += ((l - mLowpassL) * lp) >> 15;
+         mLowpassR += ((r - mLowpassR) * lp) >> 15;
+         l = mLowpassL;
+         r = mLowpassR;
+      }
+      // Q15 gain applied per voice: 32 full-scale voices still fit in int32.
+      accum[i * 2] += (l * gl) >> 15;
+      accum[i * 2 + 1] += (r * gr) >> 15;
+      mCursor += step;
+   }
+
+   if (IS_STREAM)
+   {
+      consumed = static_cast<uint32>(mCursor >> 32);
+      const uint32 bytes = std::min(consumed * fb, mQueuedBytes);
+      mQueuedBytes -= bytes;
+      mPlayedBytes += bytes;
+      mCursor -= static_cast<uint64_t>(consumed) << 32;
+   }
+   return true;
+}
+
+#endif // _EE || DARK_PLATFORM_PS2
