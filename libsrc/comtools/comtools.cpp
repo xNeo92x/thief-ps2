@@ -1,0 +1,6 @@
+///////////////////////////////////////////////////////////////////////////////
+// $Source: x:/prj/tech/libsrc/comtools/RCS/comtools.cpp $
+// $Author: TOML $
+// $Date: 1998/02/19 11:20:42 $
+// $Revision: 1.3 $
+//
