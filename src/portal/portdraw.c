@@ -133,9 +133,15 @@ int check_surface_visible(PortalCell *cell, PortalPolygonCore *poly, int voff)
 }
 
 
-static double portal_detail_2, dot_clamp_2;
+// The EE has no double-precision FPU; the mip selection runs per polygon.
+#ifdef DARK_PLATFORM_PS2
+typedef float pt_mipreal;
+#else
+typedef double pt_mipreal;
+#endif
+static pt_mipreal portal_detail_2, dot_clamp_2;
 static double pixel_scale, pixel_scale_2;
-static double premul, premul2; // premul2 != premul*premul, not named premul_2
+static pt_mipreal premul, premul2; // premul2 != premul*premul, not named premul_2
 void portal_mip_setup(float zoom)
 {
    portal_detail_2 = portal_detail_level * portal_detail_level;
@@ -454,7 +460,7 @@ int compute_mip3(PortalPolygonRenderInfo *render, PortalPlane *p)
 {
    // this is the fast way, which doesn't need to take a sqrt
    // the slow way, which makes some sense, appears at end of file
-   double a,b,d;
+   pt_mipreal a,b,d;
    mxs_vector eye;
    mx_sub_vec(&eye, &portal_camera_loc, &render->center);
 
@@ -482,7 +488,7 @@ int compute_mip3(PortalPolygonRenderInfo *render, PortalPlane *p)
 
 int compute_mip(PortalPolygonRenderInfo *render, PortalPlane *p)
 {
-   double sz,dist,k;
+   pt_mipreal sz,dist,k;
    mxs_vector eye;
 
    mx_sub_vec(&eye, &portal_camera_loc, &render->center);

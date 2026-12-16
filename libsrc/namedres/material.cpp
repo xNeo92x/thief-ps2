@@ -146,8 +146,16 @@ void ResMaterialLoad(IResManHelper *helper, IRes *image, grs_bitmap *bitmap)
                       s.tileV, entry->material.illumination.c_str());
    entries()[bitmap] = std::move(entry);
 }
+// The lookups below run for every draw call. Thief Gold has no material
+// files, so the table stays empty: skip the lock (four kernel calls on the
+// PS2, ~11 us per lookup) when it is. Reading the element count without the
+// lock is safe enough: it is a single word, and a stale answer only matters
+// while a material is being registered.
+#define MATERIAL_TABLE_EMPTY() (entries().empty())
 extern "C" const sTextureMaterial *ResMaterialGet(const grs_bitmap *bitmap)
 {
+   if (MATERIAL_TABLE_EMPTY())
+      return nullptr;
    cAutoResThreadLock lock;
    auto found = entries().find(bitmap);
    return found == entries().end() ? nullptr : &found->second->material.settings;
@@ -210,13 +218,17 @@ extern "C" void ResMaterialSetTerrain(const grs_bitmap *bitmap, const grs_bitmap
 }
 extern "C" int ResMaterialIsTerrain(const grs_bitmap *bitmap)
 {
+   if (terrain().empty())
+      return 0;
    cAutoResThreadLock lock;
    return terrain().count(bitmap) != 0;
 }
 extern "C" void ResMaterialUvScale(const grs_bitmap *bitmap, float *u, float *v)
 {
-   cAutoResThreadLock lock;
    *u = *v = 1;
+   if (MATERIAL_TABLE_EMPTY())
+      return;
+   cAutoResThreadLock lock;
    auto found = entries().find(bitmap);
    if (found == entries().end())
       return;

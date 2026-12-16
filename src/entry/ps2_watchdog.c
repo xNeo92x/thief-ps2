@@ -153,7 +153,7 @@ void Ps2ZoneReport(void)
    printf("[zone] ms/s and calls/s:");
    for (i = 0; i < ZONES && g_zones[i].name; ++i) {
       unsigned ms = (unsigned)(g_zones[i].cycles / 294912u / 5);
-      if (ms >= 2) printf(" %s=%u/%u", g_zones[i].name, ms, (unsigned)(g_zones[i].calls / 5));
+      if (ms >= 2 || (g_zones[i].cycles == 0 && g_zones[i].calls)) printf(" %s=%u/%u", g_zones[i].name, ms, (unsigned)(g_zones[i].calls / 5));
       g_zones[i].cycles = g_zones[i].calls = 0;
    }
    printf("\n");

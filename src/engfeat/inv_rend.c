@@ -633,8 +633,10 @@ void invRendFlushQueue(void)
    // Clear the whole z-buffer
    p_screen_canvas = ScrnGetDrawCanvas();
 
+   PS2_ZONE_BEGIN(zc);
    lgd3d_set_offsets(0,0);
    lgd3d_clear_z_rect(0, 0, p_screen_canvas->bm.w, p_screen_canvas->bm.h);
+   PS2_ZONE_END(zc, "inv:clearz");
 
 
    for (i=0; i<numObjs; i++) 

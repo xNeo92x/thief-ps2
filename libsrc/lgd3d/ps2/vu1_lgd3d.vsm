@@ -1,0 +1,141 @@
+; VU1 microprogram for the PS2 GS backend (gs_backend.c, vu_draw).
+;
+; One run draws a batch of triangle-list vertices in one or two passes (the
+; world's lightmap pass and texture pass share the vertices; only the
+; texture coordinates differ). The EE writes into VU1 data memory
+; (double-buffered with BASE/OFFSET, found through XTOP):
+;
+;   qw 0           header: x = c1, y = passes (1 or 2), z = n, w = c2  (int)
+;   qw 1 ..        c1 qwords copied to the output as they are: an A+D GIF
+;                  packet (EOP=0) with the GS state of pass 1, or nothing
+;   next           pass 1 GIF tag (PACKED, NREG 3: ST, RGBAQ, XYZF2; PRE=1
+;                  with PRIM, NLOOP = n; EOP=1 if it is the last pass)
+;   next c2 + 1    pass 2 state and tag, as for pass 1 (only with 2 passes)
+;   then per vertex:
+;                  qw 0: x, y, z (0..1, 1 = near), fog (0..255.99)  floats
+;                  qw 1: u, v, 1, q of pass 1                      floats
+;                  qw 2: u, v, 1, q of pass 2 (unused with 1 pass) floats
+;                  qw 3: R, G, B, A, already GS-scaled             int32
+;
+; Constants (VU1 data qw 0 and 1, written by the EE):
+;   qw 0: scale  = (sx, sy, -16777215, 1)
+;   qw 1: offset = (OffsetX/16, OffsetY/16, 16777215, 0)
+;
+; Output per vertex (PACKED): ST = (u q, v q, q), RGBAQ = the colour ints,
+; XYZF2 = ftoi4(x*sx + ox, y*sy + oy, (1 - z) * 16777215, fog): 12.4 fixed
+; point X/Y, Z in bits 4..27 and F in bits 4..11 as PACKED XYZF2 wants.
+;
+; The output goes to one of two buffers (qw 414 and 700, 286 each),
+; alternated through VI05 so a buffer is never rewritten while the GIF still
+; reads it, and is sent with one XGKICK. VI05 persists between runs; the
+; init entry sets it once.
+;
+; Registers: VI01 input, VI02 copy source, VI03 count, VI04 output,
+; VI05 output buffer, VI07 vertex, VI08 first vertex, VI09 vertex count,
+; VI10 c1, VI11 passes, VI12 n, VI13 c2.
+;
+; Entry points (MSCAL takes the address in 8-byte units):
+;   0                      draw a batch
+;   PS2Vu1Lgd3d_Init       set VI05
+
+		.vu
+		.align 4
+		.global	PS2Vu1Lgd3d_CodeStart
+		.global	PS2Vu1Lgd3d_CodeEnd
+		.global	PS2Vu1Lgd3d_Init
+PS2Vu1Lgd3d_CodeStart:
+		NOP						xtop		VI01
+		NOP						lq.xyzw		VF10,0(VI00)
+		NOP						lq.xyzw		VF11,1(VI00)
+		NOP						ilw.x		VI10,0(VI01)
+		NOP						ilw.y		VI11,0(VI01)
+		NOP						ilw.z		VI12,0(VI01)
+		NOP						ilw.w		VI13,0(VI01)
+		NOP						iaddiu		VI06,VI00,1114
+		NOP						isub		VI05,VI06,VI05
+		NOP						iaddiu		VI04,VI05,0
+		NOP						iaddiu		VI02,VI01,1
+		NOP						iadd		VI08,VI01,VI10
+		NOP						iadd		VI08,VI08,VI13
+		NOP						iaddiu		VI08,VI08,3
+		NOP						iaddiu		VI03,VI10,1
+copy1:
+		NOP						lq.xyzw		VF01,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddi		VI03,VI03,-1
+		NOP						sq.xyzw		VF01,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						ibne		VI03,VI00,copy1
+		NOP						NOP
+		NOP						iaddiu		VI07,VI08,0
+		NOP						iaddiu		VI09,VI12,0
+		NOP						NOP
+		NOP						ibeq		VI09,VI00,pass2
+		NOP						NOP
+loop1:
+		NOP						lq.xyzw		VF02,0(VI07)
+		NOP						lq.xyzw		VF03,1(VI07)
+		NOP						lq.xyzw		VF04,3(VI07)
+		maxx.z		VF02,VF02,VF00x			NOP
+		miniw.z		VF02,VF02,VF00w			NOP
+		mulw.xyz	VF05,VF03,VF03w			NOP
+		mul.xyzw	VF06,VF02,VF10			NOP
+		add.xyzw	VF06,VF06,VF11			NOP
+		ftoi4.xyzw	VF06,VF06			NOP
+		NOP						sq.xyzw		VF05,0(VI04)
+		NOP						sq.xyzw		VF04,1(VI04)
+		NOP						sq.xyzw		VF06,2(VI04)
+		NOP						iaddiu		VI07,VI07,4
+		NOP						iaddiu		VI04,VI04,3
+		NOP						iaddi		VI09,VI09,-1
+		NOP						NOP
+		NOP						ibne		VI09,VI00,loop1
+		NOP						NOP
+pass2:
+		NOP						iaddi		VI11,VI11,-1
+		NOP						NOP
+		NOP						ibeq		VI11,VI00,kick
+		NOP						NOP
+		NOP						iaddiu		VI03,VI13,1
+copy2:
+		NOP						lq.xyzw		VF01,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddi		VI03,VI03,-1
+		NOP						sq.xyzw		VF01,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						ibne		VI03,VI00,copy2
+		NOP						NOP
+		NOP						iaddiu		VI07,VI08,0
+		NOP						iaddiu		VI09,VI12,0
+		NOP						NOP
+		NOP						ibeq		VI09,VI00,kick
+		NOP						NOP
+loop2:
+		NOP						lq.xyzw		VF02,0(VI07)
+		NOP						lq.xyzw		VF03,2(VI07)
+		NOP						lq.xyzw		VF04,3(VI07)
+		maxx.z		VF02,VF02,VF00x			NOP
+		miniw.z		VF02,VF02,VF00w			NOP
+		mulw.xyz	VF05,VF03,VF03w			NOP
+		mul.xyzw	VF06,VF02,VF10			NOP
+		add.xyzw	VF06,VF06,VF11			NOP
+		ftoi4.xyzw	VF06,VF06			NOP
+		NOP						sq.xyzw		VF05,0(VI04)
+		NOP						sq.xyzw		VF04,1(VI04)
+		NOP						sq.xyzw		VF06,2(VI04)
+		NOP						iaddiu		VI07,VI07,4
+		NOP						iaddiu		VI04,VI04,3
+		NOP						iaddi		VI09,VI09,-1
+		NOP						NOP
+		NOP						ibne		VI09,VI00,loop2
+		NOP						NOP
+kick:
+		NOP						xgkick		VI05
+		NOP[E]						NOP
+		NOP						NOP
+PS2Vu1Lgd3d_Init:
+		NOP						iaddiu		VI05,VI00,700
+		NOP[E]						NOP
+		NOP						NOP
+		.align 4
+PS2Vu1Lgd3d_CodeEnd:

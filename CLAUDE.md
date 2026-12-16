@@ -45,25 +45,26 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## Where it stands (2026-12-16)
+## Where it stands (2026-12-16, evening)
 
 **The training mission (`miss1.mis`) runs on the real PS2**: 3D world with
 lightmap shadows, HUD, walking/jumping/crouching with both sticks, the
-quick menu, and AI guards walking around. 12-15 fps in the start room
-(was 8), menus at 55-60 fps; ran several minutes without a crash. Scripts (`.osm`) are skipped (see below), so mission
+quick menu, and AI guards walking around. 19-20 fps in the start room
+(was 8; 2026-12-16 evening), menus at 55-58 fps; ran several minutes without a crash. Scripts (`.osm`) are skipped (see below), so mission
 logic does not run yet. Started over ps2link, data on `mass:/THIEF`.
 
 Open issues, in the order planned:
-1. Performance. Measured in the start room (ms per second, `[zone]`
-   lines, name=ms/calls): world draw `p:draw` ~180 (of which `gs:draw`
-   ~90 in the GS backend), objects `o:draw` ~105, HUD `r:invrend` ~130
-   (the health bar draws every health point as a 3D shield model: 17
-   models per frame; redraw only on change), Screen Manager ~80. Model
-   transform/vertex lighting is cheap (`md:xformpts` ~6, `md:vlight` ~10);
-   `md:render` (r3d clip/project, lgd3d, backend) ~100 dominates. Next:
-   HUD shields, then the polygon path (r3d -> lgd3d -> gs_backend) and VU1
-   for it (the user asked to use the VUs; CPU does portal traversal and
-   feeds VU1 by DMA).
+1. Performance. Measured in the start room with the VU1 path (ms per
+   second, `[zone]` lines, name=ms/calls): Render Client ~550 of ~1000;
+   world draw `p:draw` ~170 (portal CPU work `dr:*` ~65, `l:*` ~45,
+   `gs:draw` ~50), HUD `r:invrend` ~130 (`inv:model` ~70: 17 models per
+   frame, ~11 polygons each; ~100 us of r3d frame/camera setup per model),
+   Screen Manager ~110, objects `o:draw` ~50-170 depending on the view,
+   `gs:flushwait` ~31 (present waits until VU1/GS finished the frame).
+   Per model polygon the CPU path r3d -> lgd3d costs ~12 us (`r3:polyfunc`).
+   Next: overlap the frame's VIF1 DMA with the next frame (second packet
+   buffer, no wait at present); move r3d clip/project for models to VU1;
+   HUD shields (cache or one r3d frame for all).
 2. Thin bright cracks ("Durchschimmern") between polygons while moving,
    mostly in dark areas: T-junctions from portal clipping; check whether
    the frame is cleared to black.
@@ -131,6 +132,38 @@ Performance fixes on 2026-12-16 (all measured on hardware):
   SIM.PCX) and `big_malloc` (`ps2_alloc.c`) purge the resource cache and
   retry. In the mission the heap swings 17.1-18 MB of ~20 MB.
 - `invRendDrawUpdate` doesn't queue a state twice (no measurable effect).
+- Floats instead of doubles in the world polygon path (`ptdrawhw.c`
+  `scale_info`, `portdraw.c` `pt_mipreal`, `legacy_primitives.c`
+  `lgd3d_zreal`) and `-fsingle-precision-constant` for lgd3d, r3d, md, mm,
+  portal and render: no soft-float calls left in the hot functions; per
+  world polygon ~185 -> ~117 us (15 fps).
+- `emit_vertices` (gs_backend.c): colour via a precomputed table and only
+  when it changes, hoisted constants: ~2 -> ~1.1 us per vertex.
+- Async display blit: when a frame's own work takes over 22 ms,
+  `present_frame` does not wait for vsync; a VBLANK_START handler starts the
+  prepared CT32 -> CT16 blit packet on the GIF channel, and the next flush
+  waits for it (`wait_blit`). Fast frames (menus) keep the old vsync wait.
+  `ps2_async_blit 0` turns it off. Mission 15 -> 17 fps.
+- `ResMaterialGet`/`ResMaterialUvScale`/`ResMaterialIsTerrain`
+  (`material.cpp`) skip the resource lock when no materials are loaded
+  (Thief Gold has none): ~11 us per draw call, 31-36 ms/s.
+- **VU1 path** (`ps2_vu1 1`, default; `0` = the old gsKit queue):
+  - The GS backend builds a VIF1 DMA chain (channel 1) in gsKit's one-shot
+    queue buffers instead of the GIF queue: GIF data via VIF DIRECT
+    (PATH2), texture uploads as REF tags with a DIRECT payload, a FLUSH
+    before the first DIRECT after VU work, END tag with FLUSH; the flush
+    waits until VIF1 is idle (`vs_kick`).
+  - `libsrc/lgd3d/ps2/vu1_lgd3d.vsm` (assembled with `dvp-as` by CMake):
+    triangle batches of up to 42 vertices in 1 or 2 passes; per pass an
+    A+D state block (copied through) and a PACKED ST/RGBAQ/XYZF2 tag; VU1
+    does ST = uv*q, the 12.4 X/Y, Z = (1-z)*2^24 and fog, then XGKICK
+    (PATH1). Input/output double-buffered (BASE 8, OFFSET 203; outputs at
+    414/700).
+  - `legacy_primitives.c` sends fans/indexed triangles
+    (`Ps2GsDrawLgd3d`) and world polygons with lightmap
+    (`Ps2GsDrawLgd3dMT`, lightmap pass + texture pass) straight from lgd3d
+    vertices, skipping `ModernConvertVertex` and `emit_vertices`.
+  - Mission 17-18 -> 19-20 fps, ~50k VU vertices/s; looks identical.
 
 Diagnostics (TEMP, remove before release): `[perf]`/`[heap]`/`[tex]`/
 `[stack]` per second from `gs_backend.c`; `[zone]` ms per loop client

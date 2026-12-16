@@ -76,13 +76,19 @@ cliprect lgd3d_clip;
 
 double z2d = 1.0;
 double w2d = 1.0;
-static double z_near = 1.0;
-static double z_far = 200.0;
-static double inv_z_far = 1.0 / 200.0;
-static double z1 = 200.0 / 199.0; // z_far / (z_far - z_near)
-static double z2 = 200.0 / 199.0; // z_near * z_far / (z_far - z_near)
-static double zbias = 0.0;
-static double zbias_stack[LGD3D_ZBIAS_STACK_DEPTH];
+// Per-vertex depth math; the EE has no double-precision FPU.
+#ifdef DARK_PLATFORM_PS2
+typedef float lgd3d_zreal;
+#else
+typedef double lgd3d_zreal;
+#endif
+static lgd3d_zreal z_near = 1.0;
+static lgd3d_zreal z_far = 200.0;
+static lgd3d_zreal inv_z_far = 1.0 / 200.0;
+static lgd3d_zreal z1 = 200.0 / 199.0; // z_far / (z_far - z_near)
+static lgd3d_zreal z2 = 200.0 / 199.0; // z_near * z_far / (z_far - z_near)
+static lgd3d_zreal zbias = 0.0;
+static lgd3d_zreal zbias_stack[LGD3D_ZBIAS_STACK_DEPTH];
 static int zbias_stack_depth;
 static BOOL zbuffer;
 static BOOL zwrite;
@@ -638,6 +644,8 @@ static void ModernConvertVertex(sRenderBackendVertex *d, const sLgd3dVertex *s)
    d->u0=s->tu; d->v0=s->tv; d->u1=d->v1=0.0f;
 }
 
+#include <ps2zone.h>
+
 static void ModernMaterialDraw(int primitive, sRenderBackendVertex *vertices, int count, BOOL second)
 {
    grs_bitmap *bitmap = tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ? g_legacyBitmaps[tex_id] : NULL;
@@ -697,6 +705,22 @@ static void ModernMaterialDraw(int primitive, sRenderBackendVertex *vertices, in
    RenderBackendPopDrawState();
 }
 
+#ifdef DARK_PLATFORM_PS2
+// Single-texture triangles go to the GS backend's VU1 path as lgd3d
+// vertices (gs_backend.c, Ps2GsDrawLgd3d): no sRenderBackendVertex copy.
+extern int Ps2GsDrawLgd3d(const void *vertices, const unsigned short *indices, int count,
+                          int fogLinear, float fogDist);
+extern int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int count,
+                            int fogLinear, float fogDist);
+static int ps2_vu_draw(const sLgd3dVertex *src, const ushort *indices, int count)
+{
+   grs_bitmap *bitmap = tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ? g_legacyBitmaps[tex_id] : NULL;
+   if (ResMaterialGet(bitmap))
+      return 0;
+   return Ps2GsDrawLgd3d(src, indices, count, fog_linear_table, fog_linear_distance);
+}
+#endif
+
 static void ModernSubmitList(int primitive, int n, const sLgd3dVertex *src)
 {
    int i;
@@ -711,6 +735,17 @@ static void ModernSubmitFan(int n, const sLgd3dVertex *src)
    int i,j=0,count=(n-2)*3;
    sRenderBackendVertex *dst;
    if(n<3)return;
+#ifdef DARK_PLATFORM_PS2
+   if (n <= 64) {
+      ushort fan[3 * 62];
+      for (i = 2; i < n; ++i) {
+         fan[j++] = 0; fan[j++] = (ushort)(i - 1); fan[j++] = (ushort)i;
+      }
+      if (ps2_vu_draw(src, fan, count))
+         return;
+      j = 0;
+   }
+#endif
    dst=(sRenderBackendVertex *)temp_malloc(count*sizeof(*dst));
    for(i=2;i<n;++i) {
       ModernConvertVertex(&dst[j++],&src[0]);
@@ -724,6 +759,10 @@ static void ModernSubmitFan(int n, const sLgd3dVertex *src)
 static void ModernSubmitIndexed(int count,const ushort *indices,const sLgd3dVertex *src)
 {
    int i;
+#ifdef DARK_PLATFORM_PS2
+   if (ps2_vu_draw(src, indices, count))
+      return;
+#endif
    sRenderBackendVertex *dst=(sRenderBackendVertex *)temp_malloc(count*sizeof(*dst));
    for(i=0;i<count;++i)ModernConvertVertex(&dst[i],&src[indices[i]]);
    ModernMaterialDraw(kRenderBackendTriangles, dst, count, FALSE);
@@ -1531,9 +1570,39 @@ int lgd3d_TrifanMTD(int n, r3s_point **ppl, LGD3D_tex_coord **uv2)
    int i,j=0,count;
    sRenderBackendVertex *v;
    if(n<3)return CLIP_ALL;
+   PS2_ZONE_BEGIN(zl);
    prim_setup();
    modern_setup_second_texture();
+   PS2_ZONE_LAP(zl, "l:setup");
    count=(n-2)*3;
+#ifdef DARK_PLATFORM_PS2
+   // VU1 path: each polygon vertex once, with both texture coordinates.
+   if (n <= 64 && !ResMaterialGet(tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ?
+                                  g_legacyBitmaps[tex_id] : NULL)) {
+      struct { sLgd3dVertex v; float u1, v1; } mv[64];
+      ushort fan[3 * 62];
+      const uint32 c = (lgd3d_alpha << 24) | 0xffffff;
+      for (i = 0; i < n; ++i) {
+         r3s_point *p = ppl[i];
+         sLgd3dVertex *o = &mv[i].v;
+         o->color = c;
+         o->specular = fog_specular;
+         o->tu = p->grp.u; o->tv = p->grp.v;
+         setxyz(o, p);
+         mv[i].u1 = uv2[i]->u;
+         mv[i].v1 = uv2[i]->v;
+      }
+      for (i = 2; i < n; ++i) {
+         fan[j++] = 0; fan[j++] = (ushort)(i - 1); fan[j++] = (ushort)i;
+      }
+      PS2_ZONE_LAP(zl, "l:convert");
+      if (Ps2GsDrawLgd3dMT(mv, fan, count, fog_linear_table, fog_linear_distance)) {
+         PS2_ZONE_END(zl, "l:material+gs");
+         return CLIP_NONE;
+      }
+      j = 0;
+   }
+#endif
    v=(sRenderBackendVertex *)temp_malloc(count*sizeof(*v));
    for(i=2;i<n;++i) {
       int k,indices[3]={0,i-1,i};
@@ -1550,7 +1619,9 @@ int lgd3d_TrifanMTD(int n, r3s_point **ppl, LGD3D_tex_coord **uv2)
          ++j;
       }
    }
+   PS2_ZONE_LAP(zl, "l:convert");
    ModernMaterialDraw(kRenderBackendTriangles, v, count, TRUE);
+   PS2_ZONE_END(zl, "l:material+gs");
    temp_free(v);
    return CLIP_NONE;
 }

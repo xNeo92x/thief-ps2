@@ -1,4 +1,15 @@
 if(DARK_PLATFORM_PS2)
+  # VU1 microprogram for the GS backend, assembled with the ps2dev dvp-as.
+  set(_vu1_src ${CMAKE_CURRENT_SOURCE_DIR}/ps2/vu1_lgd3d.vsm)
+  set(_vu1_obj ${CMAKE_CURRENT_BINARY_DIR}/vu1_lgd3d.o)
+  add_custom_command(
+    OUTPUT ${_vu1_obj}
+    COMMAND ${PS2DEV}/dvp/bin/dvp-as${_ps2_exe} ${_vu1_src} -o ${_vu1_obj}
+    DEPENDS ${_vu1_src}
+    COMMENT "Assembling VU1 microprogram vu1_lgd3d.vsm"
+    VERBATIM)
+  set_source_files_properties(${_vu1_obj} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
   # PlayStation 2: Graphics Synthesizer backend through gsKit (no Vulkan).
   add_library(dark_lgd3d STATIC
     legacy_driver.cpp
@@ -7,6 +18,7 @@ if(DARK_PLATFORM_PS2)
     legacy_texture_manager.c
     ps2/gs_backend.c
     ps2/gs_runtime.cpp
+    ${_vu1_obj}
   )
   dark_configure_library(dark_lgd3d)
   target_link_libraries(dark_lgd3d PRIVATE gskit dmakit)
@@ -39,4 +51,10 @@ if(DEFINED DARK_VULKAN_SHADER_DIR)
 endif()
 if(TARGET dark_vulkan_shaders)
   add_dependencies(dark_lgd3d dark_vulkan_shaders)
+endif()
+
+if(DARK_PLATFORM_PS2)
+  # The EE has no double-precision FPU: unsuffixed constants (1.0) made the
+  # render path call soft-float routines per vertex and polygon.
+  target_compile_options(dark_lgd3d PRIVATE -fsingle-precision-constant)
 endif()

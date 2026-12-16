@@ -117,7 +117,11 @@ extern bool poly_outline_by_flags(PortalPolygonCore *poly, r3s_phandle *points,
 extern mxs_vector *get_cached_vector(mxs_vector *where, mxs_vector *v);
 
 typedef struct scale_info {
+#ifdef DARK_PLATFORM_PS2   // no double-precision FPU on the EE
+   float u0, v0, scale_u, scale_v;
+#else
    double u0, v0, scale_u, scale_v;
+#endif
 } scale_info;
 
 // Flat-lightmap fast path (ptflatlm.h): one Gouraud pass, texel * level/255,
@@ -866,6 +870,8 @@ poly_done:
 
 
 
+#include <ps2zone.h>
+
 void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo *render,
                         PortalLightMap *lt, int voff, void *clip)
 {
@@ -878,6 +884,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
    bool motion, post_clip_uv, zsky = FALSE;
    bool star_sky;
 
+   PS2_ZONE_BEGIN(zd);
    n = poly->num_vertices;
    AssertMsg (n <= MAX_VERT, "draw_surface: too many vertices.");
 
@@ -970,6 +977,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       r3_set_clip_flags(0); // why isn't there an R3_CLIP_NONE?
    }
 
+   PS2_ZONE_LAP(zd, "dr:uv");
    n = r3_clip_polygon(n, vlist, &final);
 
    if (n <= 2) { END_PROF; return; }
@@ -980,6 +988,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
        (portclip_clip_polygon(n, final, NULL, clip) == 0))
       { END_PROF; return; }
 
+   PS2_ZONE_LAP(zd, "dr:clip");
    if (!hw.tex) {
       draw_background_hack(n, final);
       END_PROF;
@@ -1027,6 +1036,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       if (hw.lm) ++portal_flatlm_stats.frame_lightmap_draws;
    }
 
+   PS2_ZONE_LAP(zd, "dr:mip+lm");
    if (star_sky)
    {
       hw.lm = NULL;
@@ -1120,6 +1130,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
             puv2[i] = &uv2[i];
          }
          ptlgd3d_recalc_uv(n, uv2, &info);
+         PS2_ZONE_LAP(zd, "dr:lmuv");
 
          // Portal base textures repeat across world-space texture vectors;
          // the lightmap sampler addresses an atlas and must clamp. Reassert
@@ -1131,6 +1142,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          lgd3d_set_texture_level(0);
          lgd3d_set_texture(hw.tex);
          lgd3d_TrifanMTD(n, final, puv2);
+         PS2_ZONE_LAP(zd, "dr:trifanMTD");
          temp_free(puv2);
          temp_free(uv2);
          r3d_do_setup = TRUE;

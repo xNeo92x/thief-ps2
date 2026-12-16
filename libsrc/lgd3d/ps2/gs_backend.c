@@ -127,6 +127,8 @@ static struct
    int clutFirstPage;
    struct { const void *pixels; int width, height, rowBytes, depth; const uint8_t *palette; } pending;
    int displayDirect;
+   int asyncBlit;              // blit started by the vblank interrupt (present_frame)
+   int vblankHandler;
    uint8_t pageOwner[MAX_VRAM_PAGES];   // 1 = used
    sGsTex *clutOwner[CLUT_PAGES * CLUTS_PER_PAGE];
    uint32_t clutOwnerKind;              // bit per slot: 1 = luma clut
@@ -134,6 +136,8 @@ static struct
    sGsTex *lruHead, *lruTail;
    sGsTex *pendingFree;                 // destroyed while still referenced
    uint8_t gammaLut[256];
+   uint8_t vertLut[256];       // gs_unit(gammaLut[i] / 255): vertex colour byte
+   uint8_t alphaLut[256];      // gs_unit(i / 255): vertex alpha byte
    float gamma;
    sState st, stack[8];
    int stackDepth;
@@ -243,12 +247,28 @@ static void build_gamma(float gamma)
    g_canvasCache.valid = 0;
    for (i = 0; i < 256; ++i)
       G.gammaLut[i] = clamp_u8(powf(i / 255.0f, gamma) * 255.0f + 0.5f);
+   for (i = 0; i < 256; ++i) {
+      G.vertLut[i] = gs_unit(G.gammaLut[i] / 255.0f);
+      G.alphaLut[i] = gs_unit(i / 255.0f);
+   }
 }
 
 // ---------------------------------------------------------------------------
 // GIF packet emission (into gsKit's current draw queue)
 
 static void flush_queue(void);
+
+// TEMP: [zone] gs:* accumulators, reported once a second by perf_report.
+static uint32_t g_zFlush, g_zFlushN, g_zUp, g_zUpN, g_zVerts, g_zVertsN, g_zUpBytes;
+static volatile uint32_t g_vbCalls, g_vbKicks, g_vbBusy;
+static uint32_t g_blitWaited;   // cycles spent in wait_blit since the last present
+static uint32_t g_dbgWorkMs, g_dbgFrames, g_dbgAsync;
+static inline uint32_t gs_cycles(void)
+{
+   uint32_t c;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(c));
+   return c;
+}
 
 // The one-shot queue is 2 x 256 KB instead of gsKit's 2 x 1 MB default
 // (the PS2 has 32 MB for everything). Run the queue early when a packet
@@ -260,8 +280,232 @@ static void queue_reserve(int bytes)
    if ((uint8_t *)q->pool_cur + bytes + 256 > (uint8_t *)q->pool_max[q->dbuf])
       flush_queue();
 }
-#define gs_heap_alloc(qsize, bsize, type) \
-   (queue_reserve((bsize) + 16), gsKit_heap_alloc(G.gs, (qsize), (bsize), (type)))
+
+// ---------------------------------------------------------------------------
+// VIF1 packet stream (ps2_vu1 1, the default)
+//
+// Instead of gsKit's GIF-channel queue, the backend builds one DMA chain for
+// VIF1 (channel 1). GIF data (register writes, sprites, REGLIST draws) goes
+// through VIF DIRECT (PATH2); texture uploads are REF tags whose data is a
+// DIRECT payload; triangle batches from lgd3d are unpacked into VU1 memory
+// and turned into GS packets by the VU1 microprogram (vu1_lgd3d.vsm), which
+// kicks them to the GS over PATH1. VIF processes the chain in order, and a
+// FLUSH before the first DIRECT after a VU batch keeps the register writes
+// behind the VU's packets. The chain reuses gsKit's one-shot queue buffers.
+
+#define VIF_NOP 0u
+#define VIF_STCYCL(cl, wl) ((0x01u << 24) | ((uint32_t)(wl) << 8) | (uint32_t)(cl))
+#define VIF_OFFSET(o) ((0x02u << 24) | (uint32_t)(o))
+#define VIF_BASE(b) ((0x03u << 24) | (uint32_t)(b))
+#define VIF_FLUSHE (0x10u << 24)
+#define VIF_FLUSH (0x11u << 24)
+#define VIF_MSCAL(a) ((0x14u << 24) | (uint32_t)(a))
+#define VIF_MPG(n, a) ((0x4Au << 24) | (((uint32_t)(n) & 0xff) << 16) | (uint32_t)(a))
+#define VIF_DIRECT(q) ((0x50u << 24) | ((uint32_t)(q) & 0xffff))
+#define VIF_UNPACK_V4_32(num, addr, flg) \
+   ((0x6Cu << 24) | (((uint32_t)(num) & 0xff) << 16) | ((flg) ? 0x8000u : 0u) | (uint32_t)(addr))
+#define DMATAG_CNT(qwc) ((uint64_t)(qwc) | (1ull << 28))
+#define DMATAG_REF(qwc, addr) \
+   ((uint64_t)(qwc) | (3ull << 28) | ((uint64_t)((uint32_t)(addr) & 0x0FFFFFFFu) << 32))
+#define DMATAG_END(qwc) ((uint64_t)(qwc) | (7ull << 28))
+#define D1_CHCR ((volatile uint32_t *)0x10009000)
+#define D1_MADR ((volatile uint32_t *)0x10009010)
+#define D1_QWC  ((volatile uint32_t *)0x10009020)
+#define D1_TADR ((volatile uint32_t *)0x10009030)
+#define VIF1_STAT  ((volatile uint32_t *)0x10003C00)
+#define VIF1_FBRST ((volatile uint32_t *)0x10003C10)
+#define VIF1_ERR   ((volatile uint32_t *)0x10003C20)
+
+// VU1 data memory layout (qwords), see vu1_lgd3d.vsm.
+#define VU_BATCH 42                     // vertices per batch (14 triangles)
+#define VU_STATE_QW 16                  // A+D state packet per pass, at most
+#define VU_BUF_QW (3 + 2 * VU_STATE_QW + 4 * VU_BATCH)   // input buffer: 203
+#define VU_BASE 8
+#define VU_OFFSET VU_BUF_QW
+
+extern uint32_t PS2Vu1Lgd3d_CodeStart[], PS2Vu1Lgd3d_CodeEnd[], PS2Vu1Lgd3d_Init[];
+
+static struct {
+   int on;
+   uint32_t *buf[2], *end[2];
+   int cur;
+   uint32_t *p;          // write position, always qword aligned
+   uint32_t *seg;        // open CNT tag
+   uint32_t *direct;     // open DIRECT code
+   uint32_t directQw;
+   int vuBusy;           // VU batches since the last FLUSH
+   float cSx, cSy;       // constants in VU memory (scale)
+   int constValid;
+   uint32_t batches, verts;   // TEMP statistics
+} V;
+
+static void flush_queue(void);
+
+static inline void vs_close_direct(void)
+{
+   if (V.direct) { *V.direct = VIF_DIRECT(V.directQw); V.direct = NULL; }
+}
+static inline void vs_close_seg(void)
+{
+   vs_close_direct();
+   if (V.seg) {
+      *(uint64_t *)V.seg = DMATAG_CNT((uint32_t)(V.p - V.seg) / 4 - 1);
+      V.seg = NULL;
+   }
+}
+static inline void vs_open_seg(void)
+{
+   if (!V.seg) {
+      V.seg = V.p;
+      V.p[2] = VIF_NOP; V.p[3] = VIF_NOP;
+      V.p += 4;
+   }
+}
+static inline void vs_word4(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+   V.p[0] = a; V.p[1] = b; V.p[2] = c; V.p[3] = d; V.p += 4;
+}
+// Room for qw more qwords plus the segment/END overhead, else kick.
+static inline void vs_ensure(int qw)
+{
+   if (V.p + (qw + 8) * 4 > V.end[V.cur]) flush_queue();
+}
+
+static void vs_write_consts(void)
+{
+   float *f;
+   vs_close_direct();
+   vs_open_seg();
+   // The constants are read by every batch: wait for running ones.
+   vs_word4(VIF_FLUSHE, VIF_STCYCL(1, 1), VIF_NOP, VIF_UNPACK_V4_32(2, 0, 0));
+   f = (float *)V.p;
+   f[0] = G.sx; f[1] = G.sy; f[2] = -16777215.0f; f[3] = 1.0f;
+   f[4] = G.gs->OffsetX / 16.0f; f[5] = G.gs->OffsetY / 16.0f; f[6] = 16777215.0f; f[7] = 0.0f;
+   V.p += 8;
+   V.cSx = G.sx; V.cSy = G.sy; V.constValid = 1;
+}
+
+static void vs_begin_buffer(void)
+{
+   V.p = V.buf[V.cur];
+   V.seg = V.direct = NULL;
+   V.vuBusy = 0;
+   vs_open_seg();
+   vs_word4(VIF_STCYCL(1, 1), VIF_BASE(VU_BASE), VIF_OFFSET(VU_OFFSET), VIF_NOP);
+   V.constValid = 0;
+}
+
+// GIF data of qw qwords (including the caller's own GIF tags).
+static uint64_t *vif_gif(int qw)
+{
+   uint32_t *r;
+   vs_ensure(qw + 2);
+   if (!V.direct) {
+      vs_open_seg();
+      vs_word4(V.vuBusy ? VIF_FLUSH : VIF_NOP, VIF_NOP, VIF_NOP, 0);
+      V.vuBusy = 0;
+      V.direct = V.p - 1;
+      V.directQw = 0;
+   }
+   r = V.p;
+   V.p += qw * 4;
+   V.directQw += qw;
+   return (uint64_t *)r;
+}
+
+static void vs_wait_idle(void)
+{
+   while (*D1_CHCR & 0x100) ;
+   // The DMA ends when the VIF has the last codes; FLUSH there waits for
+   // the VU and PATH1, so wait until the VIF is idle with an empty FIFO.
+   while (*VIF1_STAT & 0x1F000003u) ;
+}
+
+static void vs_kick(void)
+{
+   vs_close_seg();
+   // END tag: its VIF codes wait for the last VU batch and its packet.
+   *(uint64_t *)V.p = DMATAG_END(0);
+   V.p[2] = VIF_NOP; V.p[3] = VIF_FLUSH;
+   V.p += 4;
+   FlushCache(0);
+   *D1_QWC = 0;
+   *D1_TADR = (uint32_t)V.buf[V.cur] & 0x0FFFFFFFu;
+   *D1_CHCR = 0x145;     // from memory, chain mode, transfer tags' VIF codes, start
+   vs_wait_idle();
+   V.cur ^= 1;
+   vs_begin_buffer();
+}
+
+static void vs_send_image(const void *mem, int w, int h, uint32_t vram, int psm, int tbw)
+{
+   int qw = (gsKit_texture_size(w, h, psm) + 15) / 16;
+   const uint8_t *src = (const uint8_t *)mem;
+   uint64_t *g = vif_gif(5);
+   g[0] = GIF_TAG_AD(4); g[1] = GIF_AD;
+   g[2] = GS_SETREG_BITBLTBUF(0, 0, 0, vram / 256, tbw, psm); g[3] = GS_BITBLTBUF;
+   g[4] = GS_SETREG_TRXPOS(0, 0, 0, 0, 0); g[5] = GS_TRXPOS;
+   g[6] = GS_SETREG_TRXREG(w, h); g[7] = GS_TRXREG;
+   g[8] = GS_SETREG_TRXDIR(0); g[9] = GS_TRXDIR;
+   while (qw > 0) {
+      int n = qw > 32767 ? 32767 : qw;
+      g = vif_gif(1);
+      g[0] = GIF_TAG(n, 1, 0, 0, GSKIT_GIF_FLG_IMAGE, 0); g[1] = 0;
+      vs_close_seg();
+      vs_ensure(2);
+      // REF tag: the texture's own memory is the DIRECT payload.
+      *(uint64_t *)V.p = DMATAG_REF(n, src);
+      V.p[2] = VIF_NOP; V.p[3] = VIF_DIRECT(n);
+      V.p += 4;
+      src += n * 16;
+      qw -= n;
+   }
+   g = vif_gif(2);
+   g[0] = GIF_TAG_AD(1); g[1] = GIF_AD;
+   g[2] = 0; g[3] = GS_TEXFLUSH;
+}
+
+static void vs_init(void)
+{
+   const int codeDw = (int)(PS2Vu1Lgd3d_CodeEnd - PS2Vu1Lgd3d_CodeStart) / 2;
+   const int initAddr = (int)(PS2Vu1Lgd3d_Init - PS2Vu1Lgd3d_CodeStart) / 2;
+   GSQUEUE *q = G.gs->Os_Queue;
+   int i;
+   V.buf[0] = (uint32_t *)((uint32_t)q->pool[0] & 0x0FFFFFFFu);
+   V.buf[1] = (uint32_t *)((uint32_t)q->pool[1] & 0x0FFFFFFFu);
+   V.end[0] = (uint32_t *)((uint32_t)q->pool_max[0] & 0x0FFFFFFFu);
+   V.end[1] = (uint32_t *)((uint32_t)q->pool_max[1] & 0x0FFFFFFFu);
+   printf("[vu1] pools %p-%p %p-%p code %d dwords init @%d\n", q->pool[0], q->pool_max[0],
+          q->pool[1], q->pool_max[1], codeDw, initAddr);
+   *VIF1_FBRST = 1;      // reset VIF1
+   *VIF1_ERR = 0;
+   V.cur = 0;
+   V.on = 1;
+   vs_begin_buffer();
+   // Upload the microprogram (MPG takes at most 256 instructions).
+   vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MPG(codeDw, 0));
+   for (i = 0; i < codeDw * 2; ++i) *V.p++ = PS2Vu1Lgd3d_CodeStart[i];
+   while ((uint32_t)V.p & 15) *V.p++ = VIF_NOP;
+   vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(initAddr));
+   V.vuBusy = 1;
+   vs_kick();
+}
+
+// Allocation of GIF data for the emitters below: VIF DIRECT or gsKit queue.
+static uint64_t *gs_alloc_qw(int qw)
+{
+   if (V.on) return vif_gif(qw);
+   queue_reserve(qw * 16 + 16);
+   return gsKit_heap_alloc(G.gs, qw - 1, (qw - 1) * 16, GIF_AD);
+}
+#define gs_heap_alloc(qsize, bsize, type) gs_alloc_qw((qsize) + 1)
+
+static void send_image(const void *mem, int w, int h, uint32_t vram, int psm, int tbw, int clut)
+{
+   if (V.on) { vs_send_image(mem, w, h, vram, psm, tbw); return; }
+   queue_reserve(4096);
+   gsKit_texture_send_inline(G.gs, (u32 *)mem, w, h, vram, psm, tbw, clut);
+}
 
 static void ad_regs(int count, const uint64_t *pairs)   // pairs: value, reg
 {
@@ -285,16 +529,25 @@ static void set_prim(uint64_t prim)
 unsigned Ps2GsBatch(void) { return (unsigned)G.batch; }
 extern volatile const char *g_ps2Where;
 
+static void wait_blit(void);
+
 static void flush_queue(void)
 {
-   FlushCache(0);              // EE texture copies are DMA REF sources
+   uint32_t zt0 = gs_cycles();
+   wait_blit();                // the frame's blit reads the CT32 buffer
    g_ps2Where = "gif";
-   gsKit_queue_exec(G.gs);
-   // gsKit_queue_exec only starts the GIF DMA. Strip and texture uploads are
-   // REF tags into EE buffers that get rewritten right after a flush, so wait
-   // until the DMA has read them (otherwise the first canvas strip showed
-   // rows of a later strip).
-   dmaKit_wait(DMA_CHANNEL_GIF, 0);
+   if (V.on) {
+      vs_kick();               // waits until VIF1 and the VU are done
+   } else {
+      FlushCache(0);           // EE texture copies are DMA REF sources
+      gsKit_queue_exec(G.gs);
+      // gsKit_queue_exec only starts the GIF DMA. Strip and texture uploads
+      // are REF tags into EE buffers that get rewritten right after a flush,
+      // so wait until the DMA has read them (otherwise the first canvas
+      // strip showed rows of a later strip).
+      dmaKit_wait(DMA_CHANNEL_GIF, 0);
+   }
+   g_zFlush += gs_cycles() - zt0; ++g_zFlushN;
    ++G.batch;
    g_ps2Where = "game";
    ++G.statFlushes;
@@ -406,10 +659,8 @@ static void upload_clut(sGsTex *t, int luma)
    } else if (luma ? !t->lumaDirty : !t->clutDirty) {
       return;
    }
-   // 16x16 CT32 block; TEXFLUSH is appended by gsKit.
-   queue_reserve(4096);
-   gsKit_texture_send_inline(G.gs, (u32 *)src, 16, 16, clut_addr(*slot),
-                             GS_PSM_CT32, 1, GS_CLUT_PALLETE);
+   // 16x16 CT32 block; TEXFLUSH is appended.
+   send_image(src, 16, 16, clut_addr(*slot), GS_PSM_CT32, 1, GS_CLUT_PALLETE);
    G.statUploadBytes += CLUT_BYTES;
    G.lastTex0[0] = G.lastTex0[1] = 0;     // force CLUT reload
    if (luma) t->lumaDirty = 0; else t->clutDirty = 0;
@@ -423,9 +674,10 @@ static int make_resident(sGsTex *t, int luma)
       t->dirty = 1;
    }
    if (t->dirty) {
-      queue_reserve(4096);
-      gsKit_texture_send_inline(G.gs, (u32 *)t->mem, t->w, t->h,
-         (u32)t->vramPage * GS_PAGE_BYTES, t->psm, t->tbw, GS_CLUT_TEXTURE);
+      uint32_t zt0 = gs_cycles();
+      send_image(t->mem, t->w, t->h, (u32)t->vramPage * GS_PAGE_BYTES, t->psm, t->tbw,
+                 GS_CLUT_TEXTURE);
+      g_zUp += gs_cycles() - zt0; ++g_zUpN; g_zUpBytes += t->bytes;
       G.statUploadBytes += t->bytes;
       t->uploadBatch = G.batch;
       t->dirty = 0;
@@ -620,9 +872,9 @@ static int fill_texture(sGsTex *t, const void *rgba, int rowBytes)
 // ---------------------------------------------------------------------------
 // Draw-state emission
 
-static void emit_state(int pass, sGsTex *tex, int luma, int tfx, int level)
+// GS state of a draw as A+D pairs (value, register); returns the pair count.
+static int state_regs(uint64_t *r, int pass, sGsTex *tex, int luma, int tfx, int level)
 {
-   uint64_t r[16];
    int n = 0;
    int zmsk = !G.st.depthWrite;
    int ztst = G.st.depthCompare ? ZTST_GEQUAL : ZTST_ALWAYS;
@@ -666,7 +918,13 @@ static void emit_state(int pass, sGsTex *tex, int luma, int tfx, int level)
       r[n++] = G.st.fogRgb & 0xffffff;
       r[n++] = GS_FOGCOL;
    }
-   ad_regs(n / 2, r);
+   return n / 2;
+}
+
+static void emit_state(int pass, sGsTex *tex, int luma, int tfx, int level)
+{
+   uint64_t r[16];
+   ad_regs(state_regs(r, pass, tex, luma, tfx, level), r);
 }
 
 static void emit_vertices(int primitive, const sRenderBackendVertex *v, int count,
@@ -679,7 +937,7 @@ static void emit_vertices(int primitive, const sRenderBackendVertex *v, int coun
    uint64_t primReg = GS_SETREG_PRIM(prim, 1, textured, fog, abe, 0, 0, 0, 0);
    uint64_t regs = ((uint64_t)GS_RGBAQ) | ((uint64_t)GS_ST << 4) |
                    ((uint64_t)GS_XYZF2 << 8);
-   int done = 0, tri = -1;
+   int done = 0;
    // Repeating textures on big surfaces (floors, columns) have texture
    // coordinates far from 0. The GS turns S/Q into a fixed-point texel
    // address with limited range and precision, so large coordinates make the
@@ -687,11 +945,22 @@ static void emit_vertices(int primitive, const sRenderBackendVertex *v, int coun
    // u and v; with REPEAT wrapping this samples the same texels.
    const int rebase = textured && step == 3 && G.st.wrap[useUv1 ? 1 : 0];
    float du = 0.0f, dv = 0.0f;
+   // Hoisted out of the vertex loop: the packet stores through uint64_t
+   // pointers, so the compiler would reload G's fields for every vertex.
+   const float sx16 = G.sx * 16.0f, sy16 = G.sy * 16.0f;
+   const float offx = (float)G.gs->OffsetX, offy = (float)G.gs->OffsetY;
+   const uint8_t *vlut = G.vertLut;
+   // Most draws use one colour for all vertices (world polygons are white):
+   // convert a colour only when it differs from the previous vertex's.
+   float pr = -1.0f, pg = -1.0f, pb = -1.0f, pa = -1.0f;
+   uint32_t col = 0;
    count -= count % step;
+   uint32_t zt0 = gs_cycles();
 
    while (done < count) {
       int n = count - done, words, qw, i;
       uint64_t *p;
+      const sRenderBackendVertex *s;
       if (n > VERTS_PER_PACKET) n = VERTS_PER_PACKET;
       words = n * 3;
       qw = (words + 1) / 2;
@@ -699,40 +968,44 @@ static void emit_vertices(int primitive, const sRenderBackendVertex *v, int coun
       p = gs_heap_alloc(qw, qw * 16, GIF_AD);
       *p++ = GIF_TAG(n, 1, 1, primReg, GSKIT_GIF_FLG_REGLIST, 3);
       *p++ = regs;
-      for (i = 0; i < n; ++i) {
-         const sRenderBackendVertex *s = &v[done + i];
+      s = &v[done];
+      for (i = 0; i < n; ++i, ++s) {
          float q = s->rhw > 0.0f ? s->rhw : 1.0f;
          float u = useUv1 ? s->u1 : s->u0, vv = useUv1 ? s->v1 : s->v0;
-         if (rebase && (done + i) / 3 != tri) {
-            const sRenderBackendVertex *t0 = &v[(done + i) / 3 * 3];
-            float mu = useUv1 ? t0[0].u1 : t0[0].u0, mv = useUv1 ? t0[0].v1 : t0[0].v0;
+         // Packets hold whole triangles (VERTS_PER_PACKET % 3 == 0), so a
+         // triangle starts every third vertex of a packet.
+         if (rebase && i % 3 == 0) {
+            float mu = u, mv = vv;
             int k;
             for (k = 1; k < 3; ++k) {
-               float tu = useUv1 ? t0[k].u1 : t0[k].u0, tv = useUv1 ? t0[k].v1 : t0[k].v0;
+               float tu = useUv1 ? s[k].u1 : s[k].u0, tv = useUv1 ? s[k].v1 : s[k].v0;
                if (tu < mu) mu = tu;
                if (tv < mv) mv = tv;
             }
-            du = floorf(mu); dv = floorf(mv);
-            tri = (done + i) / 3;
+            du = (float)(int)mu; if (du > mu) du -= 1.0f;   // floor
+            dv = (float)(int)mv; if (dv > mv) dv -= 1.0f;
          }
          if (rebase) { u -= du; vv -= dv; }
+         if (s->r != pr || s->g != pg || s->b != pb || s->a != pa) {
+            pr = s->r; pg = s->g; pb = s->b; pa = s->a;
+            col = vlut[clamp_u8(pr * 255.0f)] | (vlut[clamp_u8(pg * 255.0f)] << 8) |
+                  (vlut[clamp_u8(pb * 255.0f)] << 16) | ((uint32_t)gs_unit(pa) << 24);
+         }
          union { float f; uint32_t u; } qf, sf, tf;
-         uint32_t x = (uint32_t)(s->x * G.sx * 16.0f + G.gs->OffsetX);
-         uint32_t y = (uint32_t)(s->y * G.sy * 16.0f + G.gs->OffsetY);
+         uint32_t x = (uint32_t)(s->x * sx16 + offx);
+         uint32_t y = (uint32_t)(s->y * sy16 + offy);
          float zf = s->z < 0.0f ? 0.0f : (s->z > 1.0f ? 1.0f : s->z);
          uint32_t z = (uint32_t)((1.0f - zf) * 16777215.0f);   // GEQUAL depth
          uint8_t fogv = clamp_u8(s->fog * 255.0f + 0.5f);
          qf.f = q; sf.f = u * q; tf.f = vv * q;
-         *p++ = GS_SETREG_RGBAQ(gs_unit(G.gammaLut[clamp_u8(s->r * 255.0f)] / 255.0f),
-                                gs_unit(G.gammaLut[clamp_u8(s->g * 255.0f)] / 255.0f),
-                                gs_unit(G.gammaLut[clamp_u8(s->b * 255.0f)] / 255.0f),
-                                gs_unit(s->a), qf.u);
+         *p++ = (uint64_t)col | ((uint64_t)qf.u << 32);          // RGBAQ
          *p++ = GS_SETREG_STQ(sf.u, tf.u);
          *p++ = GS_SETREG_XYZF(x & 0xffff, y & 0xffff, z, fogv);
       }
       if (words & 1) *p++ = 0;   // REGLIST padding, discarded by the GIF
       done += n;
    }
+   g_zVerts += gs_cycles() - zt0; g_zVertsN += count;
    ++G.statDraws;
 }
 
@@ -988,6 +1261,224 @@ static int draw_impl(int primitive, const sRenderBackendVertex *vertices,
    }
    emit_vertices(primitive, vertices, vertexCount, base != NULL, 0,
                  G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
+   return 1;
+}
+
+// ---------------------------------------------------------------------------
+// lgd3d triangles through VU1 (legacy_primitives.c, PS2 only).
+//
+// Takes lgd3d's own vertices (screen x/y, z, rhw, ARGB colour, fog in the
+// specular alpha, u/v) and an optional index list, and writes them once into
+// the VIF1 stream; VU1 does the GS conversion. Replaces, for single-texture
+// draws, ModernConvertVertex + RenderBackendDraw + emit_vertices. Returns 0
+// when the VU1 path is off (the caller then takes the old path).
+
+typedef struct { float sx, sy, sz, rhw; uint32_t color, specular; float tu, tv; } sPs2LVert;
+typedef char sPs2LVertSize[sizeof(sPs2LVert) == 32 ? 1 : -1];
+
+// One pass of a VU draw: its GS state (A+D pairs), PRIM, which texture
+// coordinates (byte offset in the vertex) and whether to rebase them.
+typedef struct {
+   uint64_t regs[16];
+   int nregs;
+   uint64_t prim;
+   int uvOff, rebase;
+} sVuPass;
+
+static void vu_pass(sVuPass *ps, int pass, sGsTex *tex, int luma, int tfx, int level,
+                    int uvOff, int textured, int abe, int fog)
+{
+   ps->nregs = state_regs(ps->regs, pass, tex, luma, tfx, level);
+   ps->prim = GS_SETREG_PRIM(GS_PRIM_PRIM_TRIANGLE, 1, textured, fog, abe, 0, 0, 0, 0);
+   ps->uvOff = uvOff;
+   ps->rebase = textured && G.st.wrap[level];
+}
+
+static inline uint32_t *vu_copy_block(uint32_t *w, const sVuPass *ps)
+{
+   uint64_t *q = (uint64_t *)w;
+   int k;
+   if (!ps->nregs) return w;
+   *q++ = GIF_TAG(ps->nregs, 0, 0, 0, GSKIT_GIF_FLG_PACKED, 1);
+   *q++ = GIF_AD;
+   for (k = 0; k < ps->nregs * 2; ++k) *q++ = ps->regs[k];
+   return (uint32_t *)q;
+}
+
+static inline uint32_t *vu_tag(uint32_t *w, const sVuPass *ps, int n, int eop)
+{
+   uint64_t *q = (uint64_t *)w;
+   q[0] = GIF_TAG(n, eop, 1, ps->prim, GSKIT_GIF_FLG_PACKED, 3);
+   q[1] = ((uint64_t)GS_ST) | ((uint64_t)GS_RGBAQ << 4) | ((uint64_t)GS_XYZF2 << 8);
+   return w + 4;
+}
+
+#define VU_VERT(i) ((const sPs2LVert *)(vb + stride * (idx ? idx[done + (i)] : done + (i))))
+
+// Triangle list (count vertices, through idx if given) in one or two passes.
+static void vu_draw(const uint8_t *vb, int stride, const unsigned short *idx, int count,
+                    const sVuPass *p1, const sVuPass *p2, int fogLinear, float fogDist)
+{
+   const uint8_t *vlut = G.vertLut, *alut = G.alphaLut;
+   const float invDist = fogLinear && fogDist > 0.0f ? 1.0f / fogDist : 0.0f;
+   const int fog = G.st.fog;
+   const int npass = p2 ? 2 : 1;
+   const int c1 = p1->nregs ? p1->nregs + 1 : 0, c2 = p2 && p2->nregs ? p2->nregs + 1 : 0;
+   uint32_t prevColor = 0, cr = 0, cg = 0, cb = 0, ca = 0;
+   int havePrev = 0, done = 0;
+
+   if (!V.constValid || V.cSx != G.sx || V.cSy != G.sy) {
+      vs_ensure(4);
+      vs_write_consts();
+   }
+   count -= count % 3;
+   while (done < count) {
+      int n = count - done, i, size;
+      uint32_t *w;
+      float du1 = 0.0f, dv1 = 0.0f, du2 = 0.0f, dv2 = 0.0f;
+      if (n > VU_BATCH) n = VU_BATCH;
+      size = 3 + c1 + c2 + 4 * n;
+      vs_ensure(size + 2);
+      vs_close_direct();
+      vs_open_seg();
+      vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_UNPACK_V4_32(size, 0, 1));
+      w = V.p;
+      w[0] = (uint32_t)c1; w[1] = (uint32_t)npass; w[2] = (uint32_t)n; w[3] = (uint32_t)c2;
+      w = vu_copy_block(w + 4, p1);
+      w = vu_tag(w, p1, n, npass == 1);
+      if (p2) {
+         w = vu_copy_block(w, p2);
+         w = vu_tag(w, p2, n, 1);
+      } else {
+         // keep the layout: header counts 3 fixed qwords (header, 2 tags)
+         w[0] = w[1] = w[2] = w[3] = 0;
+         w += 4;
+      }
+      for (i = 0; i < n; ++i, w += 16) {
+         const sPs2LVert *s = VU_VERT(i);
+         float *f = (float *)w;
+         const float q = s->rhw > 0.0f ? s->rhw : 1.0f;
+         const float *uv1 = (const float *)((const uint8_t *)s + p1->uvOff);
+         float fg = 0.0f;
+         if (i % 3 == 0 && (p1->rebase || (p2 && p2->rebase))) {
+            const sPs2LVert *b = VU_VERT(i + 1), *c = VU_VERT(i + 2);
+            int k;
+            for (k = 0; k < npass; ++k) {
+               const sVuPass *ps = k ? p2 : p1;
+               const float *a0, *a1, *a2;
+               float mu, mv, du, dv;
+               if (!ps->rebase) continue;
+               a0 = (const float *)((const uint8_t *)s + ps->uvOff);
+               a1 = (const float *)((const uint8_t *)b + ps->uvOff);
+               a2 = (const float *)((const uint8_t *)c + ps->uvOff);
+               mu = a0[0]; if (a1[0] < mu) mu = a1[0]; if (a2[0] < mu) mu = a2[0];
+               mv = a0[1]; if (a1[1] < mv) mv = a1[1]; if (a2[1] < mv) mv = a2[1];
+               du = (float)(int)mu; if (du > mu) du -= 1.0f;   // floor
+               dv = (float)(int)mv; if (dv > mv) dv -= 1.0f;
+               if (k) { du2 = du; dv2 = dv; } else { du1 = du; dv1 = dv; }
+            }
+         }
+         if (fog) {
+            fg = (float)(s->specular >> 24);
+            if (invDist > 0.0f) {
+               // ModernConvertVertex's linear table fog.
+               float vis = 1.0f - (s->rhw > 0.0f ? (1.0f / s->rhw) * invDist : 1.0f);
+               if (vis < 0.0f) vis = 0.0f; else if (vis > 1.0f) vis = 1.0f;
+               fg *= vis;
+            }
+            fg += 0.5f;
+            if (fg > 255.5f) fg = 255.5f;
+         }
+         if (!havePrev || s->color != prevColor) {
+            const uint32_t c = s->color;
+            prevColor = c; havePrev = 1;
+            cr = vlut[(c >> 16) & 255]; cg = vlut[(c >> 8) & 255];
+            cb = vlut[c & 255]; ca = alut[c >> 24];
+         }
+         f[0] = s->sx; f[1] = s->sy; f[2] = s->sz; f[3] = fg;
+         f[4] = uv1[0] - du1; f[5] = uv1[1] - dv1; f[6] = 1.0f; f[7] = q;
+         if (p2) {
+            const float *uv2 = (const float *)((const uint8_t *)s + p2->uvOff);
+            f[8] = uv2[0] - du2; f[9] = uv2[1] - dv2; f[10] = 1.0f; f[11] = q;
+         }
+         w[12] = cr; w[13] = cg; w[14] = cb; w[15] = ca;
+      }
+      V.p = w;
+      vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(0));
+      V.vuBusy = 1;
+      ++V.batches; V.verts += n * npass;
+      done += n;
+   }
+}
+
+// Single texture (models, HUD, sprites): lgd3d vertices, 32 bytes each.
+int Ps2GsDrawLgd3d(const void *vertices, const unsigned short *indices, int count,
+                   int fogLinear, float fogDist)
+{
+   sGsTex *base;
+   sVuPass ps;
+   uint32_t t0, t1;
+   if (!V.on || !G.open || !vertices || count < 3) return 0;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   base = G.st.tex[0];
+   if (base) {
+      int luma = G.st.blend == kRenderBackendBlendMultiply && ensure_luma(base);
+      if (!make_resident(base, luma)) return 1;
+      vu_pass(&ps, 0, base, luma, TFX_MODULATE, 0, 24, 1,
+              G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
+   } else {
+      vu_pass(&ps, 0, NULL, 0, TFX_MODULATE, 0, 24, 0,
+              G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
+   }
+   vu_draw((const uint8_t *)vertices, 32, indices, count, &ps, NULL, fogLinear, fogDist);
+   ++G.statDraws;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   g_drawCycles += t1 - t0;
+   ++g_drawCalls;
+   return 1;
+}
+
+// Base texture plus lightmap (world polygons): vertices of 40 bytes, the
+// lgd3d vertex followed by the lightmap's u, v. Same passes as draw_impl.
+int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int count,
+                     int fogLinear, float fogDist)
+{
+   sGsTex *base = G.st.tex[0], *lm = G.st.tex[1];
+   sVuPass a, b;
+   const uint8_t *vb = (const uint8_t *)vertices;
+   uint32_t t0, t1;
+   if (!V.on || !G.open || !vertices || count < 3 || !base || !lm) return 0;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   if (G.lightmapAlphaTrick && G.st.blend == kRenderBackendBlendOpaque &&
+       ensure_luma(lm) && make_pair_resident(lm, 1, base, 0)) {
+      // Pass A: lightmap level -> destination alpha. Pass B: base texture
+      // times destination alpha.
+      vu_pass(&a, 'A', lm, 1, TFX_DECAL, 1, 32, 1, 0, 0);
+      vu_pass(&b, 'B', base, 0, TFX_MODULATE, 0, 24, 1, 1, G.st.fog);
+      vu_draw(vb, 40, indices, count, &a, &b, fogLinear, fogDist);
+   } else {
+      // Fallback (non-grey lightmap or blended surface): base, then a
+      // multiply pass using the lightmap's luminance.
+      int haveBase = make_resident(base, 0);
+      int haveLm = ensure_luma(lm) && make_resident(lm, 1);
+      if (haveBase)
+         vu_pass(&a, 0, base, 0, TFX_MODULATE, 0, 24, 1,
+                 G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
+      if (haveLm) {
+         int saved = G.st.blend, savedWrite = G.st.depthWrite;
+         G.st.blend = kRenderBackendBlendMultiply;
+         G.st.depthWrite = 0;
+         vu_pass(&b, 0, lm, 1, TFX_MODULATE, 1, 32, 1, 1, 0);
+         G.st.blend = saved; G.st.depthWrite = savedWrite;
+      }
+      if (haveBase && haveLm) vu_draw(vb, 40, indices, count, &a, &b, fogLinear, fogDist);
+      else if (haveBase) vu_draw(vb, 40, indices, count, &a, NULL, fogLinear, fogDist);
+      else if (haveLm) vu_draw(vb, 40, indices, count, &b, NULL, fogLinear, fogDist);
+   }
+   ++G.statDraws;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   g_drawCycles += t1 - t0;
+   ++g_drawCalls;
    return 1;
 }
 
@@ -1379,6 +1870,18 @@ static void perf_report(void)
    { extern unsigned Ps2StackUsed(void); printf("[stack] %u ", Ps2StackUsed()); }
    { extern void Ps2ZoneAddN(const char *, uint32_t, uint32_t);
      Ps2ZoneAddN("gs:draw", g_drawCycles, g_drawCalls);
+     Ps2ZoneAddN("gs:flushwait", g_zFlush, g_zFlushN);
+     Ps2ZoneAddN("gs:texupload", g_zUp, g_zUpN);
+     Ps2ZoneAddN("gs:verts", g_zVerts, g_zVertsN);
+     printf("[gs] upload %u KB/s vblank calls=%u kicks=%u busy=%u\n", (unsigned)(g_zUpBytes >> 10),
+            (unsigned)g_vbCalls, (unsigned)g_vbKicks, (unsigned)g_vbBusy);
+     printf("[gs] frames=%u async=%u avgwork=%ums\n", (unsigned)g_dbgFrames, (unsigned)g_dbgAsync,
+            g_dbgFrames ? (unsigned)(g_dbgWorkMs / g_dbgFrames) : 0u);
+     g_dbgFrames = g_dbgAsync = g_dbgWorkMs = 0;
+     g_vbCalls = g_vbKicks = g_vbBusy = 0;
+     printf("[vu1] batches=%u verts=%u\n", (unsigned)V.batches, (unsigned)V.verts);
+     V.batches = V.verts = 0;
+     g_zFlush = g_zFlushN = g_zUp = g_zUpN = g_zVerts = g_zVertsN = g_zUpBytes = 0;
      g_drawCycles = g_drawCalls = 0; }
    { extern void Ps2ZoneReport(void); Ps2ZoneReport(); }
    {
@@ -1398,18 +1901,114 @@ static void perf_report(void)
    prof_tick();
 }
 
+// Asynchronous display blit. present_frame used to wait for the vertical
+// blank and then copy the CT32 draw buffer to the CT16 display buffer: up to
+// a whole field per frame (100-150 ms/s at 13 fps). Now it prepares a fixed
+// packet and the VBLANK_START interrupt starts its GIF DMA, while the game
+// already builds the next frame. The next GS flush waits until that blit has
+// been sent (wait_blit), so it can't draw into the buffer being copied.
+#define D2_CHCR_REG ((volatile uint32_t *)0x1000A000)
+#define D2_MADR_REG ((volatile uint32_t *)0x1000A010)
+#define D2_QWC_REG  ((volatile uint32_t *)0x1000A020)
+#define BLIT_MAX_COLS 32
+static uint64_t g_blitPkt[2 * (1 + 9 + 5 * BLIT_MAX_COLS)] __attribute__((aligned(64)));
+static volatile int g_blitPending;
+static volatile uint32_t g_blitQwc;
+
+static int vblank_handler(int cause)
+{
+   (void)cause;
+   ++g_vbCalls;
+   if (g_blitPending && (*D2_CHCR_REG & 0x100)) ++g_vbBusy;
+   if (g_blitPending && !(*D2_CHCR_REG & 0x100)) {
+      ++g_vbKicks;
+      *D2_MADR_REG = (uint32_t)g_blitPkt & 0x0FFFFFFFu;
+      *D2_QWC_REG = g_blitQwc;
+      *D2_CHCR_REG = 0x101;          // from memory, normal mode, start
+      g_blitPending = 0;
+   }
+   ExitHandler();
+   return 0;
+}
+
+static void wait_blit(void)
+{
+   if (!g_blitPending) return;
+   {
+      uint32_t t0 = gs_cycles();
+      uint32_t waited;
+      while (g_blitPending) ;
+      dmaKit_wait(DMA_CHANNEL_GIF, 0);
+      waited = gs_cycles() - t0;
+      P.vsync += waited;
+      g_blitWaited += waited;
+   }
+}
+
+// Same GS work as blit_to_display, as one PACKED A+D packet.
+static void build_blit_packet(void)
+{
+   uint64_t *p = g_blitPkt + 2;
+   int x, n = 0;
+#define BLIT_AD(val, reg) (*p++ = (uint64_t)(val), *p++ = (uint64_t)(reg), ++n)
+   BLIT_AD(GS_SETREG_CLAMP(GS_CMODE_REGION_CLAMP, GS_CMODE_REGION_CLAMP,
+                           0, G.width - 1, 0, G.height - 1), GS_CLAMP_1);
+   BLIT_AD(0, GS_TEXFLUSH);
+   BLIT_AD(GS_SETREG_FRAME_1(G.displayBuffer / 8192, G.width / 64, GS_PSM_CT16, 0), GS_FRAME_1);
+   BLIT_AD(GS_SETREG_ZBUF_1(G.gs->ZBuffer / 8192, G.gs->PSMZ, 1), GS_ZBUF_1);
+   BLIT_AD(GS_SETREG_TEST_1(0, 0, 0, 0, 0, 0, 1, ZTST_ALWAYS), GS_TEST_1);
+   BLIT_AD(GS_SETREG_TEX0(G.gs->ScreenBuffer[0] / 256, G.width / 64, GS_PSM_CT32,
+                          10, 9, 0, TFX_DECAL, 0, 0, 0, 0, 0), GS_TEX0_1);
+   BLIT_AD(GS_SETREG_TEX1_1(0, 0, 0, 0, 0, 0, 0), GS_TEX1_1);
+   BLIT_AD(1, GS_DTHE);              // 4x4 ordered dither to CT16
+   for (x = 0; x < G.width && x < 32 * BLIT_MAX_COLS; x += 32) {
+      BLIT_AD(GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 1, 0, 0, 0, 1, 0, 0), GS_PRIM);
+      BLIT_AD(GS_SETREG_UV(x << 4, 0), GS_UV);
+      BLIT_AD(GS_SETREG_XYZ((uint32_t)(x * 16 + G.gs->OffsetX), (uint32_t)G.gs->OffsetY, 0),
+              GS_XYZ2);
+      BLIT_AD(GS_SETREG_UV((x + 32) << 4, G.height << 4), GS_UV);
+      BLIT_AD(GS_SETREG_XYZ((uint32_t)((x + 32) * 16 + G.gs->OffsetX),
+                            (uint32_t)(G.height * 16 + G.gs->OffsetY), 0), GS_XYZ2);
+   }
+   BLIT_AD(0, GS_DTHE);
+#undef BLIT_AD
+   g_blitPkt[0] = GIF_TAG(n, 1, 0, 0, GSKIT_GIF_FLG_PACKED, 1);
+   g_blitPkt[1] = GIF_AD;
+   g_blitQwc = (uint32_t)(n + 1);
+   G.lastTex0[0] = G.lastTex0[1] = 0;   // the blit changes TEX0
+}
+
 static void present_frame(void)
 {
-   uint32_t t0 = perf_ticks(), t1, t2;
+   static uint32_t lastPresent;
+   uint32_t t0 = perf_ticks(), t1, t2, work;
+   // The frame's own work, without time spent waiting for the previous blit
+   // (else a frame slowed down by those waits would stay asynchronous).
+   work = (t0 - lastPresent) - g_blitWaited;
+   g_blitWaited = 0;
+   lastPresent = t0;
+   g_dbgWorkMs += work / 294912u; ++g_dbgFrames;
    ++P.presents;
    TRACE("[gs] present: flush\n");
    flush_queue();            // render the frame into the CT32 draw buffer
    t1 = perf_ticks(); P.flush += t1 - t0;
+   if (G.displayDirect) { perf_report(); return; }
+   // Async only pays off for slow frames (the mission): the next frame's
+   // first GS flush must wait for the blit, so a frame that ends before the
+   // next vblank (menus, ~11 ms) would drop from 60 to 30 fps.
+   if (G.asyncBlit && work > 22u * 294912u) {
+      ++g_dbgAsync;
+      build_blit_packet();
+      FlushCache(0);
+      g_blitPending = 1;
+      perf_report();
+      return;
+   }
    TRACE("[gs] present: vsync\n");
    gsKit_vsync_wait();       // VERIFY: blit must finish inside vblank
    t2 = perf_ticks(); P.vsync += t2 - t1;
+   g_blitWaited += t2 - t1;   // waiting, not work, for the next frame's decision
    TRACE("[gs] present: blit\n");
-   if (G.displayDirect) { perf_report(); return; }
    blit_to_display();
    flush_queue();
    P.blit += perf_ticks() - t2;
@@ -1461,6 +2060,11 @@ bool Ps2DarkRenderOpen(int width, int height, const char *title)
    dmaKit_chan_init(DMA_CHANNEL_GIF);
    gsKit_init_screen(G.gs);
    gsKit_mode_switch(G.gs, GS_ONESHOT);
+   {
+      char vu1[8] = "1";      // 0: gsKit GIF queue, no VU1 (the old path)
+      config_get_raw("ps2_vu1", vu1, sizeof(vu1));
+      if (atoi(vu1)) vs_init();
+   }
 
    G.width = G.gs->Width;
    G.height = G.gs->Height;
@@ -1476,6 +2080,16 @@ bool Ps2DarkRenderOpen(int width, int height, const char *title)
       char direct[8] = "0";   // 1: display the CT32 draw buffer itself (single-buffered, flickers)
       config_get_raw("ps2_display_direct", direct, sizeof(direct));
       G.displayDirect = atoi(direct) != 0;
+   }
+   {
+      char async[8] = "1";    // 0: wait for vblank and blit in present_frame
+      config_get_raw("ps2_async_blit", async, sizeof(async));
+      G.asyncBlit = atoi(async) != 0;
+      if (G.asyncBlit && G.vblankHandler <= 0) {
+         G.vblankHandler = AddIntcHandler(INTC_VBLANK_S, vblank_handler, 0);
+         if (G.vblankHandler > 0) EnableIntc(INTC_VBLANK_S);
+         else G.asyncBlit = 0;
+      }
    }
    if (G.displayDirect) {
       GS_SET_DISPFB1(G.gs->ScreenBuffer[0] / 8192, G.width / 64, GS_PSM_CT32, 0, 0);
@@ -1553,6 +2167,12 @@ void Ps2DarkRenderClose(void)
 {
    if (!G.open) return;
    flush_queue();
+   wait_blit();
+   V.on = 0;
+   if (G.vblankHandler > 0) {
+      RemoveIntcHandler(INTC_VBLANK_S, G.vblankHandler);
+      G.vblankHandler = 0;
+   }
    gsKit_deinit_global(G.gs);
    G.gs = NULL;
    G.open = 0;
