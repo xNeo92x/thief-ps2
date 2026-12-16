@@ -220,14 +220,75 @@ struct
    ulong  shadows[3];  // bits of shadow casts; 0 = shadowed, 1 = visible
 } shadow_cache[HACK_MAX_OBJ];
 
+#ifdef DARK_PLATFORM_PS2
+// Every position change used to drop an object's cache, so a walking guard
+// cast two rays (world, then all objects) to every light of its cell in
+// every frame. Within the same cell a moved object is now re-tested at
+// most every ~200 ms; a cell change or an explicit uncache still re-tests
+// at once. Bit 15 = moved since the last test, bits 0-14 = time of that
+// test in 64 ms units.
+#include <timer.h>
+#include <ps2zone.h>
+static ushort shadow_stamp[HACK_MAX_OBJ];
+// Torches and their flame/smoke objects report their (unchanged) position
+// every frame, so the listener compares a 16-bit hash of the location,
+// quantized to 1/16 unit, and only then flags a move.
+static ushort shadow_poshash[HACK_MAX_OBJ];
+static ushort shadow_hash(const mxs_vector *v)
+{
+   ulong h = (ulong)(int)(v->x * 16.0f) * 73856093u
+           ^ (ulong)(int)(v->y * 16.0f) * 19349663u
+           ^ (ulong)(int)(v->z * 16.0f) * 83492791u;
+   return (ushort)(h ^ (h >> 16));
+}
+#define SHADOW_MOVED 0x8000
+static ushort shadow_now(void) { return (ushort)((tm_get_millisec_unrecorded() >> 6) & 0x7fff); }
+
+// TEMP: which objects re-test their lights, printed every 5 s.
+#include <stdio.h>
+EXTERN const char* ObjEditName(ObjID obj);
+static struct { ObjID obj; int n, lights, why; } g_shDbg[12];
+static ulong g_shDbgTime;
+static void shadow_dbg(ObjID obj, int lights, int why)
+{
+   int i;
+   ulong now = tm_get_millisec_unrecorded();
+   for (i = 0; i < 12; ++i)
+      if (g_shDbg[i].obj == obj || g_shDbg[i].n == 0) {
+         g_shDbg[i].obj = obj; ++g_shDbg[i].n; g_shDbg[i].lights = lights; g_shDbg[i].why |= why;
+         break;
+      }
+   if (now - g_shDbgTime >= 5000) {
+      g_shDbgTime = now;
+      printf("[shadow]");
+      for (i = 0; i < 12 && g_shDbg[i].n; ++i)
+         printf(" %s:%d/%dl/%c", ObjEditName(g_shDbg[i].obj), g_shDbg[i].n, g_shDbg[i].lights,
+                g_shDbg[i].why == 1 ? 'm' : g_shDbg[i].why == 2 ? 'c' : 'b');
+      printf("\n");
+      memset(g_shDbg, 0, sizeof(g_shDbg));
+   }
+}
+#endif
+
 ulong *objGetShadows(ObjID obj)
 {
    Location *loc= &ObjPosGet(obj)->loc;
    int cell = CellFromLoc(loc);
    Assert_(gMaxObjID <= HACK_MAX_OBJ);
 
+#ifdef DARK_PLATFORM_PS2
+   int ps2why = 2;
+   if (shadow_cache[obj].cell_id == cell && (shadow_stamp[obj] & SHADOW_MOVED)
+       && ((shadow_now() - shadow_stamp[obj]) & 0x7fff) >= 3) {
+      shadow_cache[obj].cell_id = -1;
+      ps2why = 1;
+   }
+#endif
    if (shadow_cache[obj].cell_id != cell)
    {
+#ifdef DARK_PLATFORM_PS2
+      PS2_ZONE_BEGIN(zs);
+#endif
       int *shadPtr=(int *)&shadow_cache[obj].shadows[0];
       int i,k,n,inner_frac;
       ushort *lt = WR_CELL(cell)->light_indices;
@@ -245,6 +306,11 @@ ulong *objGetShadows(ObjID obj)
          *shadPtr=shadows;
       }
       shadow_cache[obj].cell_id = cell;
+#ifdef DARK_PLATFORM_PS2
+      shadow_stamp[obj] = shadow_now();
+      PS2_ZONE_END(zs, "o:shadowrays");
+      shadow_dbg(obj, WR_CELL(cell)->light_indices[0], ps2why);
+#endif
    }
    return shadow_cache[obj].shadows;
 }
@@ -274,6 +340,18 @@ static sObjListenerDesc g_ObjListenerDesc =
 
 static void ObjPosListener(ObjID obj, const ObjPos* pos, void* data)
 {
+#ifdef DARK_PLATFORM_PS2
+   if (obj >= 0 && obj < HACK_MAX_OBJ)
+   {
+      const ushort h = pos ? shadow_hash(&pos->loc.vec) : 0;
+      if (!pos || h != shadow_poshash[obj])
+      {
+         shadow_poshash[obj] = h;
+         shadow_stamp[obj] |= SHADOW_MOVED;
+      }
+      return;
+   }
+#endif
    objShadowUncache(obj);
 }
 
@@ -381,7 +459,15 @@ static void setup_location_lighting(Location *loc, mxs_vector *newlight, int *sh
 got_lights:
    if (n==32)
       Warning(("Hey, 32 lights at %g %g %g\n",loc->vec.x,loc->vec.y,loc->vec.z));
+#ifdef DARK_PLATFORM_PS2
+   {
+   PS2_ZONE_BEGIN(zl);
    ml_multi_set_lights_for_object(n, light_this, &loc->vec, radius); // obj radius
+   PS2_ZONE_END(zl, "o:setlights");
+   }
+#else
+   ml_multi_set_lights_for_object(n, light_this, &loc->vec, radius); // obj radius
+#endif
 }
 
 void setup_object_lighting(ObjID o, mxs_vector *newlight, float bright)

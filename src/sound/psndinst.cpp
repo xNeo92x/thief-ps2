@@ -486,6 +486,8 @@ void LoopSampleCallback(int hSound, void *data)
 
 ////////////////////////////////////////
 
+#include <ps2zone.h>
+
 void cPropSndInst::ApplySoundInfo()
 {
    cDynArray<int> handleProcessedList;
@@ -493,8 +495,19 @@ void cPropSndInst::ApplySoundInfo()
    cSoundInfoList *pSoundInfoList;
    cSoundInfo     *pSoundInfo;
 
+#ifdef DARK_PLATFORM_PS2   // TEMP timing ([zone] lines, src/entry/ps2_watchdog.c)
+   unsigned ps2T0, ps2T1;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(ps2T0));
+   UpdateActiveSounds();
+   __asm__ volatile("mfc0 %0, $9" : "=r"(ps2T1));
+   Ps2ZoneAdd("snd:active", ps2T1 - ps2T0);
+   UpdateDeferredSounds();
+   __asm__ volatile("mfc0 %0, $9" : "=r"(ps2T0));
+   Ps2ZoneAdd("snd:deferred", ps2T0 - ps2T1);
+#else
    UpdateActiveSounds();
    UpdateDeferredSounds();
+#endif
 
    // Always do the player first, so the sound will be on the sound list when it
    // gets to the other players -- that way, they'll be able to set NetSent on it
@@ -1830,7 +1843,11 @@ BOOL cPropSndInstHigh::EnterCallback(const cRoom *room, const cRoomPortal *enter
          objPos = ObjPosGet(*obj_list)->loc.vec;
 
       // @TODO: make this lo-res for AIs
+      {
+      PS2_ZONE_BEGIN(z);
       FindSoundPath(m_SrcPoint, objPos, m_RoomPropAgent->GetRoomBrushInfo(), room->GetRoomID(), &obj_dist, &speaker_pos, &real_dist, &blocking_factor);
+      PS2_ZONE_END(z, "snd:findpath");
+      }
 
       if (PortalsCallback(NULL, NULL, obj_dist) < 0)
          goto next_high_sound;

@@ -32,6 +32,8 @@ mxs_vector *mdd_vhot_tab = def_vhot_tab;
 
 // Call if you want to reset the tables
 // use only if you are sneaky
+#include <ps2zone.h>
+
 void md_reset_tables()
 {
    mdd_vcolor_tab = def_vcolor_tab;
@@ -581,9 +583,12 @@ void md_render_model(mds_model *m,mds_parm parms[])
    md_set_buff(m,buff);
    
    // Now transform points and normals and lights
+   PS2_ZONE_BEGIN(z);
    md_transform_only(m,parms);
+   PS2_ZONE_LAP(z, "md:transform");
    // Now render the bastard
    md_render_only(m,parms);
+   PS2_ZONE_END(z, "md:render");
    
    Free(buff);
 }
@@ -644,6 +649,7 @@ void md_transform_subobj(int i)
    s = &mdd.subs[i];
 
    // start the block
+   PS2_ZONE_BEGIN(zx);
    r3_start_block();
    
    // transform into the buffer
@@ -658,6 +664,7 @@ void md_transform_subobj(int i)
    // transform the light values if set
    // passing in number of lights, i list, light list, and object space
    // and camera space points
+   PS2_ZONE_LAP(zx, "md:xformpts");
    if (mdd_light_cback) {
       // RGB lighting stores three floats per model light.  The model's
       // light_start remains an index into mds_light entries, so scale only
@@ -674,7 +681,8 @@ void md_transform_subobj(int i)
 
    // transform the viewer into object space
    // now we can do dot prods
-   viewer = r3_get_view_in_obj();            
+   PS2_ZONE_LAP(zx, "md:vlight");
+   viewer = r3_get_view_in_obj();
    
    // transform the normals, just need to do once
    for (j=s->norm_start;j<s->norm_start+s->norm_num;++j) 
@@ -1102,6 +1110,13 @@ void md_norm2light(ulong *l,mxs_vector *n)
    // every negative lighting-normal component and rendered at ambient only.
    // Convert through the signed domain first, then deliberately retain the
    // packed low bits.
+#ifdef DARK_PLATFORM_PS2
+   // Both point into packed model data (md_scale_model, md_shear_model):
+   // copy through memcpy so the EE doesn't trap on misaligned words.
+   mxs_vector nv;
+   memcpy(&nv, n, sizeof(nv));
+   n = &nv;
+#endif
    sx = (int)(16384.0f*n->x);
    sy = (int)(16384.0f*n->y);
    sz = (int)(16384.0f*n->z);
@@ -1109,7 +1124,14 @@ void md_norm2light(ulong *l,mxs_vector *n)
    y = (((uint)sy & 0xFFC0) << 6);
    z = (((uint)sz & 0xFFC0) >> 4);
 
+#ifdef DARK_PLATFORM_PS2
+   {
+      const ulong packed = x | y | z;
+      memcpy(l, &packed, sizeof(packed));
+   }
+#else
    *l = x | y | z;
+#endif
 }
 
 

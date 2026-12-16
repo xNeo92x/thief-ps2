@@ -176,6 +176,12 @@ private:
    cRoomPAFuncs    *m_Funcs;
 
    cBFRoomInfo m_BFRoomInfo[MAX_BF_ROOMS];
+#ifdef DARK_PLATFORM_PS2
+   // Rooms initialized by the last PropagateBF, so the next one clears only
+   // those instead of the whole 64 KB table (-1: clear all).
+   short m_Touched[MAX_BF_ROOMS];
+   int   m_nTouched;
+#endif
 };
 
 ////////////////////////////////////////////////////////////////////////////////

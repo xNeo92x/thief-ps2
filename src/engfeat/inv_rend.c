@@ -138,6 +138,8 @@ static void end_ir_stride(void)
 #define NUM_LIGHTS (sizeof(lights)/sizeof(lights[0]))
 
 // if there is a back buffer, render there, else render to vis_buffer
+#include <ps2zone.h>
+
 static void render_single_obj(invRendState *us, BOOL bClearZBuffer)
 {
    int clr_color=g_inv_bcolor;
@@ -269,7 +271,11 @@ static void render_single_obj(invRendState *us, BOOL bClearZBuffer)
 //         md_fancy_render_model(m,parms);
 
 		 start_ir_stride(!software_back_buffer && g_lgd3d);//zb
+         {
+         PS2_ZONE_BEGIN(zi);
          md_fancy_render_model(m,parms);
+         PS2_ZONE_END(zi, "inv:model");
+         }
 		 end_ir_stride(); //zb
       }
 
@@ -552,7 +558,13 @@ void invRendDrawUpdate(invRendState *us)
       {
       case INVREND_HARDWARE_QUEUE|INVREND_MODEL:
          // queue object for hardware accelerated rendering...
-         if (numObjs >= QUEUE_SIZE) {
+         // Don't queue a state twice: each entry re-renders the same model
+         // with the state's latest view, so once per frame is enough. On
+         // the PS2 the queue rendered ~18 models per frame with only the
+         // HUD items on screen.
+         if (us->flags & INVREND_IN_QUEUE) {
+            break;
+         } else if (numObjs >= QUEUE_SIZE) {
             Warning(("invRendDrawUpdate(): too many objects to queue.\n"));
          } else if (us->back_buffer != NULL) {
             Warning(("Can't hardware accelerate object rendered off screen.\n"));

@@ -24,14 +24,26 @@
 
 typedef float mxs_real;
 
-typedef struct mxs_vector {
+// On the PS2 the single-precision matrix library is built with
+// MX_PS2_UNALIGNED (libsrc/matrix/CMakeLists.txt): its functions then read
+// and write vectors and matrices with unaligned-safe instructions. Callers
+// pass pointers into the engine's packed structures (Position, model data),
+// and on the EE a misaligned lwc1 traps (src/entry/ps2_unaligned.c), which
+// costs far more than the lwl/lwr pair. Layout and size are unchanged.
+#if defined(MX_PS2_UNALIGNED)
+#define MXS_TYPE_ATTR __attribute__((packed, aligned(1)))
+#else
+#define MXS_TYPE_ATTR
+#endif
+
+typedef struct MXS_TYPE_ATTR mxs_vector {
    union {
       struct {mxs_real x,y,z;};
       mxs_real el[3];
    };
 } mxs_vector;
 
-typedef struct mxs_plane {
+typedef struct MXS_TYPE_ATTR mxs_plane {
    union {
        mxs_real el[4];
        struct {
@@ -44,7 +56,7 @@ typedef struct mxs_plane {
    };
 } mxs_plane;
 
-typedef struct mxs_matrix {
+typedef struct MXS_TYPE_ATTR mxs_matrix {
    union {
       struct {mxs_real m0,m1,m2,m3,m4,m5,m6,m7,m8;};
       struct {mxs_vector vec[3];};
@@ -52,7 +64,7 @@ typedef struct mxs_matrix {
    };
 } mxs_matrix;
 
-typedef struct mxs_trans {
+typedef struct MXS_TYPE_ATTR mxs_trans {
    mxs_matrix mat;
    mxs_vector vec;
 } mxs_trans;

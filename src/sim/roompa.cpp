@@ -35,6 +35,9 @@
 cRoomPropAgent::cRoomPropAgent()
  : m_Funcs(NULL)
 {
+#ifdef DARK_PLATFORM_PS2
+   m_nTouched = -1;
+#endif
 
 }
 
@@ -54,9 +57,14 @@ int num_queued;
 int num_visited;
 #endif
 
+#include <ps2zone.h>
+
 void cRoomPropAgent::PropagateBF(const mxs_vector &startPos, const cRoom *startRoom)
 {
    AUTO_TIMER(AI_BF_Prop);
+#ifdef DARK_PLATFORM_PS2
+   struct Ps2Z { unsigned t; ~Ps2Z() { Ps2ZoneAdd("rm:propBF", Ps2ZoneNow() - t); } } ps2z = { Ps2ZoneNow() };
+#endif
 
    static BOOL spew = config_is_defined("RoomPropSpew");
    static BOOL spew_stats = config_is_defined("RoomPropSpewStats");
@@ -85,11 +93,23 @@ void cRoomPropAgent::PropagateBF(const mxs_vector &startPos, const cRoom *startR
    #endif
 
    // Blast the room info array
+#ifdef DARK_PLATFORM_PS2
+   if (m_nTouched < 0)
+      memset(m_BFRoomInfo, 0, sizeof(cBFRoomInfo) * MAX_BF_ROOMS);
+   else
+      for (i = 0; i < m_nTouched; ++i)
+         memset(&m_BFRoomInfo[m_Touched[i]], 0, sizeof(cBFRoomInfo));
+   m_nTouched = 0;
+#define PS2_BF_TOUCH(id) (m_Touched[m_nTouched++] = (short)(id))
+#else
    memset(m_BFRoomInfo, 0, sizeof(cBFRoomInfo) * MAX_BF_ROOMS);
+#define PS2_BF_TOUCH(id) ((void)0)
+#endif
 
    // Add the starting room to the list and tables
    active_room_head = active_room_tail = active_room_ptr = startRoom->GetRoomID();
    m_BFRoomInfo[active_room_head].Init(0.1f, -1, -1, -1, -1);
+   PS2_BF_TOUCH(active_room_head);
 
    // Propagate
    while (active_room_ptr != -1)
@@ -207,6 +227,7 @@ void cRoomPropAgent::PropagateBF(const mxs_vector &startPos, const cRoom *startR
 
                // Init new room
                m_BFRoomInfo[new_room_id].Init(adj_dist, active_room_head, j, -1, -1);
+               PS2_BF_TOUCH(new_room_id);
 
                // Add it to active list (insertion sort)
                // Do it backwards, because we're more likely to insert toward the end of the list

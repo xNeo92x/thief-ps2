@@ -2403,6 +2403,8 @@ void rendobj_setup_obj(ObjID obj_id, int type)
 // check the test block for if we are the "hot spot"
 // also holds the code for naming objects on screen, which should get moved
 
+#include <ps2zone.h>
+
 BOOL rendobj_core_render_object(ObjID obj, int fragment, int idx, uchar *clut,
                                 BOOL (*rendfunc)(int, ObjID, int, int, uchar*),
                                 model_funcs *ptmf)
@@ -2416,9 +2418,13 @@ BOOL rendobj_core_render_object(ObjID obj, int fragment, int idx, uchar *clut,
    if (g_lgd3d)
       r3_use_lgd3d();
 
+   PS2_ZONE_BEGIN(z0);
    setup_object_lighting(obj, 0, 0);
+   PS2_ZONE_END(z0, "o:light");
 
+   PS2_ZONE_BEGIN(z1);
    ptmf->setup(obj);
+   PS2_ZONE_END(z1, "o:setup");
 
    if (ObjGetScale(obj, &scale))
       rendobjScaleVec = &scale;
@@ -2426,10 +2432,14 @@ BOOL rendobj_core_render_object(ObjID obj, int fragment, int idx, uchar *clut,
       rendobjScaleVec = &rendobjUnitScale;
 
    rendobj_start_translucency(obj);
+   PS2_ZONE_BEGIN(z2);
    rval = rendfunc(idx, obj, fragment, 0, clut);
+   PS2_ZONE_END(z2, "o:draw");
    rendobj_stop_translucency(obj);
 
+   PS2_ZONE_BEGIN(z3);
    ptmf->finish(obj);
+   PS2_ZONE_END(z3, "o:finish");
    return rval;
 }
 

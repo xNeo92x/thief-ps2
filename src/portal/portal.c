@@ -1653,6 +1653,8 @@ BOOL portal_true_two_pass = TRUE;
 BOOL (*pSkyRenderCallback)(void) = 0;
 BOOL bRenderNewSky = FALSE;
 
+#include <ps2zone.h>
+
 void portal_render_scene(Position *pos, float zoom)
 {  PROF
    Location *loc = &pos->loc;
@@ -1713,7 +1715,11 @@ void portal_render_scene(Position *pos, float zoom)
    }
 
    // do the traversal of all visible cells
+   {
+   PS2_ZONE_BEGIN(z);
    portal_traverse_scene(cell);
+   PS2_ZONE_END(z, "p:traverse");
+   }
 
    if (portal_pre_draw_callback != NULL)
       portal_pre_draw_callback();
@@ -1730,6 +1736,7 @@ void portal_render_scene(Position *pos, float zoom)
       bRenderNewSky = FALSE;
 
 
+   PS2_ZONE_BEGIN(zSort);
    update_terrain_animation();
 
      // now traverse them in front-to-back order so we can determine
@@ -1783,12 +1790,15 @@ void portal_render_scene(Position *pos, float zoom)
    // opposite--this is a useful debugging tool to show you how much
    // stuff is being processed.
 
+   PS2_ZONE_END(zSort, "p:sort+objs");
    portal_mip_setup(zoom);
 
    if ((g_lgd3d)&&(!punt_hardware_lighting)) {
+      PS2_ZONE_BEGIN(z);
       for (i=0; i < r_sorted_count; i++)
          portal_preload_lightmaps(active_regions[i]);
       porthw_end_frame();
+      PS2_ZONE_END(z, "p:lightmaps");
    }
 
    if (g_lgd3d && portal_fog_on) {
@@ -1807,6 +1817,7 @@ void portal_render_scene(Position *pos, float zoom)
 #ifdef STATS_ON
    stat_num_render_ms = portal_get_time();
 #endif
+   PS2_ZONE_BEGIN(zDraw);
    if (portal_render_back_to_front()) {
       if (g_lgd3d && portal_true_two_pass) {
          for(i=r_sorted_count-1; i >= 0; --i) {
@@ -1870,6 +1881,7 @@ void portal_render_scene(Position *pos, float zoom)
 #ifdef STATS_ON
    stat_num_render_ms = portal_get_time() - stat_num_render_ms;
 #endif
+   PS2_ZONE_END(zDraw, "p:draw");
 
 cleanup:
    if (ptsky_type == PTSKY_SPAN)
@@ -1883,6 +1895,7 @@ cleanup:
    background_hack_cleanup();
 
    g2pt_post_render_polys();
+   PS2_ZONE_BEGIN(zPost);
 
    if (portal_post_render_cback)
       portal_post_render_cback();
@@ -1897,6 +1910,7 @@ cleanup:
    if (portal_test_blend)
       portal_do_blendtest();
 #endif
+   PS2_ZONE_END(zPost, "p:post");
 
    portal_end_3d();
 

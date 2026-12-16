@@ -196,12 +196,33 @@ int PkExplodeStreamToMem(IStoreStream* pSourceStream, void* pDest, int skip, int
 
 ///////////////////////////////////////
 
+#ifdef DARK_PLATFORM_PS2
+extern "C" unsigned long Ps2PurgeResourceCache(unsigned long nBytes);
+
+// The heap is nearly full in a mission. Unpacking a resource from a .crf
+// (the in-game menu's 272 KB SIM.PCX, for one) needs two buffers; when one
+// can't be had, release unused cached resources and try again.
+static void* ZipMalloc(size_t nBytes)
+{
+	void* p = Malloc(nBytes);
+	for (int round = 0; !p && round < 3; ++round)
+	{
+		if (!Ps2PurgeResourceCache((nBytes + 0x10000) << round))
+			break;
+		p = Malloc(nBytes);
+	}
+	return p;
+}
+#else
+#define ZipMalloc Malloc
+#endif
+
 int ZInflateStreamToMem(IStoreStream* pStream, int nStreamSize, void* pData, int nSize)
 {
 	if (nStreamSize <= 0 || nSize < 0)
 		return 0;
 
-	auto* inputBuffer = static_cast<unsigned char*>(Malloc(nStreamSize));
+	auto* inputBuffer = static_cast<unsigned char*>(ZipMalloc(nStreamSize));
 	if (!inputBuffer)
 		return -1;
 
@@ -249,7 +270,7 @@ BOOL cZipStream::Open()
 			return TRUE;
 		}
 
-		m_pData = static_cast<char*>(Malloc(m_pInfo->m_nUncompressedSize));
+		m_pData = static_cast<char*>(ZipMalloc(m_pInfo->m_nUncompressedSize));
 		if (!m_pData)
 			return FALSE;
 

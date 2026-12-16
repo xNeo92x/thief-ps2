@@ -49,7 +49,25 @@ extern int g_iCTimerFrames;
 ////////////////////////////////////////////////////////////
 // when CTIMER_ON is defined
 //
-#ifdef CTIMER_ON
+#if defined(DARK_PLATFORM_PS2) && !defined(CTIMER_ON)   // TEMP: [zone] lines
+#include <ps2zone.h>
+
+static unsigned g_ps2CTimerStart[kCTimerNumTimers];
+static inline const char *Ps2CTimerName(int i)
+{
+   static const char *const names[] = { "c:rend", "c:obj", "c:mesh", "c:md" };
+   return names[i];
+}
+#define CTIMER_START(dCTimerIndex) \
+{ g_ps2CTimerStart[dCTimerIndex] = Ps2ZoneNow(); }
+#define CTIMER_END(dCTimerIndex) \
+{ Ps2ZoneAdd(Ps2CTimerName(dCTimerIndex), Ps2ZoneNow() - g_ps2CTimerStart[dCTimerIndex]); }
+#define CTIMER_RETURN(dCTimerIndex) \
+{ CTIMER_END(dCTimerIndex); return; }
+#define CTIMER_RETVAL(dCTimerIndex, dCTimerRetVal) \
+{ CTIMER_END(dCTimerIndex); return (dCTimerRetVal); }
+
+#elif defined(CTIMER_ON)
 
 #define CTIMER_START(dCTimerIndex) \
 { g_aCTimers[dCTimerIndex].m_iStartTime = tm_get_millisec_unrecorded(); }

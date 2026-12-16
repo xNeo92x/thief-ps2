@@ -135,13 +135,32 @@ static inline unsigned slab_page(const void *ptr)
    return g_pages[pg].cls ? pg : 0;
 }
 
-// Out of heap: let the renderer drop its optional buffers, then retry once.
+// Out of heap: let the renderer drop its optional buffers and retry; then
+// release unused cached resources (namedres, defresm.cpp) and retry. In a
+// mission the heap swings between 17.6 and 18 MB of ~20 MB, and a peak made
+// a 4 KB lightmap allocation fail (crash in porthw.c init_texture).
 void Ps2LowMemory(void);
+unsigned long Ps2PurgeResourceCache(unsigned long nBytes);
+
+static int g_inLowMemory;
+
+static int low_memory(size_t n, int round)
+{
+   int ok = 0;
+   if (g_inLowMemory) return 0;
+   g_inLowMemory = 1;
+   if (round == 0) { Ps2LowMemory(); ok = 1; }
+   else ok = Ps2PurgeResourceCache((unsigned long)n + (256u << 10)) != 0;
+   g_inLowMemory = 0;
+   return ok;
+}
 
 static void *big_malloc(size_t n)
 {
    void *p = __real_malloc(n);
-   if (!p && n) { Ps2LowMemory(); p = __real_malloc(n); }
+   int round;
+   for (round = 0; !p && n && round < 2; ++round)
+      if (low_memory(n, round)) p = __real_malloc(n);
    return p;
 }
 
@@ -163,7 +182,9 @@ void *__wrap_calloc(size_t a, size_t b)
    if (n > kMaxSmall)
    {
       p = __real_calloc(a, b);
-      if (!p) { Ps2LowMemory(); p = __real_calloc(a, b); }
+      int round;
+      for (round = 0; !p && round < 2; ++round)
+         if (low_memory(n, round)) p = __real_calloc(a, b);
       return p;
    }
    p = __wrap_malloc(n);
@@ -199,7 +220,9 @@ void *__wrap_realloc(void *ptr, size_t n)
    if (!pg)
    {
       q = __real_realloc(ptr, n);
-      if (!q) { Ps2LowMemory(); q = __real_realloc(ptr, n); }
+      int round;
+      for (round = 0; !q && n && round < 2; ++round)
+         if (low_memory(n, round)) q = __real_realloc(ptr, n);
       return q;
    }
    old = class_size(g_pages[pg].cls - 1u);

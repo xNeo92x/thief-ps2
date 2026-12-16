@@ -6,6 +6,7 @@
 // $Header: r:/t2repos/thief2/src/render/rendloop.c,v 1.95 2000/02/18 17:25:53 MAT Exp $
 
 #include <tracy/TracyC.h>
+#include <ps2zone.h>
 #include <lg.h>
 #include <loopapi.h>
 #include <stdio.h>
@@ -480,7 +481,9 @@ void cam_render_scene(Position *pos, float zoom)
    }
    {
       TracyCZoneN(objectsZone, "Finish object rendering", 1);
+      PS2_ZONE_BEGIN(z);
       rendobj_finish_object_rendering();
+      PS2_ZONE_END(z, "r:finishobj");
       TracyCZoneEnd(objectsZone);
    }
 
@@ -607,14 +610,18 @@ static void do_frame(sLoopFrameInfo* info)
 
    if (g_lgd3d) {
       TracyCZoneN(overlayZone, "Render overlays and inventory", 1);
+      PS2_ZONE_BEGIN(z);
       CameraOverlayOnFrame();
       if (CameraIsRemote(cam))
          CameraOverlayRender(FALSE);
+      PS2_ZONE_LAP(z, "r:camoverlay");
 
       // render objects queued last frame
       invRendFlushQueue();
+      PS2_ZONE_LAP(z, "r:invrend");
 
       lgd3d_end_frame();
+      PS2_ZONE_END(z, "r:endframe");
       TracyCZoneEnd(overlayZone);
    }
 

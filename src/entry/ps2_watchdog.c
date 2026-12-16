@@ -121,21 +121,27 @@ void Ps2FnRingDump(void)
 }
 
 // TEMP: time per loop client (libsrc/darkloop/loopdisp.cpp), in EE cycles.
-#define ZONES 48
-static struct { const char *name; uint32_t cycles, calls; } g_zones[ZONES];
+#define ZONES 128
+static struct { const char *key, *name; uint32_t cycles, calls; } g_zones[ZONES];
 
-void Ps2ZoneAdd(const char *name, uint32_t cycles)
+void Ps2ZoneAddN(const char *name, uint32_t cycles, uint32_t calls)
 {
    int i;
+   for (i = 0; i < ZONES && g_zones[i].name; ++i)
+      if (g_zones[i].key == name) goto found;
    for (i = 0; i < ZONES; ++i) {
-      if (!g_zones[i].name || g_zones[i].name == name || !strcmp(g_zones[i].name, name)) {
-         if (!g_zones[i].name) g_zones[i].name = strdup(name);
-         g_zones[i].cycles += cycles;
-         ++g_zones[i].calls;
-         return;
+      if (!g_zones[i].name || !strcmp(g_zones[i].name, name)) {
+         if (!g_zones[i].name) { g_zones[i].name = strdup(name); g_zones[i].key = name; }
+         goto found;
       }
    }
+   return;
+found:
+   g_zones[i].cycles += cycles;
+   g_zones[i].calls += calls;
 }
+
+void Ps2ZoneAdd(const char *name, uint32_t cycles) { Ps2ZoneAddN(name, cycles, 1); }
 
 // Called once a second; prints the clients above 5 ms/s every 5 seconds.
 void Ps2ZoneReport(void)
@@ -144,10 +150,10 @@ void Ps2ZoneReport(void)
    int i;
    if (++tick % 5) return;
    if (tick % 10 == 0) Ps2UnalignedDump();
-   printf("[zone] ms/s:");
+   printf("[zone] ms/s and calls/s:");
    for (i = 0; i < ZONES && g_zones[i].name; ++i) {
       unsigned ms = (unsigned)(g_zones[i].cycles / 294912u / 5);
-      if (ms >= 5) printf(" %s=%u", g_zones[i].name, ms);
+      if (ms >= 2) printf(" %s=%u/%u", g_zones[i].name, ms, (unsigned)(g_zones[i].calls / 5));
       g_zones[i].cycles = g_zones[i].calls = 0;
    }
    printf("\n");

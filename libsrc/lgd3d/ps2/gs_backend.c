@@ -927,8 +927,25 @@ static int ensure_luma(sGsTex *t)
    return 1;
 }
 
+static int draw_impl(int primitive, const sRenderBackendVertex *vertices,
+                     int vertexCount, int useSecondTexture);
+static uint32_t g_drawCycles, g_drawCalls;   // TEMP: [zone] gs:draw
+
 int RenderBackendDraw(int primitive, const sRenderBackendVertex *vertices,
                       int vertexCount, int useSecondTexture)
+{
+   uint32_t t0, t1;
+   int r;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   r = draw_impl(primitive, vertices, vertexCount, useSecondTexture);
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   g_drawCycles += t1 - t0;
+   ++g_drawCalls;
+   return r;
+}
+
+static int draw_impl(int primitive, const sRenderBackendVertex *vertices,
+                     int vertexCount, int useSecondTexture)
 {
    sGsTex *base = G.st.tex[0], *lm = G.st.tex[1];
    if (!G.open || !vertices || vertexCount <= 0) return 0;
@@ -1360,6 +1377,9 @@ static void perf_report(void)
    { extern void Ps2AllocStats(unsigned *, unsigned *); unsigned pg, sb; struct mallinfo mi = mallinfo(); Ps2AllocStats(&pg, &sb); printf("[heap] used=%d arena=%d brk=%p slabPages=%u slabUsed=%u ", mi.uordblks, mi.arena, sbrk(0), pg, sb); }
    { extern void Ps2UnalignedStats(uint32_t *, uint32_t *, uint32_t *); uint32_t n, pc, c; Ps2UnalignedStats(&n, &pc, &c); if (n) printf("[ua] total=%u top=%08x:%u ", (unsigned)n, (unsigned)pc, (unsigned)c); }
    { extern unsigned Ps2StackUsed(void); printf("[stack] %u ", Ps2StackUsed()); }
+   { extern void Ps2ZoneAddN(const char *, uint32_t, uint32_t);
+     Ps2ZoneAddN("gs:draw", g_drawCycles, g_drawCalls);
+     g_drawCycles = g_drawCalls = 0; }
    { extern void Ps2ZoneReport(void); Ps2ZoneReport(); }
    {
       sGsTex *t; unsigned n = 0, bytes = 0, grey = 0, small = 0;

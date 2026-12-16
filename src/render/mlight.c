@@ -99,9 +99,13 @@ typedef ulong __attribute__((aligned(1), may_alias)) ml_ulong_u;
 typedef ushort __attribute__((aligned(1), may_alias)) ml_ushort_u;
 #define A_ULONG_ENTRY(array,index,step) (*(const ml_ulong_u *)(((uchar *)array)+(step)*(index)))
 #define A_USHORT_ENTRY(array,index,step) (*(const ml_ushort_u *)(((uchar *)array)+(step)*(index)))
+// Model points can be misaligned as well.
+typedef struct { float x, y, z; } __attribute__((packed, aligned(1))) ml_vec_u;
+#define ML_PT(pts, i) (((const ml_vec_u *)(pts))[i])
 #else
 #define A_ULONG_ENTRY(array,index,step) (*(ulong *)(((uchar *)array)+(step)*(index)))
 #define A_USHORT_ENTRY(array,index,step) (*(ushort *)(((uchar *)array)+(step)*(index)))
+#define ML_PT(pts, i) ((pts)[i])
 #endif
 
 #define A_FLT_PTR(array,index,step) ((float *)(((uchar *)array)+(step)*(index)))
@@ -178,9 +182,9 @@ void ml_multi_light_cback(int num, float *out, ulong *norm,
             float lt;
             int n = A_ULONG_ENTRY(norm,j,norm_step);
             int pt = A_USHORT_ENTRY(pmap,j,pmap_step);
-            light_vec.x = light->loc.x - pts[pt].x;
-            light_vec.y = light->loc.y - pts[pt].y;
-            light_vec.z = light->loc.z - pts[pt].z;
+            light_vec.x = light->loc.x - ML_PT(pts, pt).x;
+            light_vec.y = light->loc.y - ML_PT(pts, pt).y;
+            light_vec.z = light->loc.z - ML_PT(pts, pt).z;
             lt = (X_NORM(n) * light_vec.x +
                   Y_NORM(n) * light_vec.y +
                   Z_NORM(n) * light_vec.z);
@@ -210,9 +214,9 @@ void ml_multi_light_cback(int num, float *out, ulong *norm,
             mxs_vector light_vec;
             float lt;
             int n = A_ULONG_ENTRY(norm,j,norm_step);
-            light_vec.x = light->loc.x - pts[j].x;
-            light_vec.y = light->loc.y - pts[j].y;
-            light_vec.z = light->loc.z - pts[j].z;
+            light_vec.x = light->loc.x - ML_PT(pts, j).x;
+            light_vec.y = light->loc.y - ML_PT(pts, j).y;
+            light_vec.z = light->loc.z - ML_PT(pts, j).z;
             lt = (X_NORM(n) * light_vec.x +
                   Y_NORM(n) * light_vec.y +
                   Z_NORM(n) * light_vec.z);

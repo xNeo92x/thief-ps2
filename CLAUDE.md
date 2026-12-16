@@ -45,22 +45,25 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## Where it stands (2026-12-15, end of day)
+## Where it stands (2026-12-16)
 
 **The training mission (`miss1.mis`) runs on the real PS2**: 3D world with
 lightmap shadows, HUD, walking/jumping/crouching with both sticks, the
-quick menu, and AI guards walking around. About 8 fps in the mission,
-menus at 55-60 fps. Scripts (`.osm`) are skipped (see below), so mission
+quick menu, and AI guards walking around. 12-15 fps in the start room
+(was 8), menus at 55-60 fps; ran several minutes without a crash. Scripts (`.osm`) are skipped (see below), so mission
 logic does not run yet. Started over ps2link, data on `mass:/THIEF`.
 
 Open issues, in the order planned:
-1. Performance. Measured in the mission (ms per second, `[zone]` lines):
-   Render Client 360-520, Screen Manager (HUD canvas) 130-160 (just
-   optimized, not measured yet), Room System 100-130, AI/physics/objects
-   ~20-30 each, vsync ~55. Next: fix the top unaligned-access callers
-   (`[ua]` dump every 10 s with $ra), find why Room System is that slow,
-   then VU1 for transform/clip/lighting of world polygons (the user asked
-   to use the VUs; CPU does portal traversal and feeds VU1 by DMA).
+1. Performance. Measured in the start room (ms per second, `[zone]`
+   lines, name=ms/calls): world draw `p:draw` ~180 (of which `gs:draw`
+   ~90 in the GS backend), objects `o:draw` ~105, HUD `r:invrend` ~130
+   (the health bar draws every health point as a 3D shield model: 17
+   models per frame; redraw only on change), Screen Manager ~80. Model
+   transform/vertex lighting is cheap (`md:xformpts` ~6, `md:vlight` ~10);
+   `md:render` (r3d clip/project, lgd3d, backend) ~100 dominates. Next:
+   HUD shields, then the polygon path (r3d -> lgd3d -> gs_backend) and VU1
+   for it (the user asked to use the VUs; CPU does portal traversal and
+   feeds VU1 by DMA).
 2. Thin bright cracks ("Durchschimmern") between polygons while moving,
    mostly in dark areas: T-junctions from portal clipping; check whether
    the frame is cleared to black.
@@ -112,12 +115,34 @@ Mission fixes (all verified on hardware):
 - **Texture swimming**: per triangle the integer part of the smallest u/v
   is subtracted for repeating textures (`emit_vertices`).
 
+Performance fixes on 2026-12-16 (all measured on hardware):
+- Single-precision matrix library built with `MX_PS2_UNALIGNED`
+  (`libsrc/matrix/matrixs.h`, packed/aligned(1) types -> lwl/lwr):
+  unaligned traps 30k/s -> ~500/s. Also `md_norm2light` and model points
+  in `mlight.c`.
+- `cRoomPropAgent::PropagateBF` cleared its 64 KB room table on every
+  call (~110/s, sound propagation and AI); it now clears only the rooms it
+  touched (`m_Touched`): Room System 120 -> ~28 ms/s.
+- Object shadow cache (`objlight.c`): a position change no longer drops
+  the cache every frame; moved objects re-test at most every ~200 ms, and
+  only if a 16-bit hash of the location changed (torches and their flame
+  objects report an unchanged position every frame): ~190 -> ~35 ms/s.
+- Out of memory: `ZipMalloc` (`zipstrm.cpp`, the in-game menu's 272 KB
+  SIM.PCX) and `big_malloc` (`ps2_alloc.c`) purge the resource cache and
+  retry. In the mission the heap swings 17.1-18 MB of ~20 MB.
+- `invRendDrawUpdate` doesn't queue a state twice (no measurable effect).
+
 Diagnostics (TEMP, remove before release): `[perf]`/`[heap]`/`[tex]`/
 `[stack]` per second from `gs_backend.c`; `[zone]` ms per loop client
 every 5 s and `[ua]` top 16 every 10 s (`src/entry/ps2_watchdog.c`,
 `libsrc/darkloop/loopdisp.cpp`); a watchdog thread prints `[wd]` lines
 (thread state, GIF/DMA registers, last loop client) when frames stop;
 `[res]` prints in resman/resimage/respall; `PCXDBG` in pcx.cpp.
+`h/ps2zone.h` (`PS2_ZONE_BEGIN/END/LAP`) adds named zones to the `[zone]`
+lines; on PS2 `CTIMER_*` (`src/render/ctimer.h`) feed them too. Zones
+exist in portal.c (`p:*`), rendloop.c (`r:*`), rendobj.cpp (`o:*`),
+md/render.c (`md:*`), inv_rend.c, roompa.cpp, psndinst.cpp, objlight.c
+(also a `[shadow]` list of objects re-testing lights every 5 s).
 To find a hang: build the suspect libraries with `-finstrument-functions`;
 the hooks in `ps2_watchdog.c` keep a ring of the last 64 entries/exits and
 the watchdog prints it (decode with addr2line).
