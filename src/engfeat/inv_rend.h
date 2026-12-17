@@ -62,6 +62,11 @@ EXTERN void invRendScaleModelView(invRendState* us, float scale);
 
 // Flush list of hardware rendered objects queued by calls to invRendDrawUpdate()
 EXTERN void invRendFlushQueue(void);
+// Models queued between these two calls look the same from frame to frame
+// unless their states change (the HUD health shields): the PS2 draws them
+// once into a render target and reuses the picture.
+EXTERN void invRendGroupBegin(const void *owner);
+EXTERN void invRendGroupEnd(void);
 
 // Free queue on mode changes
 EXTERN void invRendFreeQueue(void);

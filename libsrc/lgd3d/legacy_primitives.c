@@ -1073,7 +1073,10 @@ static void init_hack_light_bm(void)
 }
 
 
-static void do_quad_light(r3s_point *p, float r, grs_bitmap *bm)
+// u0/v0/du/dv place the quad's 0..1 texture range inside bm, so that
+// several light bitmaps can share one texture (no flush between quads).
+static void do_quad_light(r3s_point *p, float r, grs_bitmap *bm,
+                          float u0, float v0, float du, float dv)
 {
    float x = fix_float(p->grp.sx)+x_offset;
    float y = fix_float(p->grp.sy)+y_offset;
@@ -1113,6 +1116,8 @@ static void do_quad_light(r3s_point *p, float r, grs_bitmap *bm)
       v_bot = v_top + (1.0f - v_top)*(lgd3d_clip.bot - y_top) / (y_bot - y_top);
       y_bot = lgd3d_clip.bot;
    }
+   u_left = u0 + u_left * du;  u_right = u0 + u_right * du;
+   v_top  = v0 + v_top * dv;   v_bot   = v0 + v_bot * dv;
 
    vl[0].tu = u_left;
    vl[0].tv = v_top;
@@ -1215,7 +1220,7 @@ void lgd3d_hack_light(r3s_point *p, float r)
       if (hack_light_bm == NULL)
          init_hack_light_bm();
 
-      do_quad_light(p,r, hack_light_bm);
+      do_quad_light(p,r, hack_light_bm, 0.0f, 0.0f, 1.0f, 1.0f);
    }
 }
 
@@ -1227,7 +1232,19 @@ void lgd3d_hack_light_extra(r3s_point *p, float r, grs_bitmap *bm)
    alpha *= bm->bits[bm->row*(bm->h>>1) + (bm->w>>1)] / 15.0f;
       lgd3d_draw_point(p);
    } else
-      do_quad_light(p,r,bm);
+      do_quad_light(p,r,bm, 0.0f, 0.0f, 1.0f, 1.0f);
+}
+
+// As lgd3d_hack_light_extra, but the quad samples the rectangle
+// (u0,v0)-(u0+du,v0+dv) of atlas instead of all of bm.  bm still gives
+// the alpha for the point case.
+void lgd3d_hack_light_extra_uv(r3s_point *p, float r, grs_bitmap *bm, grs_bitmap *atlas,
+                               float u0, float v0, float du, float dv)
+{
+   if (r <= 1.0)
+      lgd3d_hack_light_extra(p, r, bm);
+   else
+      do_quad_light(p, r, atlas, u0, v0, du, dv);
 }
 
 //

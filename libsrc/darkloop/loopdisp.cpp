@@ -72,6 +72,7 @@ const char* LGAPI LoopGetMessageName(eLoopMessage message)
 #ifdef DARK_PLATFORM_PS2
 extern "C" volatile const char* g_ps2Where;
 extern "C" void Ps2ZoneAdd(const char* name, unsigned cycles);
+extern "C" void Ps2CmdPoll(void);   // TEMP development channel (src/entry/ps2_cmdchan.cpp)
 static inline unsigned Ps2Cycles() { unsigned c; __asm__ volatile("mfc0 %0, $9" : "=r"(c)); return c; }
 #endif
 
@@ -195,6 +196,10 @@ HRESULT cLoopDispatch::SendMessage(eLoopMessage message, tLoopMessageData hData,
 		m_AverageFrameTimer.Start();
 
 	auto& targetList = m_DispatchLists[MessageToIndex(message)];
+#ifdef DARK_PLATFORM_PS2
+	if (message == kMsgBeginFrame)
+		Ps2CmdPoll();
+#endif
 
 	auto iLast = static_cast<int>(targetList.Size()) - 1;
 	for (int i = 0; i <= iLast; ++i)

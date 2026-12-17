@@ -45,26 +45,28 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## Where it stands (2026-12-16, evening)
+## Where it stands (2026-12-17, evening)
 
 **The training mission (`miss1.mis`) runs on the real PS2**: 3D world with
 lightmap shadows, HUD, walking/jumping/crouching with both sticks, the
-quick menu, and AI guards walking around. 19-20 fps in the start room
-(was 8; 2026-12-16 evening), menus at 55-58 fps; ran several minutes without a crash. Scripts (`.osm`) are skipped (see below), so mission
-logic does not run yet. Started over ps2link, data on `mass:/THIEF`.
+quick menu, and AI guards walking around. 31-32 fps in the start room
+(19-20 on 2026-12-16, 8 before that), avgwork ~31 ms per frame; menus at
+55-58 fps; ran several minutes without a crash. Scripts (`.osm`) are
+skipped (see below), so mission logic does not run yet. Started over
+ps2link, data on `mass:/THIEF`.
 
 Open issues, in the order planned:
-1. Performance. Measured in the start room with the VU1 path (ms per
-   second, `[zone]` lines, name=ms/calls): Render Client ~550 of ~1000;
-   world draw `p:draw` ~170 (portal CPU work `dr:*` ~65, `l:*` ~45,
-   `gs:draw` ~50), HUD `r:invrend` ~130 (`inv:model` ~70: 17 models per
-   frame, ~11 polygons each; ~100 us of r3d frame/camera setup per model),
-   Screen Manager ~110, objects `o:draw` ~50-170 depending on the view,
-   `gs:flushwait` ~31 (present waits until VU1/GS finished the frame).
-   Per model polygon the CPU path r3d -> lgd3d costs ~12 us (`r3:polyfunc`).
-   Next: overlap the frame's VIF1 DMA with the next frame (second packet
-   buffer, no wait at present); move r3d clip/project for models to VU1;
-   HUD shields (cache or one r3d frame for all).
+1. Performance. Measured in the start room (ms per second at ~32 fps,
+   `[zone]` lines, name=ms/calls): Render Client ~600 of ~1000; world draw
+   `p:draw` ~220-250 (`dr:trifanMTD` ~80, `l:material+gs` ~43, `dr:uv`
+   ~31), objects `p:post` ~175-190 (torches ~0.75 ms draw each, MD models
+   via r3d -> lgd3d at ~12 us per polygon), portal `p:traverse` ~90-100,
+   `p:sort+objs` ~50, overlay `ov:present` ~24, Screen Manager ~24.
+   The guard (`A merchant`, mesh, 345 polygons/256 vertices) costs ~3.2 ms
+   per frame when visible: draw ~1.2, per-vertex lighting ~0.85 (`mm:light`),
+   weighted vertices ~0.7 (`mm:wverts`).
+   Next: MD/mesh models straight to VU1 (skip r3d per polygon); mesh
+   lighting/transform on VU0; portal traversal.
 2. Thin bright cracks ("Durchschimmern") between polygons while moving,
    mostly in dark areas: T-junctions from portal clipping; check whether
    the frame is cleared to black.
@@ -165,6 +167,43 @@ Performance fixes on 2026-12-16 (all measured on hardware):
     vertices, skipping `ModernConvertVertex` and `emit_vertices`.
   - Mission 17-18 -> 19-20 fps, ~50k VU vertices/s; looks identical.
 
+Performance fixes on 2026-12-17 (all measured on hardware, start room):
+- Async kick: the frame's VIF1 chain is started at present without
+  waiting (`flush_queue_async`, `V.inflight`); `vs_sync()` waits before
+  the CPU writes or frees texture/CLUT/strip memory.
+- HUD overlay rows: `draw_canvas` remembers which rows held pixels
+  (`g_ov`), and `RenderBackendClearOverlayPixels` zeroes only those
+  (`ov:clear` 25-29 -> <2 ms/s).
+- HUD shield cache: `cHPBar::DoDraw` groups its shield models
+  (`invRendGroupBegin/End`); `flush_group` (inv_rend.c) draws a group into
+  an off-screen GS render target (`Ps2GsTargetBegin/End/Draw`) only when
+  its key (view, rects, models, zoom) changes and otherwise draws the
+  cached sprite. Pitfalls found: lgd3d buffers polygons, so
+  `lgd3d_render_flush()` must run before switching targets; the copy needs
+  UV +0.5 texel; the box starts at a multiple of 15 rows (480 -> 448
+  scale). Pixel-identical to direct drawing; `r:invrend` 160 -> 11 ms/s.
+- `ObjPosUpdate`/`ObjPosUpdateUnsafe` (`objpos.cpp`) return early when
+  position and facing are unchanged (torches, flames and smoke were placed
+  every frame at the same spot, each time re-referenced and all position
+  listeners run): Object system client 79 -> 26 ms/s.
+- Disk particles (torch flames, smoke; `pgroup.c`): the 16 alpha levels
+  are one 64x64 atlas (`alpha_atlas`, `lgd3d_hack_light_extra_uv`), so a
+  group no longer flushes lgd3d (one GS draw) per particle: ~470 -> ~320 us
+  per group.
+- Mesh weighted vertices (`xformseg.c`): slerp from identity computes
+  acos/sin(omega) once per chunk, caches the last 4 weights' matrices and
+  transforms in blocks: ~1.1-1.4 -> ~0.7 ms per guard model.
+- Overlay scan by DMA: `scan_rows_dma` streams the 600 KB HUD canvas into
+  the scratchpad (toSPR, channel 9, 2 x 8 KB) and tests rows there; empty
+  32-line strips are skipped (~2.5 -> ~0.75 ms per frame).
+- `Ps2DarkRenderPresent` in a 3D scene skips the display device's visible
+  compatibility buffer (presented by `PageFlip` after the overlay; the
+  screen manager leaves it empty). It still checks it every 32nd frame and
+  presents it every frame once it ever held pixels (logs `[gs] visible
+  canvas holds pixels`). Its `vs_sync()` stalled the CPU until VU1/GS
+  finished every frame: 26-27 -> 31-32 fps. `draw_canvas` now syncs only
+  when it writes a strip.
+
 Diagnostics (TEMP, remove before release): `[perf]`/`[heap]`/`[tex]`/
 `[stack]` per second from `gs_backend.c`; `[zone]` ms per loop client
 every 5 s and `[ua]` top 16 every 10 s (`src/entry/ps2_watchdog.c`,
@@ -175,7 +214,25 @@ every 5 s and `[ua]` top 16 every 10 s (`src/entry/ps2_watchdog.c`,
 lines; on PS2 `CTIMER_*` (`src/render/ctimer.h`) feed them too. Zones
 exist in portal.c (`p:*`), rendloop.c (`r:*`), rendobj.cpp (`o:*`),
 md/render.c (`md:*`), inv_rend.c, roompa.cpp, psndinst.cpp, objlight.c
-(also a `[shadow]` list of objects re-testing lights every 5 s).
+(also a `[shadow]` list of objects re-testing lights every 5 s), mm
+(`mm:*`), pgroup.c, gs_backend.c (`ov:*`, `gs:*`). Each zone call site
+keeps its table slot (`Ps2ZoneAddAt`), so zones in loops are cheap.
+`[objcost]` (rendobj.cpp: the 14 most expensive objects, light/draw us)
+and `[poscost]` (objpos.cpp: objects reporting position changes) every
+5 s; `[inv] group redrawn` when the HUD shield cache redraws.
+
+Command channel (TEMP, `src/entry/ps2_cmdchan.cpp`, only when started
+from `host:`): the game polls `host:ps2cmd.txt` every 500 ms;
+`tools/ps2/ps2cmd.sh 'cmd' ...` writes a new batch (first line `#seq`).
+Lines are engine commands (`CommandExecute`) or `!wait ms`,
+`!pad names [ms]`, `!stick lx ly rx ry [ms]`, `!release`, `!shot`
+(canvas -> `host:shot.ppm`), `!gsshot` (GS draw buffer ->
+`host:gsshot.ppm`, ~2 s), `!tgtshot`, `!hudcache 0|1`, `!ovscan 0|1`.
+Cheats such as `add_hp -5` need `txm_toggle 1000` first (the cheat code is
+1000 because `getenv("USER")` is NULL on the PS2). The user navigates the
+menus; drive the game only once they report being in the mission.
+GS local->host reads must cover whole qwords: `dump_vram` reads full
+`fbw*64`-wide, 32-row strips (a 207-pixel width hung the console).
 To find a hang: build the suspect libraries with `-finstrument-functions`;
 the hooks in `ps2_watchdog.c` keep a ring of the last 64 entries/exits and
 the watchdog prints it (decode with addr2line).

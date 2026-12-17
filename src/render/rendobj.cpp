@@ -121,6 +121,7 @@ extern void set_mm_sort(bool);
 // adds overhead.
 //#define CTIMER_ON
 #include <ctimer.h>
+#include <ps2zone.h>
 
 #include <dbmem.h>
 
@@ -1981,10 +1982,14 @@ static BOOL render_mesh(int idx, ObjID obj, int fragment,
     {
         start_mm_stride();
 
+        PS2_ZONE_BEGIN(zm0);
         pcustom = MeshAttachRenderSetup(obj, m, clut);
+        PS2_ZONE_END(zm0, "mm:attach");
 
         m->app_data=g_iMeshAppData;
+        PS2_ZONE_BEGIN(zm1);
         objmodelSetupMeshTextures(obj,m,idx);
+        PS2_ZONE_END(zm1, "mm:tex");
         mm_set_tmap_mode(R3_PL_TEXTURE_LINEAR);
         if (clut) start_mm_clut(clut, obj);
 
@@ -2405,6 +2410,43 @@ void rendobj_setup_obj(ObjID obj_id, int type)
 
 #include <ps2zone.h>
 
+#ifdef DARK_PLATFORM_PS2
+// TEMP: the most expensive objects (light + draw cycles) every 5 s.
+static struct { ObjID obj; int type; unsigned n, light, draw; } g_ps2ObjCost[32];
+static unsigned g_ps2ObjCostTime;
+static void ps2_obj_cost(ObjID obj, int type, unsigned light, unsigned draw)
+{
+   int i;
+   for (i = 0; i < 32; ++i)
+      if (!g_ps2ObjCost[i].n || g_ps2ObjCost[i].obj == obj) {
+         g_ps2ObjCost[i].obj = obj; g_ps2ObjCost[i].type = type; ++g_ps2ObjCost[i].n;
+         g_ps2ObjCost[i].light += light; g_ps2ObjCost[i].draw += draw;
+         break;
+      }
+   const unsigned now = tm_get_millisec();
+   if (now - g_ps2ObjCostTime >= 5000) {
+      g_ps2ObjCostTime = now;
+      // Sort by total cost (32 entries: simple selection).
+      printf("[objcost] name:type:calls/s:light us:draw us");
+      for (int k = 0; k < 14; ++k) {
+         int best = -1;
+         for (i = 0; i < 32 && g_ps2ObjCost[i].n; ++i)
+            if (g_ps2ObjCost[i].n != ~0u &&
+                (best < 0 || g_ps2ObjCost[i].light + g_ps2ObjCost[i].draw >
+                             g_ps2ObjCost[best].light + g_ps2ObjCost[best].draw))
+               best = i;
+         if (best < 0) break;
+         const unsigned n = g_ps2ObjCost[best].n;
+         printf(" %s:%d:%u:%u:%u", ObjEditName(g_ps2ObjCost[best].obj), g_ps2ObjCost[best].type,
+                n / 5, g_ps2ObjCost[best].light / 295u / n, g_ps2ObjCost[best].draw / 295u / n);
+         g_ps2ObjCost[best].n = ~0u;
+      }
+      printf("\n");
+      memset(g_ps2ObjCost, 0, sizeof(g_ps2ObjCost));
+   }
+}
+#endif
+
 BOOL rendobj_core_render_object(ObjID obj, int fragment, int idx, uchar *clut,
                                 BOOL (*rendfunc)(int, ObjID, int, int, uchar*),
                                 model_funcs *ptmf)
@@ -2434,6 +2476,12 @@ BOOL rendobj_core_render_object(ObjID obj, int fragment, int idx, uchar *clut,
    rendobj_start_translucency(obj);
    PS2_ZONE_BEGIN(z2);
    rval = rendfunc(idx, obj, fragment, 0, clut);
+#ifdef DARK_PLATFORM_PS2
+   {
+      const unsigned t2 = Ps2ZoneNow();
+      ps2_obj_cost(obj, (int)(ptmf - g_atModelFuncs), z1 - z0, t2 - z2);
+   }
+#endif
    PS2_ZONE_END(z2, "o:draw");
    rendobj_stop_translucency(obj);
 

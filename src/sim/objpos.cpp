@@ -262,6 +262,16 @@ void ObjPosUpdate(ObjID obj, const mxs_vector* pos, const mxs_angvec* ang)
 
    ObjPos* thepos = NULL;
 
+   // Attached objects (torch flames, smoke) are placed every frame at the
+   // same spot: an unchanged position needs no change notification, which
+   // re-references the object and runs every position listener.
+   if (OBJ_IS_CONCRETE(obj) && (thepos = gPosVec[obj]) != NULL &&
+       thepos->loc.cell != CELL_INVALID &&
+       !memcmp(&thepos->loc.vec, pos, sizeof(*pos)) &&
+       !memcmp(&thepos->fac, ang, sizeof(*ang)))
+      return;
+   thepos = NULL;
+
    gPosProp->Create(obj); 
    gPosProp->Get(obj,&thepos);
 
@@ -315,6 +325,11 @@ void ObjPosUpdateUnsafe(ObjID obj, const mxs_vector* pos, const mxs_angvec* ang)
 
    ObjPos* thepos = gPosVec[obj]; 
    Assert_(thepos); 
+
+   // Unchanged position: no notification (see ObjPosUpdate).
+   if (thepos->loc.cell != CELL_INVALID && !memcmp(&thepos->loc.vec, pos, sizeof(*pos)) &&
+       !memcmp(&thepos->fac, ang, sizeof(*ang)))
+      return;
 
    // use previous location as hint
    MakeHintedLocationFromVector(&thepos->loc,pos,&thepos->loc);
@@ -450,6 +465,49 @@ void ObjBuildAllRefs(void)
 // cPosProp Methods
 //
 
+#ifdef DARK_PLATFORM_PS2
+// TEMP: which objects report position changes, and what that costs.
+#include <ps2zone.h>
+#include <objedit.h>
+#include <timer.h>
+static struct { ObjID obj; unsigned n, reref, cb; } g_ps2PosCost[24];
+static unsigned g_ps2PosTime, g_ps2PosTotal;
+static void ps2_pos_cost(ObjID obj, unsigned reref, unsigned cb)
+{
+   int i;
+   ++g_ps2PosTotal;
+   for (i = 0; i < 24; ++i)
+      if (!g_ps2PosCost[i].n || g_ps2PosCost[i].obj == obj) {
+         g_ps2PosCost[i].obj = obj; ++g_ps2PosCost[i].n;
+         g_ps2PosCost[i].reref += reref; g_ps2PosCost[i].cb += cb;
+         break;
+      }
+}
+static void ps2_pos_report(void)
+{
+   const unsigned now = tm_get_millisec();
+   if (now - g_ps2PosTime < 5000) return;
+   g_ps2PosTime = now;
+   printf("[poscost] changes/s=%u name:calls/s:reref us:cb us", g_ps2PosTotal / 5);
+   for (int k = 0; k < 12; ++k) {
+      int best = -1;
+      for (int i = 0; i < 24 && g_ps2PosCost[i].n; ++i)
+         if (g_ps2PosCost[i].n != ~0u &&
+             (best < 0 || g_ps2PosCost[i].reref + g_ps2PosCost[i].cb >
+                          g_ps2PosCost[best].reref + g_ps2PosCost[best].cb))
+            best = i;
+      if (best < 0) break;
+      const unsigned n = g_ps2PosCost[best].n;
+      printf(" %s:%u:%u:%u", ObjEditName(g_ps2PosCost[best].obj), n / 5,
+             g_ps2PosCost[best].reref / 295u / n, g_ps2PosCost[best].cb / 295u / n);
+      g_ps2PosCost[best].n = ~0u;
+   }
+   printf("\n");
+   memset(g_ps2PosCost, 0, sizeof(g_ps2PosCost));
+   g_ps2PosTotal = 0;
+}
+#endif
+
 void cPosProp::SendChangeCalls(void)
 {
    cObjList::cIter objiter;
@@ -460,6 +518,9 @@ void cPosProp::SendChangeCalls(void)
 
       if (!pos)  
          continue;
+#ifdef DARK_PLATFORM_PS2
+      const unsigned pt0 = Ps2ZoneNow();
+#endif
 
       if (mNeedsReref.IsSet(obj))
       {
@@ -468,6 +529,9 @@ void cPosProp::SendChangeCalls(void)
          else
             ObjDelRefs(obj);             
       }
+#ifdef DARK_PLATFORM_PS2
+      const unsigned pt1 = Ps2ZoneNow();
+#endif
 
       cCBList::cIter cbiter;
       for (cbiter = mCBs.Iter(); !cbiter.Done(); cbiter.Next())
@@ -475,7 +539,13 @@ void cPosProp::SendChangeCalls(void)
          const sCBElem& val = cbiter.Value();
          val.cb(obj,pos,val.data); 
       }
+#ifdef DARK_PLATFORM_PS2
+      ps2_pos_cost(obj, pt1 - pt0, Ps2ZoneNow() - pt1);
+#endif
    }
+#ifdef DARK_PLATFORM_PS2
+   ps2_pos_report();
+#endif
    mChangedList.DestroyAll();
    mNeedsReref.ClearAll();
    mChanged.ClearAll(); 

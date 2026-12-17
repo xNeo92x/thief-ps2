@@ -52,6 +52,7 @@
 #include <dmaKit.h>
 
 #include <render_backend.h>
+#include <ps2zone.h>
 #include "../runtime.h"
 
 // The engine's config reader (libsrc/config).
@@ -130,6 +131,7 @@ static struct
    int asyncBlit;              // blit started by the vblank interrupt (present_frame)
    int vblankHandler;
    uint8_t pageOwner[MAX_VRAM_PAGES];   // 1 = used
+   int fbp, fbw;                        // draw target: FRAME page and width/64
    sGsTex *clutOwner[CLUT_PAGES * CLUTS_PER_PAGE];
    uint32_t clutOwnerKind;              // bit per slot: 1 = luma clut
    uint32_t batch;                      // increments at every queue flush
@@ -155,6 +157,7 @@ static struct
    const uint8_t *canvas; int canvasW, canvasH, canvasRow, canvasDepth;
    uint32_t canvasPal[256];
 } G;
+static uint32_t g_targetGen = 1;   // bumps when render targets (Ps2GsTarget*) go stale
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -222,11 +225,14 @@ static struct {
 } g_canvasCache;
 static int g_canvasCacheOff;
 
+static void vs_sync(void);
+
 // Called when the heap runs out (src/entry/ps2_alloc.c): the 1.2 MB canvas
 // copy only speeds up animated menus, so it goes first. Canvases are then
 // converted strip by strip without the cache.
 void Ps2LowMemory(void)
 {
+   vs_sync();   // the cache rows can be DMA sources of the running stream
    if (g_canvasCache.conv || g_canvasCache.hash) {
       free(g_canvasCache.conv);
       free(g_canvasCache.hash);
@@ -334,6 +340,7 @@ static struct {
    uint32_t *direct;     // open DIRECT code
    uint32_t directQw;
    int vuBusy;           // VU batches since the last FLUSH
+   int inflight;         // the other buffer's DMA was started without waiting
    float cSx, cSy;       // constants in VU memory (scale)
    int constValid;
    uint32_t batches, verts;   // TEMP statistics
@@ -421,8 +428,26 @@ static void vs_wait_idle(void)
    while (*VIF1_STAT & 0x1F000003u) ;
 }
 
-static void vs_kick(void)
+static void free_pending(void);
+static uint32_t g_zSync, g_zSyncN;   // TEMP: waits for an async stream
+
+// Wait for a stream started by vs_kick(0) (present_frame): before the next
+// kick and before the CPU changes memory that stream may still read
+// (textures, CLUTs, canvas strips) or frees it.
+static void vs_sync(void)
 {
+   uint32_t t0;
+   if (!V.inflight) return;
+   t0 = gs_cycles();
+   vs_wait_idle();
+   V.inflight = 0;
+   g_zSync += gs_cycles() - t0; ++g_zSyncN;
+   free_pending();
+}
+
+static void vs_kick(int wait)
+{
+   vs_sync();
    vs_close_seg();
    // END tag: its VIF codes wait for the last VU batch and its packet.
    *(uint64_t *)V.p = DMATAG_END(0);
@@ -432,7 +457,8 @@ static void vs_kick(void)
    *D1_QWC = 0;
    *D1_TADR = (uint32_t)V.buf[V.cur] & 0x0FFFFFFFu;
    *D1_CHCR = 0x145;     // from memory, chain mode, transfer tags' VIF codes, start
-   vs_wait_idle();
+   if (wait) vs_wait_idle();
+   else V.inflight = 1;
    V.cur ^= 1;
    vs_begin_buffer();
 }
@@ -488,7 +514,7 @@ static void vs_init(void)
    while ((uint32_t)V.p & 15) *V.p++ = VIF_NOP;
    vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(initAddr));
    V.vuBusy = 1;
-   vs_kick();
+   vs_kick(1);
 }
 
 // Allocation of GIF data for the emitters below: VIF DIRECT or gsKit queue.
@@ -537,7 +563,7 @@ static void flush_queue(void)
    wait_blit();                // the frame's blit reads the CT32 buffer
    g_ps2Where = "gif";
    if (V.on) {
-      vs_kick();               // waits until VIF1 and the VU are done
+      vs_kick(1);              // waits until VIF1 and the VU are done
    } else {
       FlushCache(0);           // EE texture copies are DMA REF sources
       gsKit_queue_exec(G.gs);
@@ -551,13 +577,32 @@ static void flush_queue(void)
    ++G.batch;
    g_ps2Where = "game";
    ++G.statFlushes;
-   // Free textures that were destroyed while still queued.
+   free_pending();
+}
+
+// Free textures that were destroyed while still queued.
+static void free_pending(void)
+{
    while (G.pendingFree) {
       sGsTex *t = G.pendingFree;
       G.pendingFree = t->next;
       free(t->mem); free(t->rawPal); free(t->clut); free(t->lumaClut);
       free(t);
    }
+}
+
+// End of a 3D frame (present_frame): start the stream and return; the GS
+// and VU1 finish the frame while the game computes the next one.
+static void flush_queue_async(void)
+{
+   uint32_t zt0 = gs_cycles();
+   if (!V.on) { flush_queue(); return; }
+   wait_blit();
+   vs_kick(0);
+   g_zFlush += gs_cycles() - zt0; ++g_zFlushN;
+   ++G.batch;
+   ++G.statFlushes;
+   // pendingFree is released by vs_sync once the stream is done.
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +787,7 @@ static uint32_t gamma_rgba(uint32_t c, int alphaScale)
 static void build_cluts(sGsTex *t)
 {
    int i;
+   vs_sync();   // the CLUTs are DMA sources
    for (i = 0; i < 256; ++i)
       t->clut[csm1_index(i)] = gamma_rgba(t->rawPal[i], 1);
    if (t->lumaClut)
@@ -827,6 +873,7 @@ static int luma_texture(const uint8_t *rgba, int w, int h, int rowBytes,
 
 static int fill_texture(sGsTex *t, const void *rgba, int rowBytes)
 {
+   vs_sync();   // t->mem is a DMA source
    uint8_t *idx = aligned_alloc128(t->w * t->h);
    uint32_t pal[256];
    int grey;
@@ -893,8 +940,7 @@ static int state_regs(uint64_t *r, int pass, sGsTex *tex, int luma, int tfx, int
       default: break;
    }
 
-   r[n++] = GS_SETREG_FRAME_1(G.gs->ScreenBuffer[0] / 8192, G.width / 64,
-                              GS_PSM_CT32, fbmsk);
+   r[n++] = GS_SETREG_FRAME_1(G.fbp, G.fbw, GS_PSM_CT32, fbmsk);
    r[n++] = GS_FRAME_1;
    r[n++] = GS_SETREG_ZBUF_1(G.gs->ZBuffer / 8192, G.gs->PSMZ, zmsk);
    r[n++] = GS_ZBUF_1;
@@ -1019,6 +1065,7 @@ void RenderBackendSetGamma(float gamma)
    sGsTex *t;
    if (!(gamma > 0.0f) || gamma == G.gamma) return;
    build_gamma(gamma);
+   ++g_targetGen;   // cached render targets hold gamma-corrected colours
    for (t = G.lruHead; t; t = t->next)
       if (t->psm == GS_PSM_T8) build_cluts(t);
 }
@@ -1046,6 +1093,7 @@ int RenderBackendClientToLogicalPoint(int *x, int *y) { return x && y && G.open;
 int RenderBackendLogicalToClientPoint(int *x, int *y) { return x && y && G.open; }
 
 static const uint32_t g_clearRGB = 0;   // clear colour, 0xBBGGRR
+static int g_fillAlpha = 0x80;          // 0 while clearing a render target
 
 static void fill_rect(int x0, int y0, int x1, int y1, int color, int depth, uint32_t rgb);
 static void clear_rect(int x0, int y0, int x1, int y1, int color, int depth)
@@ -1058,8 +1106,7 @@ static void fill_rect(int x0, int y0, int x1, int y1, int color, int depth, uint
    // Untextured sprite; Z = 0 is "farthest" in GEQUAL.
    uint64_t r[8];
    uint64_t *p;
-   r[0] = GS_SETREG_FRAME_1(G.gs->ScreenBuffer[0] / 8192, G.width / 64, GS_PSM_CT32,
-                            color ? 0 : 0xFFFFFFFFu);
+   r[0] = GS_SETREG_FRAME_1(G.fbp, G.fbw, GS_PSM_CT32, color ? 0 : 0xFFFFFFFFu);
    r[1] = GS_FRAME_1;
    r[2] = GS_SETREG_ZBUF_1(G.gs->ZBuffer / 8192, G.gs->PSMZ, !depth);
    r[3] = GS_ZBUF_1;
@@ -1075,7 +1122,7 @@ static void fill_rect(int x0, int y0, int x1, int y1, int color, int depth, uint
                   GSKIT_GIF_FLG_REGLIST, 3);
    *p++ = GS_RGBAQ | ((uint64_t)GS_XYZ2 << 4) | ((uint64_t)GS_XYZ2 << 8) |
           ((uint64_t)GIF_NOP << 12);
-   *p++ = GS_SETREG_RGBAQ(rgb & 0xff, (rgb >> 8) & 0xff, (rgb >> 16) & 0xff, 0x80, 0x3f800000);
+   *p++ = GS_SETREG_RGBAQ(rgb & 0xff, (rgb >> 8) & 0xff, (rgb >> 16) & 0xff, g_fillAlpha, 0x3f800000);
    *p++ = GS_SETREG_XYZ((uint32_t)(x0 * G.sx * 16.0f + G.gs->OffsetX),
                         (uint32_t)(y0 * G.sy * 16.0f + G.gs->OffsetY), 0);
    *p++ = GS_SETREG_XYZ((uint32_t)(x1 * G.sx * 16.0f + G.gs->OffsetX),
@@ -1169,6 +1216,7 @@ void RenderBackendDestroyTexture(void *texture)
    sGsTex *t = (sGsTex *)texture;
    int i;
    if (!t) return;
+   vs_sync();   // the running stream may still read its memory
    release_vram(t);
    for (i = 0; i < CLUT_PAGES * CLUTS_PER_PAGE; ++i)
       if (G.clutOwner[i] == t) G.clutOwner[i] = NULL;
@@ -1598,6 +1646,7 @@ static void draw_canvas_cached(const void *pixels, int height, int rowBytes, int
 {
    const int w = g_canvasCache.w;
    int y;
+   vs_sync();   // strip and cache rows are DMA sources
    for (y = y0 - y0 % STRIP_LINES; y < y1; y += STRIP_LINES) {
       const int lines = height - y < STRIP_LINES ? height - y : STRIP_LINES;
       sGsTex *t = strip_texture(GS_PSM_CT32);
@@ -1648,11 +1697,91 @@ static void draw_canvas_cached(const void *pixels, int height, int rowBytes, int
    g_canvasCache.valid = 1;
 }
 
+int g_ovScanCpu;   // TEMP (!ovscan): 1 = old CPU scan of the overlay
+static int g_canvasDrew;   // draw_canvas drew at least one strip
+
+// Overlay canvas rows that held pixels at the last present (the in-game HUD
+// canvas is mostly empty): the next clear only zeroes those rows.
+static struct {
+   const void *pixels;
+   int w, h, rowBytes;
+   int scanned;    // a full present ran since the last clear
+   int partial;    // a present skipped rows: clear everything
+   uint8_t row[1024];
+} g_ov;
+
+// Which rows of a canvas hold any nonzero byte (nz[y] for y0 <= y < y1).
+// The in-game HUD canvas (640x480x2 = 600 KB) is mostly empty, and reading
+// it with the CPU is bound by cache misses (~2.4 ms per frame).  The toSPR
+// DMA channel (9) streams it into the scratchpad in 8 KB chunks while the
+// CPU tests the previous chunk.  Returns 0 if the canvas does not suit DMA.
+#define D9_CHCR ((volatile uint32_t *)0x1000D400)
+#define D9_MADR ((volatile uint32_t *)0x1000D410)
+#define D9_QWC  ((volatile uint32_t *)0x1000D420)
+#define D9_SADR ((volatile uint32_t *)0x1000D480)
+#define SPR_SCAN_CHUNK 8192   // two chunks fill the 16 KB scratchpad
+
+static void spr_scan_start(const uint8_t *src, int bytes, int buf)
+{
+   *D9_MADR = (uint32_t)(uintptr_t)src & 0x0fffffffu;
+   *D9_SADR = (uint32_t)buf * SPR_SCAN_CHUNK;
+   *D9_QWC = (uint32_t)bytes >> 4;
+   *D9_CHCR = 0x100;   // STR, normal mode, no tag, no interrupt
+}
+
+static int scan_rows_dma(const uint8_t *pixels, int rowBytes, int y0, int y1, uint8_t *nz)
+{
+   int rows, chunks, c;
+   if (((uintptr_t)pixels & 15) || (rowBytes & 15) || rowBytes <= 0 ||
+       rowBytes > SPR_SCAN_CHUNK || y1 <= y0)
+      return 0;
+   if (*D9_CHCR & 0x100) return 0;   // channel busy (nobody else uses it)
+   rows = SPR_SCAN_CHUNK / rowBytes;
+   chunks = (y1 - y0 + rows - 1) / rows;
+   FlushCache(0);   // CPU-written rows must be in memory for the DMA
+   spr_scan_start(pixels + y0 * rowBytes,
+                  (y1 - y0 < rows ? y1 - y0 : rows) * rowBytes, 0);
+   for (c = 0; c < chunks; ++c) {
+      const int ya = y0 + c * rows, n = y1 - ya < rows ? y1 - ya : rows;
+      const uint64_t *q = (const uint64_t *)(uintptr_t)(0x70000000u + (c & 1) * SPR_SCAN_CHUNK);
+      int r, x;
+      while (*D9_CHCR & 0x100) ;
+      __asm__ volatile("sync.l" ::: "memory");
+      if (c + 1 < chunks) {
+         const int yb = ya + rows, nb = y1 - yb < rows ? y1 - yb : rows;
+         spr_scan_start(pixels + yb * rowBytes, nb * rowBytes, (c + 1) & 1);
+      }
+      for (r = 0; r < n; ++r) {
+         uint64_t o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+         for (x = 0; x + 8 <= rowBytes / 8; x += 8) {
+            o0 |= q[x] | q[x + 4];
+            o1 |= q[x + 1] | q[x + 5];
+            o2 |= q[x + 2] | q[x + 6];
+            o3 |= q[x + 3] | q[x + 7];
+         }
+         for (; x < rowBytes / 8; ++x) o0 |= q[x];
+         nz[ya + r] = (o0 | o1 | o2 | o3) != 0;
+         q += rowBytes / 8;
+      }
+   }
+   return 1;
+}
+
 static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
                         int depth, const uint8_t *palette, int transparent,
                         int y0, int y1)
 {
    int psm = depth == 8 ? GS_PSM_T8 : GS_PSM_CT32;
+   int synced = 0;   // vs_sync() only once a strip is written: waiting for
+                     // VU1/GS stalls the CPU, and an empty overlay writes none
+   // Remembered for Ps2GsDumpCanvas (development screenshots).
+   G.canvas = (const uint8_t *)pixels; G.canvasW = width; G.canvasH = height;
+   G.canvasRow = rowBytes; G.canvasDepth = depth;
+   if (palette) {
+      int i;
+      for (i = 0; i < 256; ++i)
+         G.canvasPal[i] = palette[i * 3] | (palette[i * 3 + 1] << 8) | (palette[i * 3 + 2] << 16);
+   }
    sGsTex *t = strip_texture(psm);
    int y, x, w = width > 1024 ? 1024 : width;
    // The engine opens the display at one size (800x600) and later switches
@@ -1706,13 +1835,35 @@ static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
          return;
       }
    }
+   // Overlay: find the rows that hold pixels with one DMA pass first.
+   static uint8_t s_nz[1024];
+   const uint8_t *nzRows = NULL;
+   if (transparent && psm != GS_PSM_T8 && height <= 1024 && !g_ovScanCpu) {
+      PS2_ZONE_BEGIN(zs);
+      if (scan_rows_dma((const uint8_t *)pixels, rowBytes, y0 - y0 % STRIP_LINES, height, s_nz))
+         nzRows = s_nz;
+      PS2_ZONE_END(zs, "ov:scan");
+   }
    for (y = y0 - y0 % STRIP_LINES; y < y1; y += STRIP_LINES) {
+      int lines = height - y < STRIP_LINES ? height - y : STRIP_LINES, any = !transparent, l;
+      uint32_t zeroRows = 0;   // rows known empty: written only if the strip is drawn
+      if (nzRows) {
+         for (l = 0; l < lines && !nzRows[y + l]; ++l) ;
+         if (l == lines) continue;   // empty strip: nothing to convert or draw
+      }
+      if (!synced) {
+         vs_sync();   // strip textures are DMA sources
+         synced = 1;
+      }
       t = strip_texture(psm);
       TRACE("[gs] strip y=%d batch=%u upl=%u\n", y, (unsigned)G.batch, (unsigned)t->uploadBatch);
-      int lines = height - y < STRIP_LINES ? height - y : STRIP_LINES, any = !transparent, l;
       // Reuse of the strip's EE buffer requires the previous strip's upload
       // to have executed.
-      if (t->uploadBatch == G.batch) flush_queue();
+      if (t->uploadBatch == G.batch) {
+         PS2_ZONE_BEGIN(zf);
+         flush_queue();
+         PS2_ZONE_END(zf, "ov:stripflush");
+      }
       for (l = 0; l < lines; ++l) {
          const uint8_t *s = (const uint8_t *)pixels + (y + l) * rowBytes;
          if (psm == GS_PSM_T8) {
@@ -1723,14 +1874,18 @@ static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
             uint32_t *d = (uint32_t *)t->mem + l * w;
             const uint16_t *s16 = (const uint16_t *)s;
             uint32_t orAll = 0;
-            if (!((uintptr_t)s & 7) && !(w & 3)) {
+            if (nzRows && !nzRows[y + l]) {
+               zeroRows |= 1u << l;
+               continue;
+            }
+            if (!nzRows && !((uintptr_t)s & 7) && !(w & 3)) {
                // Overlay canvases (the in-game HUD) are mostly empty rows:
                // test a row with 64-bit loads before converting it.
                const uint64_t *q = (const uint64_t *)s;
                uint64_t o = 0;
                for (x = 0; x < w / 4; ++x) o |= q[x];
                if (!o) {
-                  memset(d, 0, w * 4);
+                  zeroRows |= 1u << l;
                   continue;
                }
             }
@@ -1759,8 +1914,14 @@ static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
             }
             if (orAll) any = 1;
          }
+         if (transparent && y + l < 1024) g_ov.row[y + l] = 1;
       }
       if (!any) continue;
+      for (l = 0; zeroRows; ++l, zeroRows >>= 1)
+         if (zeroRows & 1) memset((uint32_t *)t->mem + l * w, 0, w * 4);
+#ifdef DARK_PLATFORM_PS2
+      Ps2ZoneAddN("ov:strips", 0, 1);
+#endif
       t->w = w;
       t->h = lines;
       SyncDCache(t->mem, t->mem + t->bytes);
@@ -1771,7 +1932,112 @@ static void draw_canvas(const void *pixels, int width, int height, int rowBytes,
       draw_strip_sprite(t, y, lines, w,
                         0, (int)(y * G.sy), (int)(w * G.sx), (int)((y + lines) * G.sy),
                         transparent);
+      g_canvasDrew = 1;
    }
+}
+
+// Development screenshot (TEMP, src/entry/ps2_cmdchan.cpp): writes the last
+// canvas drawn (the menu screen; in a mission the HUD overlay) as a PPM.
+int Ps2GsDumpCanvas(const char *path)
+{
+   FILE *f;
+   uint8_t *line;
+   int x, y;
+   if (!G.canvas || G.canvasW <= 0 || G.canvasH <= 0) return 0;
+   f = fopen(path, "wb");
+   if (!f) return 0;
+   line = (uint8_t *)malloc(G.canvasW * 3);
+   if (!line) { fclose(f); return 0; }
+   fprintf(f, "P6\n%d %d\n255\n", G.canvasW, G.canvasH);
+   for (y = 0; y < G.canvasH; ++y) {
+      const uint8_t *s = G.canvas + y * G.canvasRow;
+      for (x = 0; x < G.canvasW; ++x) {
+         uint32_t c;
+         if (G.canvasDepth == 8) {
+            c = G.canvasPal[s[x]];
+         } else {
+            uint32_t v = s[2 * x] | (s[2 * x + 1] << 8);
+            c = ((v >> 11) << 3) | ((((v >> 5) & 63) << 2) << 8) | (((v & 31) << 3) << 16);
+         }
+         line[3 * x] = c & 0xff; line[3 * x + 1] = (c >> 8) & 0xff; line[3 * x + 2] = (c >> 16) & 0xff;
+      }
+      fwrite(line, 1, G.canvasW * 3, f);
+   }
+   free(line);
+   fclose(f);
+   return 1;
+}
+
+// Development screenshot of what the GS drew (TEMP): reads the CT32 draw
+// buffer back (GS -> VIF1 -> EE, local->host transfer) in strips of 32 rows
+// and writes it as a PPM. Called between frames, when the buffer holds the
+// last complete frame. VIF1 path only.
+static int dump_vram(const char *path, uint32_t fbp, int fbw, int w, int h);
+static int g_dumpAlphaKey;
+
+int Ps2GsDumpScreen(const char *path)
+{
+   if (!G.open || !V.on) return 0;
+   return dump_vram(path, G.gs->ScreenBuffer[0] / 8192, G.width / 64, G.width, G.height);
+}
+
+static int dump_vram(const char *path, uint32_t fbp, int fbw, int w, int h)
+{
+   enum { kRows = 32 };
+   uint32_t *buf;
+   uint8_t *line;
+   FILE *f;
+   int y0, x, y;
+   if (!G.open || !V.on) return 0;
+   f = fopen(path, "wb");
+   if (!f) return 0;
+   buf = (uint32_t *)aligned_alloc128(fbw * 64 * kRows * 4);
+   line = (uint8_t *)malloc(w * 3);
+   if (!buf || !line) { free(buf); free(line); fclose(f); return 0; }
+   fprintf(f, "P6\n%d %d\n255\n", w, h);
+   flush_queue();      // everything drawn, VIF1 idle
+   wait_blit();
+   for (y0 = 0; y0 < h; y0 += kRows) {
+      // The transfer reads whole strips, fbw*64 pixels wide: a width or row
+      // count that is not a whole number of qwords hangs the GS.
+      const int rows = h - y0 < kRows ? h - y0 : kRows;
+      const int rw = fbw * 64;
+      uint64_t r[10];
+      volatile uint32_t *u = (volatile uint32_t *)((uint32_t)buf | 0x20000000u);   // uncached
+      r[0] = GS_SETREG_BITBLTBUF(fbp * 32, fbw, GS_PSM_CT32, 0, 0, 0);
+      r[1] = GS_BITBLTBUF;
+      r[2] = GS_SETREG_TRXPOS(0, y0, 0, 0, 0);
+      r[3] = GS_TRXPOS;
+      r[4] = GS_SETREG_TRXREG(rw, kRows);
+      r[5] = GS_TRXREG;
+      r[6] = 0;
+      r[7] = GS_FINISH;
+      r[8] = 1;               // local -> host
+      r[9] = GS_TRXDIR;
+      ad_regs(5, r);
+      flush_queue();
+      FlushCache(0);          // no dirty lines over the DMA target
+      *VIF1_STAT = 1u << 23;  // FDR: VIF1 FIFO towards memory
+      *(volatile uint64_t *)0x12001040 = 1;   // BUSDIR: GS -> EE
+      *D1_MADR = (uint32_t)buf & 0x0FFFFFFFu;
+      *D1_QWC = (uint32_t)(rw * kRows * 4 / 16);
+      *D1_CHCR = 0x100;       // to memory, normal mode, start
+      while (*D1_CHCR & 0x100) { }
+      *(volatile uint64_t *)0x12001040 = 0;
+      *VIF1_STAT = 0;
+      for (y = 0; y < rows; ++y) {
+         for (x = 0; x < w; ++x) {
+            uint32_t c = u[y * rw + x];
+            if (g_dumpAlphaKey && !(c >> 24)) c = 0xff00ff;   // alpha 0: magenta
+            line[3 * x] = c & 0xff; line[3 * x + 1] = (c >> 8) & 0xff; line[3 * x + 2] = (c >> 16) & 0xff;
+         }
+         fwrite(line, 1, w * 3, f);
+      }
+   }
+   free(buf);
+   free(line);
+   fclose(f);
+   return 1;
 }
 
 int RenderBackendPresentCanvasRect(const void *pixels, int width, int height,
@@ -1779,15 +2045,34 @@ int RenderBackendPresentCanvasRect(const void *pixels, int width, int height,
 {
    (void)x0; (void)x1;
    if (!G.open || !G.overlayEnabled || !G.sceneActive) return 0;
-   draw_canvas(pixels, width, height, rowBytes, depth, palette, 1, y0, y1);
+   if (pixels != g_ov.pixels || width != g_ov.w || height != g_ov.h || rowBytes != g_ov.rowBytes ||
+       height > 1024 || width > 1024) {
+      g_ov.pixels = pixels; g_ov.w = width; g_ov.h = height; g_ov.rowBytes = rowBytes;
+      g_ov.partial = 1;
+   }
+   if (y0 > 0 || y1 < height) g_ov.partial = 1;
+   g_ov.scanned = 1;
+   {
+      PS2_ZONE_BEGIN(zo);
+      draw_canvas(pixels, width, height, rowBytes, depth, palette, 1, y0, y1);
+      PS2_ZONE_END(zo, "ov:present");
+   }
    return 1;
 }
 
 int RenderBackendClearOverlayPixels(void *pixels, int width, int height,
                                     int rowBytes, int depth)
 {
-   (void)pixels; (void)width; (void)height; (void)rowBytes; (void)depth;
-   return 0;   // caller performs the full clear
+   int y, ok = g_ov.scanned && !g_ov.partial && pixels == g_ov.pixels &&
+               width == g_ov.w && height == g_ov.h && rowBytes == g_ov.rowBytes;
+   (void)depth;
+   if (ok)
+      for (y = 0; y < height; ++y)
+         if (g_ov.row[y]) memset((uint8_t *)pixels + y * rowBytes, 0, rowBytes);
+   memset(g_ov.row, 0, sizeof g_ov.row);
+   g_ov.scanned = 0;
+   g_ov.partial = 0;
+   return ok;   // 0: caller performs the full clear
 }
 
 // ---------------------------------------------------------------------------
@@ -1868,9 +2153,10 @@ static void perf_report(void)
    { extern void Ps2AllocStats(unsigned *, unsigned *); unsigned pg, sb; struct mallinfo mi = mallinfo(); Ps2AllocStats(&pg, &sb); printf("[heap] used=%d arena=%d brk=%p slabPages=%u slabUsed=%u ", mi.uordblks, mi.arena, sbrk(0), pg, sb); }
    { extern void Ps2UnalignedStats(uint32_t *, uint32_t *, uint32_t *); uint32_t n, pc, c; Ps2UnalignedStats(&n, &pc, &c); if (n) printf("[ua] total=%u top=%08x:%u ", (unsigned)n, (unsigned)pc, (unsigned)c); }
    { extern unsigned Ps2StackUsed(void); printf("[stack] %u ", Ps2StackUsed()); }
-   { extern void Ps2ZoneAddN(const char *, uint32_t, uint32_t);
+   {
      Ps2ZoneAddN("gs:draw", g_drawCycles, g_drawCalls);
      Ps2ZoneAddN("gs:flushwait", g_zFlush, g_zFlushN);
+     Ps2ZoneAddN("gs:sync", g_zSync, g_zSyncN); g_zSync = g_zSyncN = 0;
      Ps2ZoneAddN("gs:texupload", g_zUp, g_zUpN);
      Ps2ZoneAddN("gs:verts", g_zVerts, g_zVertsN);
      printf("[gs] upload %u KB/s vblank calls=%u kicks=%u busy=%u\n", (unsigned)(g_zUpBytes >> 10),
@@ -1920,7 +2206,9 @@ static int vblank_handler(int cause)
    (void)cause;
    ++g_vbCalls;
    if (g_blitPending && (*D2_CHCR_REG & 0x100)) ++g_vbBusy;
-   if (g_blitPending && !(*D2_CHCR_REG & 0x100)) {
+   if (g_blitPending && !(*D2_CHCR_REG & 0x100) &&
+       !(*(volatile uint32_t *)0x10009000 & 0x100) &&          // D1_CHCR: VIF1 DMA done
+       !(*(volatile uint32_t *)0x10003C00 & 0x1F000003u)) {    // VIF1_STAT: idle, FIFO empty
       ++g_vbKicks;
       *D2_MADR_REG = (uint32_t)g_blitPkt & 0x0FFFFFFFu;
       *D2_QWC_REG = g_blitQwc;
@@ -1989,14 +2277,14 @@ static void present_frame(void)
    lastPresent = t0;
    g_dbgWorkMs += work / 294912u; ++g_dbgFrames;
    ++P.presents;
-   TRACE("[gs] present: flush\n");
-   flush_queue();            // render the frame into the CT32 draw buffer
-   t1 = perf_ticks(); P.flush += t1 - t0;
-   if (G.displayDirect) { perf_report(); return; }
    // Async only pays off for slow frames (the mission): the next frame's
    // first GS flush must wait for the blit, so a frame that ends before the
    // next vblank (menus, ~11 ms) would drop from 60 to 30 fps.
-   if (G.asyncBlit && work > 22u * 294912u) {
+   if (!G.displayDirect && G.asyncBlit && work > 22u * 294912u) {
+      // Start the frame's stream without waiting for it; the vblank handler
+      // starts the blit once VIF1 is idle (the frame is complete).
+      flush_queue_async();
+      t1 = perf_ticks(); P.flush += t1 - t0;
       ++g_dbgAsync;
       build_blit_packet();
       FlushCache(0);
@@ -2004,6 +2292,10 @@ static void present_frame(void)
       perf_report();
       return;
    }
+   TRACE("[gs] present: flush\n");
+   flush_queue();            // render the frame into the CT32 draw buffer
+   t1 = perf_ticks(); P.flush += t1 - t0;
+   if (G.displayDirect) { perf_report(); return; }
    TRACE("[gs] present: vsync\n");
    gsKit_vsync_wait();       // VERIFY: blit must finish inside vblank
    t2 = perf_ticks(); P.vsync += t2 - t1;
@@ -2018,6 +2310,154 @@ static void present_frame(void)
 
 // ---------------------------------------------------------------------------
 // runtime.h
+
+// ---------------------------------------------------------------------------
+// Render targets: small VRAM areas that keep a rendered picture between
+// frames. The HUD health shields (15 models of ~11 polygons, re-rendered
+// every frame) are drawn into one only when they change, and the picture is
+// copied to the screen as one sprite per frame (src/engfeat/inv_rend.c).
+
+#define TARGET_SLOTS 2
+static struct {
+   int page, pages;        // VRAM page, -1 when none
+   int w, h;               // pixels
+   int fbw, tw, th;
+   uint32_t key, gen;      // contents: caller's key, generation when drawn
+} g_target[TARGET_SLOTS] = { { -1 }, { -1 } };
+
+static int log2_ceil(int v) { int l = 0; while ((1 << l) < v) ++l; return l; }
+
+static void target_release(int slot)
+{
+   if (g_target[slot].page >= 0) {
+      memset(&G.pageOwner[g_target[slot].page], 0, g_target[slot].pages);
+      g_target[slot].page = -1;
+   }
+}
+
+static void target_release_all(void)
+{
+   int i;
+   for (i = 0; i < TARGET_SLOTS; ++i) target_release(i);
+}
+
+static void set_scissor(int w, int h)
+{
+   uint64_t r[2];
+   r[0] = GS_SETREG_SCISSOR_1(0, w - 1, 0, h - 1);
+   r[1] = GS_SCISSOR_1;
+   ad_regs(1, r);
+}
+
+// Does the slot hold a picture of this key?
+int Ps2GsTargetValid(int slot, uint32_t key)
+{
+   if (slot < 0 || slot >= TARGET_SLOTS || !G.open) return 0;
+   return g_target[slot].page >= 0 && g_target[slot].gen == g_targetGen &&
+          g_target[slot].key == key;
+}
+
+// Redirect drawing to the slot, cleared to transparent black, size in
+// logical pixels; coordinates are relative to its top-left corner.
+int Ps2GsTargetBegin(int slot, int w, int h)
+{
+   int pw, ph, fbw, pages;
+   if (slot < 0 || slot >= TARGET_SLOTS || !G.open || w <= 0 || h <= 0) return 0;
+   pw = (int)(w * G.sx + 0.999f);
+   ph = (int)(h * G.sy + 0.999f);
+   if (pw > 1024 || ph > 512) return 0;
+   fbw = (pw + 63) / 64;
+   pages = fbw * ((ph + 31) / 32);
+   if (g_target[slot].page < 0 || g_target[slot].pages < pages) {
+      target_release(slot);
+      g_target[slot].page = alloc_pages(pages);
+      if (g_target[slot].page < 0) return 0;
+      g_target[slot].pages = pages;
+   }
+   g_target[slot].w = pw; g_target[slot].h = ph; g_target[slot].fbw = fbw;
+   g_target[slot].tw = log2_ceil(fbw * 64);
+   g_target[slot].th = log2_ceil(ph);
+   g_target[slot].gen = 0;
+   G.fbp = g_target[slot].page;
+   G.fbw = fbw;
+   set_scissor(pw, ph);
+   g_fillAlpha = 0;
+   fill_rect(0, 0, w, h, 1, 0, 0);
+   g_fillAlpha = 0x80;
+   {
+      // Every pixel drawn from here on gets alpha >= 0x80, so the copy to
+      // the screen keeps it whatever alpha the model's colours carried
+      // (bright model vertices overflow into the alpha byte).
+      uint64_t r[2] = { 1, GS_FBA_1 };
+      ad_regs(1, r);
+   }
+   return 1;
+}
+
+void Ps2GsTargetEnd(int slot, uint32_t key)
+{
+   uint64_t r[2] = { 0, GS_FBA_1 };
+   ad_regs(1, r);
+   G.fbp = G.gs->ScreenBuffer[0] / 8192;
+   G.fbw = G.width / 64;
+   set_scissor(G.width, G.height);
+   if (slot >= 0 && slot < TARGET_SLOTS && g_target[slot].page >= 0) {
+      g_target[slot].key = key;
+      g_target[slot].gen = g_targetGen;
+   }
+}
+
+// Copy the slot's picture to the screen at logical (x, y); its transparent
+// pixels (alpha 0) are skipped.
+void Ps2GsTargetDraw(int slot, int x, int y)
+{
+   uint64_t r[14], *p;
+   int px, py, w, h;
+   if (slot < 0 || slot >= TARGET_SLOTS || g_target[slot].page < 0) return;
+   w = g_target[slot].w; h = g_target[slot].h;
+   px = (int)(x * G.sx + 0.5f); py = (int)(y * G.sy + 0.5f);
+   r[0] = GS_SETREG_FRAME_1(G.fbp, G.fbw, GS_PSM_CT32, 0);
+   r[1] = GS_FRAME_1;
+   r[2] = GS_SETREG_ZBUF_1(G.gs->ZBuffer / 8192, G.gs->PSMZ, 1);
+   r[3] = GS_ZBUF_1;
+   r[4] = GS_SETREG_TEST_1(1, ATST_GEQUAL, 0x01, 0, 0, 0, 1, ZTST_ALWAYS);
+   r[5] = GS_TEST_1;
+   r[6] = GS_SETREG_TEX0((u32)g_target[slot].page * (GS_PAGE_BYTES / 256), g_target[slot].fbw,
+                         GS_PSM_CT32, g_target[slot].tw, g_target[slot].th, 1, TFX_DECAL,
+                         0, 0, 0, 0, 0);
+   r[7] = GS_TEX0_1;
+   r[8] = GS_SETREG_TEX1_1(0, 0, 0, 0, 0, 0, 0);
+   r[9] = GS_TEX1_1;
+   r[10] = GS_SETREG_CLAMP(WRAP_CLAMP, WRAP_CLAMP, 0, 0, 0, 0);
+   r[11] = GS_CLAMP_1;
+   r[12] = 0;
+   r[13] = GS_TEXFLUSH;    // the picture was drawn after the cache last read it
+   ad_regs(7, r);
+   set_prim(GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 1, 0, 0, 0, 1, 0, 0));
+   p = gs_heap_alloc(2, 32, GIF_AD);
+   *p++ = GIF_TAG(1, 1, 1, GS_SETREG_PRIM(GS_PRIM_PRIM_SPRITE, 0, 1, 0, 0, 0, 1, 0, 0),
+                  GSKIT_GIF_FLG_REGLIST, 4);
+   *p++ = GS_UV | ((uint64_t)GS_XYZ2 << 4) | ((uint64_t)GS_UV << 8) |
+          ((uint64_t)GS_XYZ2 << 12);
+   // Texel centres sit half a texel in: without the +8 (0.5 in 12.4) the
+   // copy lands one pixel right and one down.
+   *p++ = GS_SETREG_UV(8, 8);
+   *p++ = GS_SETREG_XYZ((uint32_t)(px * 16 + G.gs->OffsetX), (uint32_t)(py * 16 + G.gs->OffsetY), 0);
+   *p++ = GS_SETREG_UV((w << 4) + 8, (h << 4) + 8);
+   *p++ = GS_SETREG_XYZ((uint32_t)((px + w) * 16 + G.gs->OffsetX),
+                        (uint32_t)((py + h) * 16 + G.gs->OffsetY), 0);
+}
+
+// Development: the slot's picture, alpha-0 pixels in magenta (TEMP).
+int Ps2GsDumpTarget(const char *path, int slot)
+{
+   int ok;
+   if (slot < 0 || slot >= TARGET_SLOTS || g_target[slot].page < 0 || !V.on) return 0;
+   g_dumpAlphaKey = 1;
+   ok = dump_vram(path, g_target[slot].page, g_target[slot].fbw, g_target[slot].w, g_target[slot].h);
+   g_dumpAlphaKey = 0;
+   return ok;
+}
 
 bool Ps2DarkRenderOpen(int width, int height, const char *title)
 {
@@ -2152,6 +2592,9 @@ bool Ps2DarkRenderOpen(int width, int height, const char *title)
       r[11] = GS_PABE;
       ad_regs(6, r);
    }
+   G.fbp = G.gs->ScreenBuffer[0] / 8192;
+   G.fbw = G.width / 64;
+   ++g_targetGen;
    G.st.depthCompare = G.st.depthWrite = 1;
    G.st.wrap[0] = G.st.wrap[1] = 1;
    G.overlayEnabled = 1;
@@ -2168,6 +2611,7 @@ void Ps2DarkRenderClose(void)
    if (!G.open) return;
    flush_queue();
    wait_blit();
+   target_release_all();
    V.on = 0;
    if (G.vblankHandler > 0) {
       RemoveIntcHandler(INTC_VBLANK_S, G.vblankHandler);
@@ -2184,9 +2628,22 @@ void Ps2DarkRenderPresent(const void *pixels, int width, int height, int rowByte
    if (!G.open) return;
    G.pending.pixels = NULL;   // this present covers any deferred rect
    uint32_t tc;
+   // In a 3D scene the HUD overlay was presented already (ScrnEndFrame ->
+   // RenderBackendPresentCanvasRect); this is the display device's visible
+   // compatibility buffer, which the screen manager leaves empty then.
+   // Skip it, but look at it every 32nd frame: once it ever holds pixels,
+   // present it every frame again.
+   static int s_visFrame, s_visHasPixels;
+   if (G.sceneActive && g_ov.scanned && !s_visHasPixels && (++s_visFrame & 31))
+      return;
    if (!G.sceneActive) clear_rect(0, 0, G.logicalW, G.logicalH, 1, 0);
    tc = perf_ticks(); ++P.canvas;
+   g_canvasDrew = 0;
    draw_canvas(pixels, width, height, rowBytes, bitDepth, palette, G.sceneActive, 0, height);
+   if (G.sceneActive && g_canvasDrew && !s_visHasPixels) {
+      s_visHasPixels = 1;
+      printf("[gs] visible canvas holds pixels during a scene: presenting it every frame\n");
+   }
    P.conv += perf_ticks() - tc;
    // Scene frames are presented once, by DarkRenderEndApplicationFrame.
    if (!G.sceneActive) present_frame();
@@ -2240,6 +2697,7 @@ bool Ps2DarkRenderPresentMovieFrame(const void *rgba, int width, int height, int
    // Interim path for decoded RGBA frames.  The shipping path is PSS on the
    // IPU (docs/ps2-port.md, B6), which never touches this function.
    sGsTex *t;
+   vs_sync();
    int y, lines;
    if (!G.open || !rgba || width > 1024) return false;
    clear_rect(0, 0, G.logicalW, G.logicalH, 1, 0);

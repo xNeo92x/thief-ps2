@@ -232,6 +232,8 @@ do if (g_tmgr) g_tmgr->unload_texture(bm); while (0)
 // procedural textures
     extern void lgd3d_hack_light(r3s_point* p, float r);
     extern void lgd3d_hack_light_extra(r3s_point* p, float r, grs_bitmap* bm);
+    extern void lgd3d_hack_light_extra_uv(r3s_point* p, float r, grs_bitmap* bm, grs_bitmap* atlas,
+                                          float u0, float v0, float du, float dv);
 
     // texture wrapping
     //  TRUE == wrap the texture (texture is a torus), 

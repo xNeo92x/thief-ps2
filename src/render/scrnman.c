@@ -45,6 +45,7 @@
 
 
 //zb SS2 patch only!
+#include <ps2zone.h>
 #include <memall.h>
 #include <dbmem.h>   // must be last header! 
 
@@ -723,6 +724,7 @@ void ScrnClearHardwareOverlay(void)
    // repaint incrementally and must retain their canvas between ticks.
    if (_draw_canv != NULL && !RenderBackendPreserveCanvas())
    {
+      PS2_ZONE_BEGIN(zc);
       ScrnLockDrawCanvas();
       gr_push_canvas(_draw_canv);
       // The retained snapshot knows which rows held nonzero overlay pixels.
@@ -735,6 +737,7 @@ void ScrnClearHardwareOverlay(void)
          gr_clear(0);
       gr_pop_canvas();
       ScrnUnlockDrawCanvas();
+      PS2_ZONE_END(zc, "ov:clear");
    }
 }
 

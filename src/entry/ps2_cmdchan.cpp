@@ -1,0 +1,163 @@
+// Development command channel (TEMP, remove before release).
+//
+// When the game was started over ps2link (argv[0] "host:..."), it reads
+// host:ps2cmd.txt (build-ps2/ps2cmd.txt on the PC) twice a second. The first
+// line is "#<number>"; when the number changes, the other lines run once, in
+// order, one batch per change. Written by tools/ps2/ps2cmd.sh.
+//
+// A line is an engine command (as typed in the command terminal, e.g.
+// "add_hp -3"), or one of:
+//   !wait <ms>                      pause before the next line
+//   !pad <buttons> [ms]             hold buttons (cross,circle,square,triangle,
+//                                   l1,r1,l2,r2,l3,r3,select,start,up,down,
+//                                   left,right; "none" releases); 0 ms = until
+//                                   the next !pad
+//   !stick <lx> <ly> <rx> <ry> [ms] sticks, -1..1, y up positive
+//   !release                        let go of buttons and sticks
+//   !shot                           menu screen -> host:shot.ppm
+//   !gsshot                         the GS frame (3D + HUD) -> host:gsshot.ppm
+//   !hudcache 0|1                   HUD health shields drawn directly / cached
+//   !ovscan 0|1                     overlay rows found by DMA / by the CPU
+// Results go to stdout as "[cmd] ..." lines (ps2link console).
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <command.h>
+
+extern "C" int Ps2LaunchedFromHost(void);   // ps2_main.cpp
+extern "C" int Ps2PadSetButtons(const char *names);
+extern "C" void Ps2PadSetSticks(int on, float lx, float ly, float rx, float ry);
+extern "C" int Ps2GsDumpCanvas(const char *path);
+extern "C" int Ps2GsDumpScreen(const char *path);
+extern "C" int Ps2GsDumpTarget(const char *path, int slot);
+extern "C" int g_ps2HudCache;   // inv_rend.c
+extern "C" int g_ovScanCpu;     // gs_backend.c
+
+namespace
+{
+bool g_busy;
+bool g_seen;            // first read only notes the batch number
+long g_seq = -1;
+std::vector<std::string> g_lines;
+size_t g_next;
+unsigned long long g_now, g_readAt, g_waitUntil, g_padUntil, g_stickUntil;
+
+unsigned long long NowMs()
+{
+   unsigned c;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(c));
+   static unsigned long long cycles;
+   static unsigned last;
+   static bool init;
+   if (!init) { last = c; init = true; }
+   cycles += (unsigned)(c - last);   // called every frame: no double wrap
+   last = c;
+   return cycles / 294912ull;
+}
+
+void ReadFile()
+{
+   FILE *f = std::fopen("host:ps2cmd.txt", "r");
+   if (!f) return;
+   char line[512];
+   long seq = -1;
+   std::vector<std::string> lines;
+   while (std::fgets(line, sizeof line, f)) {
+      size_t n = std::strlen(line);
+      while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+      if (seq < 0) {
+         if (line[0] != '#') break;
+         seq = std::strtol(line + 1, nullptr, 10);
+         continue;
+      }
+      lines.emplace_back(line);
+   }
+   std::fclose(f);
+   if (seq < 0 || seq == g_seq) return;
+   g_seq = seq;
+   if (!g_seen) {        // left over from an earlier run
+      g_seen = true;
+      std::printf("[cmd] channel ready (batch %ld already done)\n", seq);
+      return;
+   }
+   g_lines = lines;
+   g_next = 0;
+   g_waitUntil = 0;
+   std::printf("[cmd] batch %ld: %u lines\n", seq, (unsigned)lines.size());
+}
+
+void RunLine(const std::string &s)
+{
+   const char *p = s.c_str();
+   while (*p == ' ' || *p == '\t') ++p;
+   if (!*p || (p[0] == '/' && p[1] == '/')) return;
+   if (*p != '!') {
+      std::printf("[cmd] > %s\n", p);
+      const char *r = CommandExecute(p);
+      std::printf("[cmd] = %s\n", r ? r : "ok");
+      return;
+   }
+   char op[16] = "", a[128] = "";
+   float v[5] = {0, 0, 0, 0, 0};
+   if (std::sscanf(p, "!%15s", op) != 1) return;
+   if (!std::strcmp(op, "wait")) {
+      g_waitUntil = g_now + std::strtoul(p + 5, nullptr, 10);
+   } else if (!std::strcmp(op, "pad")) {
+      unsigned ms = 0;
+      std::sscanf(p, "!pad %127s %u", a, &ms);
+      if (!Ps2PadSetButtons(std::strcmp(a, "none") ? a : ""))
+         std::printf("[cmd] unknown button in '%s'\n", a);
+      g_padUntil = ms ? g_now + ms : 0;
+      std::printf("[cmd] pad %s %u ms\n", a, ms);
+   } else if (!std::strcmp(op, "stick")) {
+      int n = std::sscanf(p, "!stick %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4]);
+      if (n < 4) { std::printf("[cmd] !stick needs lx ly rx ry [ms]\n"); return; }
+      Ps2PadSetSticks(1, v[0], v[1], v[2], v[3]);
+      g_stickUntil = n == 5 && v[4] > 0 ? g_now + (unsigned)v[4] : 0;
+      std::printf("[cmd] stick %.2f %.2f %.2f %.2f\n", (double)v[0], (double)v[1],
+                  (double)v[2], (double)v[3]);
+   } else if (!std::strcmp(op, "shot")) {
+      // The menu screen (or the mission's HUD overlay) as host:shot.ppm.
+      std::printf("[cmd] shot %s\n", Ps2GsDumpCanvas("host:shot.ppm") ? "written" : "failed");
+   } else if (!std::strcmp(op, "gsshot")) {
+      // What the GS drew (3D and HUD) as host:gsshot.ppm.
+      std::printf("[cmd] gsshot %s\n", Ps2GsDumpScreen("host:gsshot.ppm") ? "written" : "failed");
+   } else if (!std::strcmp(op, "tgtshot")) {
+      // The HUD render target (slot 0) as host:tgtshot.ppm, alpha 0 magenta.
+      std::printf("[cmd] tgtshot %s\n", Ps2GsDumpTarget("host:tgtshot.ppm", 0) ? "written" : "failed");
+   } else if (!std::strcmp(op, "hudcache")) {
+      g_ps2HudCache = std::atoi(p + 9);
+      std::printf("[cmd] hudcache %d\n", g_ps2HudCache);
+   } else if (!std::strcmp(op, "ovscan")) {
+      g_ovScanCpu = std::atoi(p + 7);
+      std::printf("[cmd] ovscan cpu=%d\n", g_ovScanCpu);
+   } else if (!std::strcmp(op, "release")) {
+      Ps2PadSetButtons("");
+      Ps2PadSetSticks(0, 0, 0, 0, 0);
+      g_padUntil = g_stickUntil = 0;
+   } else {
+      std::printf("[cmd] unknown '%s'\n", p);
+   }
+}
+}
+
+// Called at the start of every frame (loopdisp.cpp, kMsgBeginFrame).
+extern "C" void Ps2CmdPoll(void)
+{
+   if (g_busy || !Ps2LaunchedFromHost()) return;
+   g_busy = true;
+   g_now = NowMs();
+   if (g_now >= g_readAt) {
+      g_readAt = g_now + 500;
+      ReadFile();
+   }
+   if (g_padUntil && g_now >= g_padUntil) { Ps2PadSetButtons(""); g_padUntil = 0; }
+   if (g_stickUntil && g_now >= g_stickUntil) { Ps2PadSetSticks(0, 0, 0, 0, 0); g_stickUntil = 0; }
+   while (g_next < g_lines.size() && g_now >= g_waitUntil)
+      RunLine(g_lines[g_next++]);
+   g_busy = false;
+}

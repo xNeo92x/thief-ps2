@@ -21,6 +21,7 @@
 #include <matrix.h>
 #include <mlight.h>
 #include <string.h>
+#include <stdint.h>
 #include <lgd3d.h>
 #include <scrnman.h>
 
@@ -86,6 +87,10 @@ static IInvRenderProperty* gpInvRendProp = NULL;
 static ISearchPath *gpInvRendBitmapPath = NULL;
 
 static float gRenderZoom = 4.0;
+
+// Screen offset subtracted from every model (PS2 render targets: models are
+// drawn relative to the target's top-left corner).
+static int gInvBiasX, gInvBiasY;
 
 /////////////////
 // actual renderer
@@ -177,7 +182,7 @@ static void render_single_obj(invRendState *us, BOOL bClearZBuffer)
       if ((us->flags & INVREND_HARDWARE)&&(us->flags & INVREND_MODEL))
       {
          // clear the zbuffer for HW
-         lgd3d_set_offsets(us->draw_rect.ul.x, us->draw_rect.ul.y);
+         lgd3d_set_offsets(us->draw_rect.ul.x - gInvBiasX, us->draw_rect.ul.y - gInvBiasY);
          if( bClearZBuffer )
             lgd3d_clear_z_rect(0, 0, grd_bm.w, grd_bm.h);
       }
@@ -533,6 +538,39 @@ void invRendUpdateState(invRendState *us, int flags, ObjID o_id, const Rect *r, 
 static invRendState *objQueue[QUEUE_SIZE];
 static int numObjs=0;
 
+// Groups of queued models that keep their look between frames (the HUD
+// health shields). On the PS2 a group is drawn once into a VRAM render
+// target and copied to the screen as one sprite until it changes.
+#define MAX_GROUPS 2
+static struct { const void *owner; int start, end; } gGroup[MAX_GROUPS];
+static int gNumGroups, gOpenGroup = -1;
+static const void *gGroupSlotOwner[MAX_GROUPS];
+
+static void invRendGroupReset(void)
+{
+   gNumGroups = 0;
+   gOpenGroup = -1;
+}
+
+void invRendGroupBegin(const void *owner)
+{
+   int i;
+   if (gOpenGroup >= 0 || gNumGroups >= MAX_GROUPS) return;
+   for (i = 0; i < gNumGroups; ++i)
+      if (gGroup[i].owner == owner) return;   // drawn twice this frame
+   gGroup[gNumGroups].owner = owner;
+   gGroup[gNumGroups].start = numObjs;
+   gOpenGroup = gNumGroups;
+}
+
+void invRendGroupEnd(void)
+{
+   if (gOpenGroup < 0) return;
+   gGroup[gOpenGroup].end = numObjs;
+   if (gGroup[gOpenGroup].end > gGroup[gOpenGroup].start) ++gNumGroups;
+   gOpenGroup = -1;
+}
+
 void invRendDiscardState(invRendState *us)
 {
    int i;
@@ -543,6 +581,7 @@ void invRendDiscardState(invRendState *us)
                  (numObjs - i - 1) * sizeof(objQueue[0]));
          --numObjs;
          us->flags &= ~INVREND_IN_QUEUE;
+         invRendGroupReset();
          break;
       }
    invRendFreeState(us);
@@ -620,6 +659,102 @@ void invRendScaleModelView(invRendState* us, float scale)
       us->view.cam_dist *= scale;
 }
 
+#ifdef DARK_PLATFORM_PS2
+extern int Ps2GsTargetValid(int slot, uint32_t key);
+extern int Ps2GsTargetBegin(int slot, int w, int h);
+extern void Ps2GsTargetEnd(int slot, uint32_t key);
+extern void Ps2GsTargetDraw(int slot, int x, int y);
+extern void lgd3d_render_flush(void);
+
+static uint32_t hash_bytes(uint32_t h, const void *p, int n)
+{
+   const uint8_t *b = (const uint8_t *)p;
+   while (n--) h = (h ^ *b++) * 16777619u;
+   return h;
+}
+
+// Draws queue entries [start, end) through a render target; returns 0 if
+// they must be drawn the normal way.
+int g_ps2HudCache = 1;   // TEMP: 0 = draw groups the normal way (!hudcache)
+
+static int flush_group(const void *owner, int start, int end)
+{
+   Rect bb = objQueue[start]->draw_rect;
+   uint32_t key = 2166136261u;
+   int slot, i;
+   if (!g_ps2HudCache) return 0;
+   for (slot = 0; slot < MAX_GROUPS; ++slot)
+      if (gGroupSlotOwner[slot] == owner) break;
+   if (slot == MAX_GROUPS) {
+      for (slot = 0; slot < MAX_GROUPS; ++slot)
+         if (!gGroupSlotOwner[slot]) break;
+      if (slot == MAX_GROUPS) return 0;
+      gGroupSlotOwner[slot] = owner;
+   }
+   for (i = start; i < end; ++i) {
+      invRendState *us = objQueue[i];
+      int f = us->flags & (INVREND_USERFLAGS | INVREND_MODEL | INVREND_BITMAP);
+      if (!(us->flags & INVREND_MODEL) || (us->flags & INVREND_ROTATE) || us->back_buffer)
+         return 0;
+      key = hash_bytes(key, &us->view, sizeof us->view);
+      key = hash_bytes(key, &us->draw_rect, sizeof us->draw_rect);
+      key = hash_bytes(key, &us->model_idx, sizeof us->model_idx);
+      key = hash_bytes(key, &us->obj_id, sizeof us->obj_id);
+      key = hash_bytes(key, &f, sizeof f);
+      if (us->draw_rect.ul.x < bb.ul.x) bb.ul.x = us->draw_rect.ul.x;
+      if (us->draw_rect.ul.y < bb.ul.y) bb.ul.y = us->draw_rect.ul.y;
+      if (us->draw_rect.lr.x > bb.lr.x) bb.lr.x = us->draw_rect.lr.x;
+      if (us->draw_rect.lr.y > bb.lr.y) bb.lr.y = us->draw_rect.lr.y;
+   }
+   {
+      // Models reach past their rectangles (the original drew them without
+      // a scissor): leave half a rectangle of room on every side.
+      grs_canvas *scr = ScrnGetDrawCanvas();
+      const int mx = RectWidth(&objQueue[start]->draw_rect) / 2;
+      const int my = RectHeight(&objQueue[start]->draw_rect) / 2;
+      bb.ul.x -= mx; bb.ul.y -= my; bb.lr.x += mx; bb.lr.y += my;
+      // A multiple of 15 maps to a whole pixel when 480 logical lines are
+      // shown as 448: the cached picture then lands on the same pixels the
+      // models would have covered.
+      bb.ul.x -= bb.ul.x % 15;
+      bb.ul.y -= bb.ul.y % 15;
+      if (bb.ul.x < 0) bb.ul.x = 0;
+      if (bb.ul.y < 0) bb.ul.y = 0;
+      if (scr && bb.lr.x > scr->bm.w) bb.lr.x = scr->bm.w;
+      if (scr && bb.lr.y > scr->bm.h) bb.lr.y = scr->bm.h;
+   }
+   key = hash_bytes(key, &gRenderZoom, sizeof gRenderZoom);
+   key = hash_bytes(key, &end, sizeof end);   // with start: entry count
+   key = hash_bytes(key, &start, sizeof start);
+   if (!Ps2GsTargetValid(slot, key)) {
+      PS2_ZONE_BEGIN(zg);
+      // lgd3d collects polygons (up to 50 vertices) and draws them at the
+      // next state change: send what is queued for the screen first, and
+      // the group's last polygons before switching back to the screen.
+      lgd3d_render_flush();
+      if (!Ps2GsTargetBegin(slot, RectWidth(&bb), RectHeight(&bb)))
+         return 0;
+      // The GS addresses the Z buffer with the target's width: clear the
+      // depth the target covers before and after, while it is bound.
+      lgd3d_clear_z_rect(0, 0, RectWidth(&bb), RectHeight(&bb));
+      gInvBiasX = bb.ul.x;
+      gInvBiasY = bb.ul.y;
+      for (i = start; i < end; ++i)
+         render_single_obj(objQueue[i], FALSE);
+      gInvBiasX = gInvBiasY = 0;
+      lgd3d_render_flush();
+      lgd3d_set_offsets(0, 0);
+      lgd3d_clear_z_rect(0, 0, RectWidth(&bb), RectHeight(&bb));
+      Ps2GsTargetEnd(slot, key);
+      PS2_ZONE_END(zg, "inv:grouprender");
+      printf("[inv] group %d redrawn: %d models, %dx%d at %d,%d\n", slot, end - start,
+             RectWidth(&bb), RectHeight(&bb), bb.ul.x, bb.ul.y);   // TEMP
+   }
+   Ps2GsTargetDraw(slot, bb.ul.x, bb.ul.y);
+   return 1;
+}
+#endif
+
 // Flush objects queued for hardware rendering
 // @TODO: these are a frame behind similar overlay state
 void invRendFlushQueue(void)
@@ -627,8 +762,11 @@ void invRendFlushQueue(void)
    int            i;
    grs_canvas*    p_screen_canvas;
 
-   if (numObjs == 0)
+   if (gOpenGroup >= 0) invRendGroupEnd();
+   if (numObjs == 0) {
+      invRendGroupReset();
       return;
+   }
    
    // Clear the whole z-buffer
    p_screen_canvas = ScrnGetDrawCanvas();
@@ -642,6 +780,24 @@ void invRendFlushQueue(void)
    for (i=0; i<numObjs; i++) 
    {
       invRendState *us=objQueue[i];
+
+#ifdef DARK_PLATFORM_PS2
+      {
+         int g;
+         for (g = 0; g < gNumGroups; ++g)
+            if (gGroup[g].start == i) break;
+         if (g < gNumGroups && flush_group(gGroup[g].owner, gGroup[g].start, gGroup[g].end)) {
+            int j;
+            for (j = gGroup[g].start; j < gGroup[g].end; ++j) {
+               objQueue[j]->flags &= ~INVREND_IN_QUEUE;
+               if (objQueue[j]->flags & INVREND_FREE_ON_RENDER)
+                  invRendFreeState(objQueue[j]);
+            }
+            i = gGroup[g].end - 1;
+            continue;
+         }
+      }
+#endif
    
       render_single_obj( us, FALSE );
 
@@ -651,6 +807,7 @@ void invRendFlushQueue(void)
    }
    lgd3d_set_offsets(0,0);
    numObjs = 0;
+   invRendGroupReset();
 }
 
 void invRendGetView(const invRendState* us, sInvRendView * view)

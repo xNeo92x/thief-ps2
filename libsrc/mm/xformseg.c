@@ -7,6 +7,8 @@
 #include <mm.h>
 #include <mm_.h>
 #include <g2.h>
+#include <ps2zone.h>
+#include <math.h>
 
 
 static void set_uvs(int num, int pt_start, mms_uvn *uvns)
@@ -14,6 +16,7 @@ static void set_uvs(int num, int pt_start, mms_uvn *uvns)
    r3s_point *p_ptr;
    mms_uvn *uvn_ptr=uvns;
    int i;
+   PS2_ZONE_BEGIN(zu);
 
    num+=pt_start;
    for(i = pt_start; i < num; i++, uvn_ptr++)
@@ -22,12 +25,17 @@ static void set_uvs(int num, int pt_start, mms_uvn *uvns)
       p_ptr->grp.u=uvn_ptr->u;
       p_ptr->grp.v=uvn_ptr->v;      
    }
+   PS2_ZONE_END(zu, "mm:uvs");
 }
 
 void handle_light_cback(int num,r3s_point *pts,mms_uvn *uvns,mxs_vector *loc)
 {
    int j;
    float *output;
+   PS2_ZONE_BEGIN(zl);
+#ifdef DARK_PLATFORM_PS2
+   PS2_ZONE_COUNT("mm:litverts", num);   // TEMP
+#endif
    if (mmd_rgb_lighting) {
       output = Malloc(3 * num * sizeof(*output));
       mmd_light_cback(num, output, uvns, loc);
@@ -47,6 +55,7 @@ void handle_light_cback(int num,r3s_point *pts,mms_uvn *uvns,mxs_vector *loc)
       }
    }
    Free(output);
+   PS2_ZONE_END(zl, "mm:light");
 }
 
 #define BIG_FLOAT 10000.0
@@ -56,21 +65,77 @@ void handle_light_cback(int num,r3s_point *pts,mms_uvn *uvns,mxs_vector *loc)
 static void mm_transform_weighted_data_chunk(mms_data_chunk *d,
                                              mxs_vector *viewer, quat *qchild)
 {
-   int i;
-   quat q,qid;
-   mxs_matrix delta;
-   mxs_vector v;
+   int i, k, b, nb;
+   quat q,qid,qs;
+   float cos_omega, omega = 0.0f, sin_omega = 1.0f;
+   BOOL fast;
+   // Vertices of a chunk share few distinct weights: keep the rotation of
+   // the last ones.  The same weight gives the same matrix.
+#define MM_WCACHE 4
+   float cw[MM_WCACHE];
+   mxs_matrix cm[MM_WCACHE];
+   int nc = 0, next = 0;
+#define MM_WBATCH 64
+   mxs_vector vbuf[MM_WBATCH];
 
    quat_identity(&qid);
 
-   // calculate the orientations based on vertex weight.
-   for(i=0;i<d->verts;i++)
+   // quat_slerp(&q, &qid, qchild, t) for every vertex: the arc (qs, omega)
+   // does not depend on t, so compute it once; per vertex only the two
+   // sines remain.  Same expressions as quat_slerp, same results.
    {
-      quat_slerp(&q,&qid,qchild,mmd_weights[d->weight_start+i]);
-      quat_to_matrix(&delta,&q);
-      mx_mat_mul_vec(&v, &delta, &mmd_vert_vecs[i+d->vert_start]);
-      r3_transform_point(mmd_buff_point(i+d->vert_start), &v);
+      quat sum, dif;
+      float s1, s2;
+      sum.w = qid.w + qchild->w; sum.x = qid.x + qchild->x;
+      sum.y = qid.y + qchild->y; sum.z = qid.z + qchild->z;
+      dif.w = qid.w - qchild->w; dif.x = qid.x - qchild->x;
+      dif.y = qid.y - qchild->y; dif.z = qid.z - qchild->z;
+      s1 = dif.w * dif.w + dif.x * dif.x + dif.y * dif.y + dif.z * dif.z;
+      s2 = sum.w * sum.w + sum.x * sum.x + sum.y * sum.y + sum.z * sum.z;
+      if (s1 > s2) {
+         qs.w = -qchild->w; qs.x = -qchild->x; qs.y = -qchild->y; qs.z = -qchild->z;
+      } else
+         qs = *qchild;
+      cos_omega = qid.w * qs.w + qid.x * qs.x + qid.y * qs.y + qid.z * qs.z;
+      fast = ((1.0 + cos_omega) > 0.00001) && ((1.0 - cos_omega) > 0.00001);
+      if (fast) {
+         omega = acosf(cos_omega);
+         sin_omega = sinf(omega);
+      }
    }
+
+   PS2_ZONE_BEGIN(zw);
+   // calculate the orientations based on vertex weight.
+   for (b = 0; b < d->verts; b += MM_WBATCH)
+   {
+      nb = d->verts - b;
+      if (nb > MM_WBATCH) nb = MM_WBATCH;
+      for (i = 0; i < nb; i++)
+      {
+         const float t = mmd_weights[d->weight_start+b+i];
+         for (k = 0; k < nc; ++k)
+            if (cw[k] == t) break;
+         if (k == nc) {
+            if (fast) {
+               const float s1 = sinf((1.0f - t) * omega) / sin_omega;
+               const float s2 = sinf(t * omega) / sin_omega;
+               q.w = s1 * qid.w + s2 * qs.w;
+               q.x = s1 * qid.x + s2 * qs.x;
+               q.y = s1 * qid.y + s2 * qs.y;
+               q.z = s1 * qid.z + s2 * qs.z;
+            } else
+               quat_slerp(&q,&qid,qchild,t);
+            k = next;
+            quat_to_matrix(&cm[k],&q);
+            cw[k] = t;
+            if (nc < MM_WCACHE) ++nc;
+            next = (next + 1) % MM_WCACHE;
+         }
+         mx_mat_mul_vec(&vbuf[i], &cm[k], &mmd_vert_vecs[b+i+d->vert_start]);
+      }
+      r3_transform_block(nb, mmd_buff_point(b+d->vert_start), vbuf);
+   }
+   PS2_ZONE_END(zw, "mm:wverts");
    // use parent joint's orientation.  Can get fancy later if necessary
    if(mmd_light_cback)
    {
@@ -90,14 +155,18 @@ static void mm_transform_data_chunk(mms_data_chunk *d,mxs_vector *viewer)
    if(!d->verts)
       return;
 
+   PS2_ZONE_BEGIN(zr);
    r3_transform_block(d->verts, mmd_buff_point(d->vert_start),
                       &mmd_vert_vecs[d->vert_start]);
+   PS2_ZONE_END(zr, "mm:rverts");
 
+   PS2_ZONE_BEGIN(zn);
    // transform the normals, just need to do once
    for (j=d->pgon_start;j<d->pgon_start+d->pgons;j++) 
    {
       mmd_buff_norms[j] = mx_dot_vec(viewer,&mmd_norms[j]);
    }
+   PS2_ZONE_END(zn, "mm:rnorms");
    if(mmd_light_cback) 
    {
       handle_light_cback(d->verts, mmd_buff_point(d->vert_start),
@@ -183,6 +252,7 @@ void mm_transform_seg_any(mms_segment *s, int segment_index)
 
    if (!num_smatsegs && !num_attachments)
       return;
+   PS2_ZONE_BEGIN(zseg);
 
    // transform the viewer into object space now we can do dot prods
    // on pgon normals
@@ -194,7 +264,9 @@ void mm_transform_seg_any(mms_segment *s, int segment_index)
    {
       quat q;
 
+      PS2_ZONE_BEGIN(zj);
       stretchy_joint_cback(mmd_model, s->joint_id, &trans, &q);
+      PS2_ZONE_END(zj, "mm:joint");
       r3_start_object_trans(&trans);
       r3_start_block();
       for(i = 0; i < num_smatsegs; ++map, ++i)
@@ -206,7 +278,9 @@ void mm_transform_seg_any(mms_segment *s, int segment_index)
       r3_end_object();
    } else
    {
+      PS2_ZONE_BEGIN(zj);
       joint_pos_cback(mmd_model, s->joint_id, &trans);
+      PS2_ZONE_END(zj, "mm:joint");
       // XXX should make this a start and stop function?
       r3_start_object_trans(&trans);
       r3_start_block();
@@ -221,6 +295,7 @@ void mm_transform_seg_any(mms_segment *s, int segment_index)
 
    if (num_attachments)
       _mm_transform_attachments(&trans, segment_index);
+   PS2_ZONE_END(zseg, "mm:seg");
 }
 
 

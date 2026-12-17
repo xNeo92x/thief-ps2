@@ -143,6 +143,22 @@ found:
 
 void Ps2ZoneAdd(const char *name, uint32_t cycles) { Ps2ZoneAddN(name, cycles, 1); }
 
+void Ps2ZoneAddAt(int *slot, const char *name, uint32_t cycles, uint32_t calls)
+{
+   int i = *slot;
+   if (i < 0) {
+      for (i = 0; i < ZONES; ++i)
+         if (!g_zones[i].name || !strcmp(g_zones[i].name, name)) {
+            if (!g_zones[i].name) { g_zones[i].name = strdup(name); g_zones[i].key = name; }
+            break;
+         }
+      if (i == ZONES) return;
+      *slot = i;
+   }
+   g_zones[i].cycles += cycles;
+   g_zones[i].calls += calls;
+}
+
 // Called once a second; prints the clients above 5 ms/s every 5 seconds.
 void Ps2ZoneReport(void)
 {

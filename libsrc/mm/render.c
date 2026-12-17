@@ -479,6 +479,7 @@ void mm_set_render_pipeline(ubyte pipe)
 }
 
 
+#include <ps2zone.h>
 void mm_render_model(mms_model *m, mms_custom_data *d, ulong flags)
 {
    void *buff;
@@ -495,14 +496,24 @@ void mm_render_model(mms_model *m, mms_custom_data *d, ulong flags)
       render_pipeline->set_buff(m, d, buff);
       _mm_set_globals(m, d);
 
+#ifdef DARK_PLATFORM_PS2
+      PS2_ZONE_COUNT("mm:polys", m->pgons);   // TEMP
+      PS2_ZONE_COUNT("mm:verts", m->verts);   // TEMP
+#endif
       // transform points per segment, as well as normals and lights
+      PS2_ZONE_BEGIN(z0);
       render_pipeline->transform(m, flags);
+      PS2_ZONE_END(z0, "mm:xform");
 
       // sort--or not
+      PS2_ZONE_BEGIN(z1);
       render_pipeline->sort(m, flags);
+      PS2_ZONE_END(z1, "mm:sort");
 
       // call appropriate render func
+      PS2_ZONE_BEGIN(z2);
       render_pipeline->render(m);
+      PS2_ZONE_END(z2, "mm:render");
    }
 
    Free(buff);
@@ -586,7 +597,9 @@ static void _mm_poly_transform(mms_model *m, ulong flags)
    {
       if(segptr->flags & MMSEG_FLAG_STRETCHY)
       {
+         PS2_ZONE_BEGIN(zn);
          mm_transform_stretchy_normals(segptr);
+         PS2_ZONE_END(zn, "mm:snorms");
       }
    }
 }

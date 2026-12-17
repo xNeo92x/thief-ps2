@@ -2370,6 +2370,7 @@ protected:
 
       invRendGetView(rends[0],&view); // just use first view since they will all be same.
 
+      invRendGroupBegin(this);
       for (int i = 0; i < val; i++)
       {
          UseMe.ul.x = mScreenRect.ul.x+rw*i/n;
@@ -2381,6 +2382,7 @@ protected:
          invRendUpdateState(rends[i], 0, OBJ_NULL, NULL, NULL);
          invRendDrawUpdate(rends[i]);
       }
+      invRendGroupEnd();
    }
 
 

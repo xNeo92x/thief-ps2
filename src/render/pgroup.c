@@ -541,6 +541,13 @@ static void RenderSquareFixedColor(ParticleGroup *pg, int *list)
 #define HACK_SZ    (HACK_DIM * HACK_DIM)
 
 static grs_bitmap alpha_bm[HACK_NUM];
+// All HACK_NUM levels as one 4x4 grid of HACK_DIM cells: particles of
+// different levels then share one texture, so lgd3d does not flush (one
+// draw call) per particle.  Every cell's border texels are 0, so filtering
+// does not pick up the neighbouring cell.
+#define ATLAS_COLS 4
+#define ATLAS_DIM  (HACK_DIM * ATLAS_COLS)
+static grs_bitmap alpha_atlas;
 static void init_bm(void)
 {
    int i;
@@ -548,6 +555,10 @@ static void init_bm(void)
    static BOOL init=FALSE;
    if (init) return;
    mem = Malloc(HACK_NUM * HACK_SZ);
+   {
+      uchar *amem = Malloc(ATLAS_DIM * ATLAS_DIM);
+      gr_init_bitmap(&alpha_atlas, amem, BMT_FLAT8, BMF_TLUC, ATLAS_DIM, ATLAS_DIM);
+   }
 
    for (i=0; i < HACK_NUM; ++i) {
       int x,y;
@@ -562,11 +573,21 @@ static void init_bm(void)
             // we want 0..pi/2
          radius *= 3.141592f/2.0f;
             mem[y*HACK_DIM + x] = (int) ((i+0.5) * ((cos(radius))));
+            alpha_atlas.bits[((i / ATLAS_COLS) * HACK_DIM + y) * ATLAS_DIM
+                             + (i % ATLAS_COLS) * HACK_DIM + x] = mem[y*HACK_DIM + x];
          }
       }
       mem += HACK_SZ;
    }
    init = TRUE;
+}
+
+// Draw particle p at alpha level c from the shared atlas.
+static void hack_light_level(r3s_point *p, float h, int c)
+{
+   const float cell = 1.0f / ATLAS_COLS;
+   lgd3d_hack_light_extra_uv(p, h, &alpha_bm[c], &alpha_atlas,
+                             (c % ATLAS_COLS) * cell, (c / ATLAS_COLS) * cell, cell, cell);
 }
 
 static void compute_linear_color_func(float *base, float *delta, int pal0, int pal1, int t0, int t1)
@@ -638,7 +659,7 @@ static void RenderHardwareFadeMulticolor(ParticleGroup *pg, int *list, mxs_real 
          r3_set_color((((int) col[0])&0xff0000) + (((int) col[1])&0xff00) + (((int) col[2])&0xff));
       }
 
-      lgd3d_hack_light_extra(p, h, &alpha_bm[c]);
+      hack_light_level(p, h, c);
    }
 
    lgd3d_enable_palette();
@@ -667,7 +688,7 @@ static void RenderHardwareFade(ParticleGroup *pg, int *list, mxs_real hs, int n)
          c = ((pg->ca) * tm / pg->fade_time) >> 4;
       else
          c = pg->ca >> 4;
-      lgd3d_hack_light_extra(p, h, &alpha_bm[c]);
+      hack_light_level(p, h, c);
    }
 }
 
@@ -675,13 +696,13 @@ static void RenderHardwareNoFade(ParticleGroup *pg, int *list, mxs_real hs, int 
 {
    int i;
    r3s_point *p = pg->points;
-   grs_bitmap *bm = &alpha_bm[pg->ca >> 4];
+   const int c = pg->ca >> 4;
    for (i=0; i < n; ++i, ++p) {
       float h;
       if (list) p = &pg->points[list[i]];
       if (p->ccodes) continue;
       h  = __max(1.1f, hs * p->grp.w);
-      lgd3d_hack_light_extra(p, h, bm);
+      hack_light_level(p, h, c);
    }
 }
 

@@ -287,3 +287,6 @@ int main(int argc, char *argv[])
 }
 
 #endif // _EE || DARK_PLATFORM_PS2
+
+// For the development command channel (ps2_cmdchan.cpp).
+extern "C" int Ps2LaunchedFromHost(void) { return g_launchedFromHost; }

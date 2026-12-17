@@ -75,7 +75,36 @@ void Ps2Term()
    padEnd();
 }
 
+// Input injected by the development command channel (src/entry/ps2_cmdchan.cpp)
+// for port 0: engine button bits held in addition to the pad, and sticks
+// that replace the pad's.
+unsigned g_ovrButtons;
+bool g_ovrSticks;
+int g_ovrAxis[4];
+unsigned g_ovrPacket;
+
+int Ps2PollPad(unsigned index, sGamepadRawState *raw);
+
 int Ps2Poll(unsigned index, sGamepadRawState *raw)
+{
+   int ok = Ps2PollPad(index, raw);
+   if (index != 0 || (!g_ovrButtons && !g_ovrSticks))
+      return ok;
+   raw->connected = 1;
+   raw->packet_number = (ok ? raw->packet_number : 0) + ++g_ovrPacket * 0x10000u;
+   raw->buttons |= g_ovrButtons;
+   if (g_ovrButtons & (1u << kGamepadButtonLeftTrigger)) raw->left_trigger = GAMEPAD_RAW_TRIGGER_MAX;
+   if (g_ovrButtons & (1u << kGamepadButtonRightTrigger)) raw->right_trigger = GAMEPAD_RAW_TRIGGER_MAX;
+   if (g_ovrSticks) {
+      raw->left_x = g_ovrAxis[0];
+      raw->left_y = g_ovrAxis[1];
+      raw->right_x = g_ovrAxis[2];
+      raw->right_y = g_ovrAxis[3];
+   }
+   return 1;
+}
+
+int Ps2PollPad(unsigned index, sGamepadRawState *raw)
 {
    std::memset(raw, 0, sizeof(*raw));
    if (index >= (unsigned)kPorts || !g_open[index])
@@ -127,6 +156,54 @@ int Ps2Poll(unsigned index, sGamepadRawState *raw)
    raw->right_trigger = (pressed & PAD_R2) ? GAMEPAD_RAW_TRIGGER_MAX : 0;
    return 1;
 }
+
+} // namespace
+
+// Comma-separated button names; "" releases. Returns 0 on an unknown name.
+extern "C" int Ps2PadSetButtons(const char *names)
+{
+   static const struct { const char *name; eGamepadButton b; } kNames[] = {
+      { "cross", kGamepadButtonA }, { "circle", kGamepadButtonB },
+      { "square", kGamepadButtonX }, { "triangle", kGamepadButtonY },
+      { "l1", kGamepadButtonLeftShoulder }, { "r1", kGamepadButtonRightShoulder },
+      { "l2", kGamepadButtonLeftTrigger }, { "r2", kGamepadButtonRightTrigger },
+      { "l3", kGamepadButtonLeftStick }, { "r3", kGamepadButtonRightStick },
+      { "select", kGamepadButtonView }, { "start", kGamepadButtonMenu },
+      { "up", kGamepadButtonDpadUp }, { "down", kGamepadButtonDpadDown },
+      { "left", kGamepadButtonDpadLeft }, { "right", kGamepadButtonDpadRight },
+   };
+   unsigned bits = 0;
+   int ok = 1;
+   const char *p = names;
+   while (*p) {
+      const char *e = std::strchr(p, ',');
+      size_t n = e ? (size_t)(e - p) : std::strlen(p);
+      bool found = false;
+      for (const auto &k : kNames)
+         if (std::strlen(k.name) == n && !std::strncmp(k.name, p, n)) {
+            bits |= 1u << k.b;
+            found = true;
+         }
+      if (!found) ok = 0;
+      p += n;
+      if (*p == ',') ++p;
+   }
+   g_ovrButtons = bits;
+   return ok;
+}
+
+extern "C" void Ps2PadSetSticks(int on, float lx, float ly, float rx, float ry)
+{
+   const float v[4] = { lx, ly, rx, ry };
+   for (int i = 0; i < 4; ++i) {
+      float c = v[i] < -1.0f ? -1.0f : v[i] > 1.0f ? 1.0f : v[i];
+      g_ovrAxis[i] = (int)(c * (float)GAMEPAD_RAW_AXIS_MAX);
+   }
+   g_ovrSticks = on != 0;
+}
+
+namespace
+{
 
 void Ps2Rumble(unsigned index, float low, float high)
 {
