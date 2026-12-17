@@ -786,7 +786,10 @@ static void do_trifan(int n, sLgd3dVertex *vlist)
    prim_setup(); ModernSubmitFan(n,vlist);
 }
 
-#define MAX_POLY_VERTS 50
+// 50 in the original; a mesh or MD model of ~80 visible vertices then
+// needs several draws even without a state change, and each draw costs a
+// VU state block and texture checks (~10 us on the PS2).
+#define MAX_POLY_VERTS 256
 sLgd3dVertex poly_vertex_buffer[MAX_POLY_VERTS];
 ushort tri_index_buffer[3*MAX_POLY_VERTS];
 
@@ -795,10 +798,13 @@ static void flush_polys(void)
    if (!num_polys)
       return;
 
+   PS2_ZONE_BEGIN(zf);
+   PS2_ZONE_COUNT("l:flushedpolys", num_polys);   // TEMP
    if (!lgd3d_punt_d3d) {
       if(num_polys==1)ModernSubmitFan(num_poly_verts,poly_vertex_buffer);
       else ModernSubmitIndexed(tri_index,tri_index_buffer,poly_vertex_buffer);
    }
+   PS2_ZONE_END(zf, "l:flushpolys");
 
    num_polys = tri_index = num_poly_verts = 0;
 }

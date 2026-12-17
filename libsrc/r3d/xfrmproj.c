@@ -15,6 +15,7 @@
 #include <clipcon_.h>
 #include <matrix.h>
 #include <clip_.h>
+#include <stdint.h>
 
 extern void r3_projectspace_code_points(int, r3s_point *); // HACK HACK HACK
 
@@ -59,11 +60,91 @@ void r3_project_block_proj(int n, r3s_point *p_list)
       r3_projectspace_code_points(n, p_list);
 }
 
+#ifdef DARK_PLATFORM_PS2
+// VU0 (macro mode) version of the loop below: o2c * v + t with VMULA/VMADD,
+// 1/z through Q, the screen x/y truncated by VFTOI0 like cvt.w.s.  About
+// 30 instructions per point instead of ~340 cycles on the FPU path (cell
+// vertices, models, particles all come through here).  Uses vf1-vf7, ACC
+// and Q; nothing else on the EE uses VU0.  g_ps2Vu0Xform 0 (!vu0 0) selects
+// the FPU loop for comparison.
+int g_ps2Vu0Xform = 1;
+
+static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src)
+{
+   float m[4][4] __attribute__((aligned(16)));
+   const mxs_trans *t = X2TRANS(&cx.o2c);
+   const int stride = r3d_glob.cur_stride;
+   const int xoff = r3d_glob.x_off, yoff = r3d_glob.y_off;
+   uchar *d = (uchar *)dest;
+   const uchar *s = (const uchar *)src;
+   int i;
+   for (i = 0; i < 3; ++i) {
+      m[i][0] = t->mat.vec[i].x; m[i][1] = t->mat.vec[i].y; m[i][2] = t->mat.vec[i].z; m[i][3] = 0.0f;
+   }
+   m[3][0] = t->vec.x; m[3][1] = t->vec.y; m[3][2] = t->vec.z; m[3][3] = 0.0f;
+   __asm__ volatile(
+      "lqc2  $vf4, 0x00(%0)\n"
+      "lqc2  $vf5, 0x10(%0)\n"
+      "lqc2  $vf6, 0x20(%0)\n"
+      "lqc2  $vf7, 0x30(%0)\n"
+      : : "r"(m) : "memory");
+   for (i = 0; i < n; ++i, d += stride, s += 12) {
+      uint64_t t0, t1, t2;
+      __asm__ volatile(
+         // load x, y, z (possibly unaligned) into vf1
+         "ulw     %0, 0(%3)\n"
+         "ulw     %1, 4(%3)\n"
+         "ulw     %2, 8(%3)\n"
+         "pextlw  %0, %1, %0\n"
+         "pcpyld  %0, %2, %0\n"
+         "qmtc2   %0, $vf1\n"
+         // vf2.xyz = col0*x + col1*y + col2*z + t
+         "vmulax.xyz  $ACC, $vf4, $vf1x\n"
+         "vmadday.xyz $ACC, $vf5, $vf1y\n"
+         "vmaddaz.xyz $ACC, $vf6, $vf1z\n"
+         "vmaddw.xyz  $vf2, $vf7, $vf0w\n"
+         "vdiv    $Q, $vf0w, $vf2z\n"
+         "vwaitq\n"
+         "vmulq.w  $vf2, $vf0, $Q\n"      // w = 1/z
+         "vmulq.xy $vf3, $vf2, $Q\n"      // x/z, y/z
+         "vftoi0.xy $vf3, $vf3\n"
+         // p.x, p.y, p.z, grp.w
+         "qmfc2   %0, $vf2\n"
+         "usw     %0, 0(%4)\n"
+         "dsrl32  %1, %0, 0\n"
+         "usw     %1, 4(%4)\n"
+         "pcpyud  %1, %0, %0\n"
+         "usw     %1, 8(%4)\n"
+         "dsrl32  %1, %1, 0\n"
+         "usw     %1, 24(%4)\n"
+         // grp.sx, grp.sy
+         "qmfc2   %0, $vf3\n"
+         "addu    %1, %0, %5\n"
+         "usw     %1, 16(%4)\n"
+         "dsrl32  %0, %0, 0\n"
+         "addu    %0, %0, %6\n"
+         "usw     %0, 20(%4)\n"
+         : "=&r"(t0), "=&r"(t1), "=&r"(t2)
+         : "r"(s), "r"(d), "r"(xoff), "r"(yoff)
+         : "memory");
+   }
+}
+#endif
+
 void r3_transform_block_proj(int n, r3s_point *dest, mxs_vector *src)
 {
    uchar *cur, *last;
 
    TEST_IN_BLOCK("r3_transform_block_proj");
+
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2Vu0Xform) {
+      transform_block_proj_vu0(n, dest, src);
+      if (r3d_clip_mode != R3_NO_CLIP)
+         r3_projectspace_code_points(n, dest);
+      return;
+   }
+#endif
 
    cur = (uchar *)dest;
    last = cur + n * r3d_glob.cur_stride;

@@ -65,8 +65,22 @@ Open issues, in the order planned:
    The guard (`A merchant`, mesh, 345 polygons/256 vertices) costs ~3.2 ms
    per frame when visible: draw ~1.2, per-vertex lighting ~0.85 (`mm:light`),
    weighted vertices ~0.7 (`mm:wverts`).
-   Next: MD/mesh models straight to VU1 (skip r3d per polygon); mesh
-   lighting/transform on VU0; portal traversal.
+   Measured late on 2026-12-17: MD models (torches, door) ~135/s, ~41
+   polygons each, ~23 after backface culling; `r3_draw_poly` ~8.4 us per
+   polygon; lgd3d flushes cost ~0.8 us per vertex in `vu_draw` (the CPU
+   prepares 4 qwords per vertex), so a bigger `MAX_POLY_VERTS` (50 -> 256,
+   kept) halved the flushes but saved no time. Portal traversal per frame:
+   ~46 cells, ~360 portals, ~1000 cell vertices; `setup_cell` costs
+   `r3_transform_block` ~1.15 us per vertex (~1.1 ms per frame) plus a
+   ~9 us `Malloc` per cell; `PortalGetClipInfo` ~0.7 ms per frame.
+   **Unverified (built, not yet run in the mission):** `r3_transform_block_proj`
+   on VU0 macro mode (`libsrc/r3d/xfrmproj.c`, `g_ps2Vu0Xform`, default 1,
+   `!vu0 0` switches back to the FPU loop). First check tomorrow: start-room
+   `[zone]` (`p:cellxform`, `md:xformpts`) and a `!gsshot` with `!vu0 1` vs
+   `!vu0 0` while standing still; if anything looks wrong, set the default
+   to 0.
+   Next: cell points from a per-frame pool instead of `Malloc`; MD/mesh
+   models straight to VU1 (skip r3d per polygon); mesh lighting on VU0.
 2. Thin bright cracks ("Durchschimmern") between polygons while moving,
    mostly in dark areas: T-junctions from portal clipping; check whether
    the frame is cleared to black.
@@ -215,7 +229,8 @@ lines; on PS2 `CTIMER_*` (`src/render/ctimer.h`) feed them too. Zones
 exist in portal.c (`p:*`), rendloop.c (`r:*`), rendobj.cpp (`o:*`),
 md/render.c (`md:*`), inv_rend.c, roompa.cpp, psndinst.cpp, objlight.c
 (also a `[shadow]` list of objects re-testing lights every 5 s), mm
-(`mm:*`), pgroup.c, gs_backend.c (`ov:*`, `gs:*`). Each zone call site
+(`mm:*`), md (`md:pgon*`), lgd3d (`l:flushpolys`), portal traversal
+(`p:select/explore/clipinfo/addregion/cell*`), gs_backend.c (`ov:*`, `gs:*`). Each zone call site
 keeps its table slot (`Ps2ZoneAddAt`), so zones in loops are cheap.
 `[objcost]` (rendobj.cpp: the 14 most expensive objects, light/draw us)
 and `[poscost]` (objpos.cpp: objects reporting position changes) every
@@ -227,7 +242,8 @@ from `host:`): the game polls `host:ps2cmd.txt` every 500 ms;
 Lines are engine commands (`CommandExecute`) or `!wait ms`,
 `!pad names [ms]`, `!stick lx ly rx ry [ms]`, `!release`, `!shot`
 (canvas -> `host:shot.ppm`), `!gsshot` (GS draw buffer ->
-`host:gsshot.ppm`, ~2 s), `!tgtshot`, `!hudcache 0|1`, `!ovscan 0|1`.
+`host:gsshot.ppm`, ~2 s), `!tgtshot`, `!hudcache 0|1`, `!ovscan 0|1`,
+`!vu0 0|1`.
 Cheats such as `add_hp -5` need `txm_toggle 1000` first (the cheat code is
 1000 because `getenv("USER")` is NULL on the PS2). The user navigates the
 menus; drive the game only once they report being in the mission.

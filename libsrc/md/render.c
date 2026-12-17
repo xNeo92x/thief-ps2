@@ -731,11 +731,14 @@ void md_render_pgon(mds_pgon *p)
    ulong type;
    float alpha=0;
 
+   PS2_ZONE_COUNT("md:pgonsin", 1);   // TEMP
    if (!md_pgon_valid(p)) return;
 
    // Bail if it isn't facing you
    // use the cached normal dot prod
    if ((mdd.buff_norms[p->norm] + p->d) <= 0.0) return;
+   PS2_ZONE_BEGIN(zp);
+   PS2_ZONE_COUNT("md:pgonverts", p->num);   // TEMP
    
    // Set vlist to contain the list of verts
    for (i=0;i<p->num;++i) {
@@ -820,7 +823,9 @@ void md_render_pgon(mds_pgon *p)
          // Set the requested texture map and context
          r3_set_texture(mdd_vtext_tab[p->data]);
          r3_set_polygon_context(flag | R3_PL_POLYGON | mdd_tmap_mode);
+         PS2_ZONE_LAP(zp, "md:pgonprep");
          r3_draw_poly(p->num,vlist);
+         PS2_ZONE_LAP(zp, "md:drawpoly");
          break;
       }
    }
@@ -829,6 +834,7 @@ void md_render_pgon(mds_pgon *p)
       lgd3d_set_alpha(1.0);
       lgd3d_set_blend(FALSE);
    }
+   PS2_ZONE_END(zp, "md:pgonrest");
 }
 
 void md_render_pgon_render_callback(mds_pgon *p)

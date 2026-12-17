@@ -15,6 +15,7 @@
 
 #include <string.h>
 #include <math.h>
+#include <ps2zone.h>
 
 #include <lg.h>
 #include <dev2d.h>
@@ -278,9 +279,12 @@ void explore_portals(PortalCell *r)
       if (trav_file)
          fprintf(trav_file, "  Consider portal %d:", r->num_portal_polys-n+1);
 #endif
+      PS2_ZONE_COUNT("p:portals", 1);   // TEMP
       if (check_surface_visible(r, p, v)) {   // if we can see through portal
          ClipData *portal_extent;             // get 2d extents of portal
+         PS2_ZONE_BEGIN(zc);
          portal_extent = PortalGetClipInfo(r, p, v, clip);
+         PS2_ZONE_END(zc, "p:clipinfo");
          if (portal_extent) {                 // clip against cell's visibility
             STAT_INC(port_traverse);          // if visible, go through it
 #ifndef SHIP
@@ -288,7 +292,9 @@ void explore_portals(PortalCell *r)
                fprintf(trav_file, "  cell %d visible\n", p->destination);
 #endif
             if (!z_test || poly_passes_ztest(r, p, v)) {
+               PS2_ZONE_BEGIN(za);
                add_region(p->destination, portal_extent, r, p);
+               PS2_ZONE_END(za, "p:addregion");
                  // add_region may change our clipmode, so reset it
                r3_set_clipmode(NEED_CLIP(r) ? R3_CLIP : R3_NO_CLIP);
             } else {
@@ -1085,8 +1091,12 @@ bool setup_cell(PortalCell *r)
 
    r3d_ccodes_or = 0;
 
+   PS2_ZONE_BEGIN(zs);
    POINTS(r) = Malloc(r->num_vertices * sizeof(r3s_point));
+   PS2_ZONE_LAP(zs, "p:cellmalloc");
+   PS2_ZONE_COUNT("p:cellverts", r->num_vertices);   // TEMP
    r3_transform_block(r->num_vertices, POINTS(r), r->vpool);
+   PS2_ZONE_LAP(zs, "p:cellxform");
    NEED_CLIP(r) = skip_clip ? r3d_ccodes_or : 1;
 
    m = 0;
@@ -1096,6 +1106,7 @@ bool setup_cell(PortalCell *r)
    DIST(r) = m / r->num_vertices;
 
    examine_portals(r);
+   PS2_ZONE_END(zs, "p:examine");
 
    END_PROF;
    return FALSE;
@@ -1355,7 +1366,9 @@ void portal_traverse_scene(int cell)
 #endif
 
         // find the next region to explore (roughly front-to-back)
+      PS2_ZONE_BEGIN(zs);
       off = select_next_region();
+      PS2_ZONE_END(zs, "p:select");
       n = active_regions[off];
 
 #ifndef SHIP
@@ -1378,7 +1391,11 @@ void portal_traverse_scene(int cell)
         // and now explore the portals out of it, this adds new regions to
         // the active region list (and may even move some back from the sorted
         // area to the unsorted area)
+      {
+      PS2_ZONE_BEGIN(ze);
       explore_portals(wr_cell[n]);
+      PS2_ZONE_END(ze, "p:explore");
+      }
 
         // Avoid an infinite loop.  The original 1024-step guard predates the
         // extended active-region capacity and truncates valid large NewDark

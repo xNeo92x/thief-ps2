@@ -18,6 +18,7 @@
 //   !gsshot                         the GS frame (3D + HUD) -> host:gsshot.ppm
 //   !hudcache 0|1                   HUD health shields drawn directly / cached
 //   !ovscan 0|1                     overlay rows found by DMA / by the CPU
+//   !vu0 0|1                        r3d point transform on the FPU / VU0
 // Results go to stdout as "[cmd] ..." lines (ps2link console).
 
 #include <cstdio>
@@ -36,6 +37,7 @@ extern "C" int Ps2GsDumpScreen(const char *path);
 extern "C" int Ps2GsDumpTarget(const char *path, int slot);
 extern "C" int g_ps2HudCache;   // inv_rend.c
 extern "C" int g_ovScanCpu;     // gs_backend.c
+extern "C" int g_ps2Vu0Xform;   // r3d xfrmproj.c
 
 namespace
 {
@@ -132,6 +134,9 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "hudcache")) {
       g_ps2HudCache = std::atoi(p + 9);
       std::printf("[cmd] hudcache %d\n", g_ps2HudCache);
+   } else if (!std::strcmp(op, "vu0")) {
+      g_ps2Vu0Xform = std::atoi(p + 4);
+      std::printf("[cmd] vu0 xform %d\n", g_ps2Vu0Xform);
    } else if (!std::strcmp(op, "ovscan")) {
       g_ovScanCpu = std::atoi(p + 7);
       std::printf("[cmd] ovscan cpu=%d\n", g_ovScanCpu);
