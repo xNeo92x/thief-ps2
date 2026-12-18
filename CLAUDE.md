@@ -45,6 +45,36 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## 2026-12-19 (start room 40-42 fps in the same view, ~2 ms per frame less)
+
+All on hardware, each with a `!` toggle (default on unless noted), images
+compared with `!gsshot` (only the torch flames differ).
+- **World polygons batched on VU1** (`!mtbatch`): consecutive lightmapped
+  fans with the same passes go to VU1 as one batch. New VU1 entry
+  `PS2Vu1Lgd3d_Fans` (`vu1_lgd3d.vsm`) writes a GIF tag per fan (NLOOP from
+  the fan's first vertex, qw 3 y) and an end tag. The batch stays open in
+  the VIF chain; `vs_ensure`/`vs_kick` close it before anything else is
+  written. ~25 ms/s. Only ~1.7 fans per batch: consecutive polygons nearly
+  always differ in base texture (mip levels count) and a cell has ~2-3
+  visible polygons, so sorting a cell's polygons by texture gained nothing
+  (tried and removed).
+- **Render property cache kept across frames** (`rendprop.cpp`,
+  `!propframe 1` = old per-frame flush): ~1500 lookups/s at ~10 us each
+  came from the flush alone; changes reach it through the listeners.
+  ~40 ms/s (particle groups, sort step, physics).
+- **Object bounds pool** (`rendobj.cpp`): the per-frame screen-bounds
+  cache comes from a fixed pool instead of new/delete, and the frame end
+  clears only the used entries instead of the whole object array.
+  ~20 ms/s.
+- **Clip tests before the UVs** (`ptdrawhw.c`, `!earlyrej`): view-cone
+  codes and the portal test run before the texture coordinates; ~5 ms/s.
+- **Measured and kept as they were:** `!objhide 0` (the hiding test costs
+  what it saves); `!modelkeep 1` still draws torches wrong (the freed slot
+  is reused by another model while an object still points at it).
+- World drawing per drawn polygon is now ~60 us: ~22 us handing it to the
+  GS, the rest UVs, clipping, mip choice and state. Models (torches, door)
+  ~0.4 ms each; only a separate MD -> VU1 path would cut that much.
+
 ## Night of 2026-12-18 (start room 38-40 fps in the same view, measured on hardware)
 
 All measured in the start room; each change has a `!` toggle in

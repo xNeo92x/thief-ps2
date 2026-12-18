@@ -1005,6 +1005,26 @@ struct obj_bounds
 
 static cObjArray<obj_bounds*,kOAF_NoAbstracts|kOAF_Static> obj_cache;
 
+#ifdef DARK_PLATFORM_PS2
+// The cache lives one frame.  On the PS2 its entries come from a per-frame
+// pool instead of new/delete (~400 objects per second), and the frame end
+// clears only the objects that were cached instead of walking the whole
+// object array.  When the pool is full an object is not cached.
+#define OBJ_BOUNDS_POOL 512
+static obj_bounds g_obPool[OBJ_BOUNDS_POOL];
+static ObjID g_obUsed[OBJ_BOUNDS_POOL];
+static int g_obCount;
+static obj_bounds g_obScratch;
+
+static obj_bounds *ObjBoundsNew(ObjID obj)
+{
+   if (g_obCount >= OBJ_BOUNDS_POOL)
+      return &g_obScratch;
+   g_obUsed[g_obCount] = obj;
+   return obj_cache[obj] = &g_obPool[g_obCount++];
+}
+#endif
+
  EXTERN ParticleGroup *ObjGetParticleGroup(ObjID obj);
 #include<parttype.h>
 
@@ -1030,7 +1050,11 @@ void portal_obj_bounds(ObjID obj, mxs_vector **mn, mxs_vector **mx,
 
    if( !o )
    {
+#ifdef DARK_PLATFORM_PS2
+      o = ObjBoundsNew(obj);
+#else
       o = obj_cache[obj] = new obj_bounds;
+#endif
 
       if( rendobj_type(obj) == OM_TYPE_PARTICLES )
       {  // we are counting on the fact that this is the ACTUAL property data
@@ -2765,11 +2789,17 @@ void rendobj_finish_object_rendering(void)
    num_pgon_in_queue = 0;
    num_models_in_queue = 0;
 
+#ifdef DARK_PLATFORM_PS2
+   for (i=0; i < g_obCount; ++i)
+      obj_cache[g_obUsed[i]] = NULL;
+   g_obCount = 0;
+#else
    for (i=0; i < obj_cache.Bounds().max; ++i) 
    {
       delete obj_cache[i]; 
       obj_cache[i] = NULL; 
    }
+#endif
 
 #ifdef HACK_CACHE
    if (hacked_cache == HACK_RECORD) {

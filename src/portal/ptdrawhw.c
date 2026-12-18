@@ -878,6 +878,12 @@ poly_done:
 
 int g_ps2UvInline = 1;   // !uvinline 0: matrix library calls per vertex
 
+#ifdef DARK_PLATFORM_PS2
+extern int r3_code_polygon_fast(int n, r3s_phandle *src);
+extern int r3_ccodes_and;
+int g_ps2EarlyReject = 1;   // !earlyrej 0: clip tests after the UVs again
+#endif
+
 void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo *render,
                         PortalLightMap *lt, int voff, void *clip)
 {
@@ -889,6 +895,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
    scale_info info;
    bool motion, post_clip_uv, zsky = FALSE;
    bool star_sky;
+   bool early_accept = FALSE, portal_ok = FALSE;
 
    PS2_ZONE_BEGIN(zd);
    n = poly->num_vertices;
@@ -912,6 +919,34 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
 
    motion = poly->motion_index && portal_cell_motion[poly->motion_index].in_motion;
    post_clip_uv = (hw.tex == NULL)||portal_clip_num||motion;
+#ifdef DARK_PLATFORM_PS2
+   // ~1/3 of the polygons that reach this point are rejected by the view
+   // cone or the portal clip, after their UVs were computed.  Test first:
+   // the cell's points already carry their view-cone clip codes, and a
+   // polygon with all points in front has valid screen coordinates for
+   // the portal test.  The tests are the same ones as below, so the
+   // result is unchanged.  !earlyrej 0 = old order.
+   early_accept = portal_ok = FALSE;
+   if (g_ps2EarlyReject && !post_clip_uv) {
+      for (i=0; i < n; ++i)
+         vlist[i] = &cur_ph[r_vertex_list[voff + i]];
+      if (r3_get_clipmode() == R3_NO_CLIP || !r3_code_polygon_fast(n, vlist))
+         early_accept = TRUE;
+      else if (r3_ccodes_and) {
+         PS2_ZONE_LAP(zd, "dr:earlyr3");   // TEMP
+         END_PROF;
+         return;
+      }
+      if (early_accept && portal_clip_poly) {
+         if (portclip_clip_polygon(n, vlist, NULL, clip) == 0) {
+            PS2_ZONE_LAP(zd, "dr:earlyport");   // TEMP
+            END_PROF;
+            return;
+         }
+         portal_ok = TRUE;
+      }
+   }
+#endif
    if (!post_clip_uv)
    {
       mxs_real uv;
@@ -1035,6 +1070,11 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
    }
 
    PS2_ZONE_LAP(zd, "dr:uv");
+#ifdef DARK_PLATFORM_PS2
+   if (early_accept)
+      final = vlist;   // all points inside: r3_clip_polygon returns vlist
+   else
+#endif
    n = r3_clip_polygon(n, vlist, &final);
    PS2_ZONE_LAP(zd, "dr:r3clip");   // TEMP
    if (final != vlist) PS2_ZONE_COUNT("dr:r3clipped", 1);   // TEMP
@@ -1043,7 +1083,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
    STAT(++stat_num_poly_considered;)
 
    // check for trivial reject against the portal
-   if (portal_clip_poly &&
+   if (portal_clip_poly && !portal_ok &&
        (portclip_clip_polygon(n, final, NULL, clip) == 0))
       { END_PROF; return; }
 

@@ -55,6 +55,15 @@
 ; Constant qw 2: (1, 0.5, 255.5, 2^-30).
 ; More registers: VF07 specular, VF08 fog, VF12 rebase offset, VF16 batch
 ; floats, VF17 constants, VI14 vertices left in the group, VI15 group size.
+;
+; Fans (PS2Vu1Lgd3d_Fans): raw vertices of several triangle fans with the
+; same passes (world polygons, gs_backend.c vu_fan_*). Layout as for the raw
+; entry; the pass tags are templates (EOP 0, NLOOP set here) and the
+; (group) qword holds an end tag (PACKED, NLOOP 1, EOP 1, one NOP register).
+; The first vertex of each fan carries the fan's vertex count in qw 3 y
+; (int). Per fan and pass the program writes the tag with NLOOP = count,
+; rebases from the fan's first vertex, and after the last pass writes the
+; end tag and a dummy qword. More registers: VF13 tag template, VF14 end tag.
 
 		.vu
 		.align 4
@@ -62,6 +71,7 @@
 		.global	PS2Vu1Lgd3d_CodeEnd
 		.global	PS2Vu1Lgd3d_Init
 		.global	PS2Vu1Lgd3d_Raw
+		.global	PS2Vu1Lgd3d_Fans
 PS2Vu1Lgd3d_CodeStart:
 		NOP						xtop		VI01
 		NOP						lq.xyzw		VF10,0(VI00)
@@ -290,6 +300,170 @@ rkeep2:
 		NOP						ibne		VI09,VI00,rloop2
 		NOP						NOP
 rkick:
+		NOP						xgkick		VI05
+		NOP[E]						NOP
+		NOP						NOP
+PS2Vu1Lgd3d_Fans:
+		NOP						xtop		VI01
+		NOP						lq.xyzw		VF10,0(VI00)
+		NOP						lq.xyzw		VF11,1(VI00)
+		NOP						lq.xyzw		VF17,2(VI00)
+		NOP						ilw.x		VI10,0(VI01)
+		NOP						ilw.y		VI11,0(VI01)
+		NOP						ilw.z		VI12,0(VI01)
+		NOP						ilw.w		VI13,0(VI01)
+		NOP						iaddiu		VI06,VI00,1122
+		NOP						isub		VI05,VI06,VI05
+		NOP						iaddiu		VI04,VI05,0
+		NOP						iaddiu		VI02,VI01,1
+		NOP						iadd		VI08,VI01,VI10
+		NOP						iadd		VI08,VI08,VI13
+		NOP						iaddiu		VI08,VI08,5
+		NOP						lq.xyzw		VF16,-2(VI08)
+		NOP						iaddiu		VI03,VI10,0
+		NOP						NOP
+		NOP						ibeq		VI03,VI00,fcopy1done
+		NOP						NOP
+fcopy1:
+		NOP						lq.xyzw		VF01,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddi		VI03,VI03,-1
+		NOP						sq.xyzw		VF01,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						ibne		VI03,VI00,fcopy1
+		NOP						NOP
+fcopy1done:
+		NOP						lq.xyzw		VF13,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddiu		VI07,VI08,0
+		NOP						iaddiu		VI09,VI12,0
+		NOP						iaddiu		VI14,VI00,0
+		NOP						ibeq		VI09,VI00,fpass2
+		NOP						NOP
+floop1:
+		NOP						lq.xyzw		VF02,0(VI07)
+		NOP						lq.xyzw		VF03,1(VI07)
+		NOP						lq.xyzw		VF04,2(VI07)
+		NOP						lq.xyzw		VF07,3(VI07)
+		NOP						ibne		VI14,VI00,fkeep1
+		NOP						NOP
+		NOP						ilw.y		VI15,3(VI07)
+		ftoi0.xy	VF12,VF03				NOP
+		itof0.xy	VF12,VF12				NOP
+		mulz.xy		VF12,VF12,VF16z			NOP
+		NOP						sq.xyzw		VF13,0(VI04)
+		NOP						isw.x		VI15,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						iaddiu		VI14,VI15,0
+fkeep1:
+		maxw.w		VF02,VF02,VF17w			NOP
+		sub.xy		VF03,VF03,VF12			NOP
+		NOP						div		Q,VF00w,VF02w
+		mulw.xy		VF05,VF03,VF02w			NOP
+		addw.z		VF05,VF00,VF02w			NOP
+		NOP						waitq
+		mulq.x		VF08,VF16,Q			NOP
+		sub.x		VF08,VF17,VF08			NOP
+		maxx.x		VF08,VF08,VF00x			NOP
+		minix.x		VF08,VF08,VF17x			NOP
+		mulx.x		VF08,VF08,VF07x			NOP
+		addy.x		VF08,VF08,VF17y			NOP
+		miniz.x		VF08,VF08,VF17z			NOP
+		muly.x		VF08,VF08,VF16y			NOP
+		addx.w		VF02,VF11,VF08x			NOP
+		maxx.z		VF02,VF02,VF00x			NOP
+		miniw.z		VF02,VF02,VF00w			NOP
+		mul.xyzw	VF06,VF02,VF10			NOP
+		add.xyzw	VF06,VF06,VF11			NOP
+		ftoi4.xyzw	VF06,VF06			NOP
+		NOP						sq.xyzw		VF05,0(VI04)
+		NOP						sq.xyzw		VF04,1(VI04)
+		NOP						sq.xyzw		VF06,2(VI04)
+		NOP						iaddi		VI14,VI14,-1
+		NOP						iaddiu		VI07,VI07,4
+		NOP						iaddiu		VI04,VI04,3
+		NOP						iaddi		VI09,VI09,-1
+		NOP						NOP
+		NOP						ibne		VI09,VI00,floop1
+		NOP						NOP
+fpass2:
+		NOP						iaddi		VI11,VI11,-1
+		NOP						NOP
+		NOP						ibeq		VI11,VI00,fend
+		NOP						NOP
+		NOP						iaddiu		VI03,VI13,0
+		NOP						NOP
+		NOP						ibeq		VI03,VI00,fcopy2done
+		NOP						NOP
+fcopy2:
+		NOP						lq.xyzw		VF01,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddi		VI03,VI03,-1
+		NOP						sq.xyzw		VF01,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						ibne		VI03,VI00,fcopy2
+		NOP						NOP
+fcopy2done:
+		NOP						lq.xyzw		VF13,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddiu		VI07,VI08,0
+		NOP						iaddiu		VI09,VI12,0
+		NOP						iaddiu		VI14,VI00,0
+		NOP						ibeq		VI09,VI00,fend
+		NOP						NOP
+floop2:
+		NOP						lq.xyzw		VF02,0(VI07)
+		NOP						lq.xyzw		VF03,1(VI07)
+		NOP						lq.xyzw		VF04,2(VI07)
+		NOP						lq.xyzw		VF07,3(VI07)
+		NOP						mr32.xyzw	VF03,VF03
+		NOP						mr32.xyzw	VF03,VF03
+		NOP						ibne		VI14,VI00,fkeep2
+		NOP						NOP
+		NOP						ilw.y		VI15,3(VI07)
+		ftoi0.xy	VF12,VF03				NOP
+		itof0.xy	VF12,VF12				NOP
+		mulw.xy		VF12,VF12,VF16w			NOP
+		NOP						sq.xyzw		VF13,0(VI04)
+		NOP						isw.x		VI15,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						iaddiu		VI14,VI15,0
+fkeep2:
+		maxw.w		VF02,VF02,VF17w			NOP
+		sub.xy		VF03,VF03,VF12			NOP
+		NOP						div		Q,VF00w,VF02w
+		mulw.xy		VF05,VF03,VF02w			NOP
+		addw.z		VF05,VF00,VF02w			NOP
+		NOP						waitq
+		mulq.x		VF08,VF16,Q			NOP
+		sub.x		VF08,VF17,VF08			NOP
+		maxx.x		VF08,VF08,VF00x			NOP
+		minix.x		VF08,VF08,VF17x			NOP
+		mulx.x		VF08,VF08,VF07x			NOP
+		addy.x		VF08,VF08,VF17y			NOP
+		miniz.x		VF08,VF08,VF17z			NOP
+		muly.x		VF08,VF08,VF16y			NOP
+		addx.w		VF02,VF11,VF08x			NOP
+		maxx.z		VF02,VF02,VF00x			NOP
+		miniw.z		VF02,VF02,VF00w			NOP
+		mul.xyzw	VF06,VF02,VF10			NOP
+		add.xyzw	VF06,VF06,VF11			NOP
+		ftoi4.xyzw	VF06,VF06			NOP
+		NOP						sq.xyzw		VF05,0(VI04)
+		NOP						sq.xyzw		VF04,1(VI04)
+		NOP						sq.xyzw		VF06,2(VI04)
+		NOP						iaddi		VI14,VI14,-1
+		NOP						iaddiu		VI07,VI07,4
+		NOP						iaddiu		VI04,VI04,3
+		NOP						iaddi		VI09,VI09,-1
+		NOP						NOP
+		NOP						ibne		VI09,VI00,floop2
+		NOP						NOP
+fend:
+		NOP						lq.xyzw		VF14,-1(VI08)
+		NOP						NOP
+		NOP						sq.xyzw		VF14,0(VI04)
+		NOP						sq.xyzw		VF00,1(VI04)
 		NOP						xgkick		VI05
 		NOP[E]						NOP
 		NOP						NOP

@@ -93,10 +93,16 @@ IBoolProperty* RefProp = NULL;
 // misses).  Small direct-mapped caches; any listener message of either
 // property, any object system message and every new frame invalidate all
 // entries.  `!propcache 0` = always ask the property.
+// The properties change only through Set/Unset/Load/rebuild, all of which
+// reach the listeners, so the entries also stay valid across frames
+// (~1500 misses per second came from the per-frame flush alone).
+// `!propframe 1` flushes them every frame again.
 #include <ps2zone.h>
 extern "C" unsigned Ps2GsBatch(void);
 extern "C" int g_ps2PropCache;
 int g_ps2PropCache = 1;
+extern "C" int g_ps2PropFrame;
+int g_ps2PropFrame = 0;
 static unsigned g_rpGen = 1, g_rpBatch;
 struct sRpEntry { ObjID obj; unsigned gen; int val; };
 static sRpEntry g_refCache[256], g_typeCache[256];
@@ -104,8 +110,10 @@ extern IIntProperty* RenderTypeProp;
 
 static inline unsigned rp_gen(void)
 {
-   unsigned b = Ps2GsBatch();
-   if (b != g_rpBatch) { g_rpBatch = b; ++g_rpGen; }
+   if (g_ps2PropFrame) {
+      unsigned b = Ps2GsBatch();
+      if (b != g_rpBatch) { g_rpBatch = b; ++g_rpGen; }
+   }
    return g_rpGen;
 }
 

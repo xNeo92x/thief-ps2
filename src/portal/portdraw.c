@@ -9,6 +9,7 @@
 //
 //  dynamic portal/cell-based renderer
 
+#include <ps2zone.h>   // TEMP
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1138,6 +1139,7 @@ void draw_region_lgd3d(int cell)
    r_vertex_list = r->vertex_list;
 
    r_clip = CLIP_DATA(r);
+   PS2_ZONE_BEGIN(zr);   // TEMP
 
    if (!n && !(r->flags & CELL_OBSCURED)) goto skip_poly_draw1;
 
@@ -1184,8 +1186,13 @@ void draw_region_lgd3d(int cell)
       { // we're doing single pass, multi-texturing!
          while (n--)
          {
-            if (check_surface_visible(r, poly, voff))
+            PS2_ZONE_BEGIN(zv);   // TEMP
+            if (check_surface_visible(r, poly, voff)) {
+               PS2_ZONE_LAP(zv, "pd:vis");
                draw_surface_multitexture(poly, render, light, voff, CLIP_DATA(r));
+               PS2_ZONE_END(zv, "pd:surf");
+            } else
+               PS2_ZONE_END(zv, "pd:visno");
 
             voff += poly->num_vertices;
             ++poly;
@@ -1289,11 +1296,14 @@ skip_poly_draw1:
    }
 #endif // ~SHIP
 
+   PS2_ZONE_LAP(zr, "pd:polys");   // TEMP
    if (OBJECTS(r) >= 0)
       draw_many_objects();
+   PS2_ZONE_LAP(zr, "pd:objects");   // TEMP
 
    if (r->flags & 128)
       portal_sfx_callback(cell);
+   PS2_ZONE_END(zr, "pd:sfx");   // TEMP
 
    END_PROF;
 }
