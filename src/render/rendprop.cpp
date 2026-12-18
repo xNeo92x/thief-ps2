@@ -87,9 +87,61 @@ public:
 
 IBoolProperty* RefProp = NULL;
 
+#ifdef DARK_PLATFORM_PS2
+// PS2: ObjHasRefs and ObjRenderType are asked for every object several
+// times per frame, and a property lookup costs ~3-15 us on the EE (cache
+// misses).  Small direct-mapped caches; any listener message of either
+// property, any object system message and every new frame invalidate all
+// entries.  `!propcache 0` = always ask the property.
+#include <ps2zone.h>
+extern "C" unsigned Ps2GsBatch(void);
+extern "C" int g_ps2PropCache;
+int g_ps2PropCache = 1;
+static unsigned g_rpGen = 1, g_rpBatch;
+struct sRpEntry { ObjID obj; unsigned gen; int val; };
+static sRpEntry g_refCache[256], g_typeCache[256];
+extern IIntProperty* RenderTypeProp;
+
+static inline unsigned rp_gen(void)
+{
+   unsigned b = Ps2GsBatch();
+   if (b != g_rpBatch) { g_rpBatch = b; ++g_rpGen; }
+   return g_rpGen;
+}
+
+static void LGAPI rp_prop_listener(sPropertyListenMsg *, PropListenerData) { ++g_rpGen; }
+static void rp_obj_listener(ObjID, eObjNotifyMsg, void *) { ++g_rpGen; }
+static sObjListenerDesc rp_obj_desc = { rp_obj_listener, NULL };
+
+static void rp_listen(void)
+{
+   const PropertyListenMsgSet all = kListenPropModify | kListenPropSet | kListenPropUnset
+      | kListenPropLoad | kListenPropRebuildConcrete | kListenPropRebuildConcreteRelevant;
+   RefProp->Listen(all, rp_prop_listener, NULL);
+   RenderTypeProp->Listen(all, rp_prop_listener, NULL);
+   AutoAppIPtr_(ObjectSystem, pObjSys);
+   pObjSys->Listen(&rp_obj_desc);
+}
+#endif
+
 BOOL ObjHasRefs(ObjID obj)
 {
    Assert_(RefProp);
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2PropCache) {
+      unsigned gen = rp_gen();
+      sRpEntry *e = &g_refCache[obj & 255];
+      if (e->gen == gen && e->obj == obj) {
+         PS2_ZONE_COUNT("rp:refhit", 1);   // TEMP
+         return e->val;
+      }
+      BOOL r = TRUE;
+      RefProp->Get(obj, &r);
+      e->obj = obj; e->gen = gen; e->val = r;
+      PS2_ZONE_COUNT("rp:refmiss", 1);   // TEMP
+      return r;
+   }
+#endif
    BOOL result = TRUE;
    RefProp->Get(obj,&result);
    return result;
@@ -98,6 +150,9 @@ BOOL ObjHasRefs(ObjID obj)
 void ObjSetHasRefs(ObjID obj,BOOL hasrefs)
 {
    Assert_(RefProp);
+#ifdef DARK_PLATFORM_PS2
+   ++g_rpGen;
+#endif
    RefProp->Set(obj,hasrefs);
 }
 
@@ -234,6 +289,21 @@ IIntProperty* RenderTypeProp = NULL;
 eRenderType ObjRenderType(ObjID obj)
 {
    Assert_(RenderTypeProp);
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2PropCache) {
+      unsigned gen = rp_gen();
+      sRpEntry *e = &g_typeCache[obj & 255];
+      if (e->gen == gen && e->obj == obj) {
+         PS2_ZONE_COUNT("rp:typehit", 1);   // TEMP
+         return (eRenderType)e->val;
+      }
+      eRenderType r = kRenderNormally;
+      RenderTypeProp->Get(obj, &r);
+      e->obj = obj; e->gen = gen; e->val = r;
+      PS2_ZONE_COUNT("rp:typemiss", 1);   // TEMP
+      return r;
+   }
+#endif
    eRenderType result = kRenderNormally;
    RenderTypeProp->Get(obj,&result);
    return result;
@@ -242,6 +312,9 @@ eRenderType ObjRenderType(ObjID obj)
 void ObjSetRenderType(ObjID obj,eRenderType type)
 {
    Assert_(RenderTypeProp);
+#ifdef DARK_PLATFORM_PS2
+   ++g_rpGen;
+#endif
    RenderTypeProp->Set(obj,type);
 }
 
@@ -578,6 +651,9 @@ void RenderPropsInit(void)
 {
    RefProp = new cRefProp(&refPropDesc);
    RendTypePropInit();
+#ifdef DARK_PLATFORM_PS2
+   rp_listen();
+#endif
    JointPosPropInit();
    AlphaRenderPropInit();
    SelfIllumPropInit();

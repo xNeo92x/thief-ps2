@@ -31,7 +31,9 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 # slower).  -fsingle-precision-constant stops literals like 0.5 promoting
 # float expressions to double; -Wdouble-promotion flags the rest.
 # -G0: the engine's globals exceed the 64 KB $gp small-data window.
-set(_ps2_flags "-D_EE -DDARK_PLATFORM_PS2 -D_GNU_SOURCE -G0 -O2 -fsingle-precision-constant -Wdouble-promotion -ffunction-sections -fdata-sections")
+# -fno-math-errno: sqrtf becomes the FPU's sqrt.s instead of newlib's
+# bit-by-bit software loop (the engine never reads errno after math calls).
+set(_ps2_flags "-D_EE -DDARK_PLATFORM_PS2 -D_GNU_SOURCE -G0 -O2 -fsingle-precision-constant -fno-math-errno -Wdouble-promotion -ffunction-sections -fdata-sections")
 set(CMAKE_C_FLAGS_INIT   "${_ps2_flags}")
 # The engine uses C++ exceptions (dbmod, lgd3d legacy paths), so keep them.
 set(CMAKE_CXX_FLAGS_INIT "${_ps2_flags}")

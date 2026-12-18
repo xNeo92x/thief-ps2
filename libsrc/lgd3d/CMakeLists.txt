@@ -25,6 +25,9 @@ if(DARK_PLATFORM_PS2)
   # Hot path (canvas conversion, GIF packets): -O2 over the size-optimized
   # Release default (menus ran at 35 fps with -Os, 58 with -O2/-O3).
   set_source_files_properties(ps2/gs_backend.c PROPERTIES COMPILE_OPTIONS -O2)
+  # Per-vertex polygon conversion: at -Os PackColor/get_vertex_alpha stay
+  # calls (~290 cycles per model vertex measured).
+  set_source_files_properties(legacy_primitives.c PROPERTIES COMPILE_OPTIONS -O2)
   return()
 endif()
 

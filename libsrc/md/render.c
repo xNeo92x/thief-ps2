@@ -34,6 +34,20 @@ mxs_vector *mdd_vhot_tab = def_vhot_tab;
 // use only if you are sneaky
 #include <ps2zone.h>
 
+#ifdef DARK_PLATFORM_PS2
+// Model polygons that need no clipping go straight into lgd3d's polygon
+// buffer (lgd3d_ps2_md_poly) instead of through r3_draw_poly.  `!mddirect 0`
+// = always the r3 path.
+int g_ps2MdDirect = 1;
+extern int g_r3Ps2Lgd3d;   // r3d/primfunc.c
+extern int lgd3d_ps2_md_poly(int n, r3s_point **ppl, grs_bitmap *bm,
+                             const float *uv, const float *lit, int rgb);
+extern void lgd3d_ps2_md_begin(void);
+extern void r3_ps2_force_setup(void);
+static int g_mdDirectUsed;
+#define MD_DIRECT_MAX 16
+#endif
+
 void md_reset_tables()
 {
    mdd_vcolor_tab = def_vcolor_tab;
@@ -752,6 +766,63 @@ void md_render_pgon(mds_pgon *p)
    // ie, no lighting, or a particular prim type
    type = (p->type&mdd_type_and)|mdd_type_or;
 
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2MdDirect && g_r3Ps2Lgd3d && p->num <= MD_DIRECT_MAX &&
+       (mdd_tmap_mode == R3_PL_TEXTURE || mdd_tmap_mode == R3_PL_TEXTURE_LINEAR)) {
+      const ulong prim = type&MD_PGON_PRIM_MASK;
+      int blended = 0;
+      if (mdd.use_alpha) {   // translucent material: r3 path (sets blend)
+         int num_verts = p->num * (prim==MD_PGON_PRIM_TMAP ? 3 : 2);
+         mds_pgon_aux *a = (mds_pgon_aux *)(&p->verts[num_verts]);
+         blended = a->mat < mdd.model->mats && md_amat(mdd.model,a->mat)->trans > 0;
+      }
+      if (!blended && (prim == MD_PGON_PRIM_TMAP || prim == MD_PGON_PRIM_SOLID)) {
+         ulong codes = 0;
+         for (i=0;i<p->num;++i)
+            codes |= vlist[i]->ccodes;
+         if (!codes) {
+            float uv[2*MD_DIRECT_MAX], lit[3*MD_DIRECT_MAX];
+            const float *lp = NULL;
+            grs_bitmap *bm = NULL;
+            if (type&MD_PGON_LIGHT_ON) {
+               if (mdd_rgb_lighting) {
+                  for (i=0,j=p->num;i<p->num;++i,++j) {
+                     const float *l = &mdd.buff_lights[p->verts[j] * 3];
+                     lit[3*i] = l[0]; lit[3*i+1] = l[1]; lit[3*i+2] = l[2];
+                  }
+               } else {
+                  for (i=0,j=p->num;i<p->num;++i,++j)
+                     lit[i] = mdd.buff_lights[p->verts[j]];
+               }
+               lp = lit;
+            }
+            if (prim == MD_PGON_PRIM_SOLID) {
+               if ((type&MD_PGON_COLOR_MASK) == MD_PGON_COLOR_PAL)
+                  r3_set_color(p->data);
+               else if ((type&MD_PGON_COLOR_MASK) == MD_PGON_COLOR_VCOL)
+                  r3_set_color(mdd_vcolor_tab[p->data]);
+            } else {
+               for (i=0,j=2*p->num;i<p->num;++j,++i) {
+                  uv[2*i] = mdd.uvs[p->verts[j]].u;
+                  uv[2*i+1] = mdd.uvs[p->verts[j]].v;
+               }
+               bm = mdd_vtext_tab[p->data];
+            }
+            PS2_ZONE_LAP(zp, "md:directprep");
+            if (lgd3d_ps2_md_poly(p->num, vlist, bm, uv, lp,
+                                  (type&MD_PGON_LIGHT_ON) && mdd_rgb_lighting)) {
+               // lgd3d's texture may differ from r3's now: a later polygon
+               // that takes the r3 path must run r3's setup again
+               g_mdDirectUsed = 1;
+               r3_ps2_force_setup();
+               PS2_ZONE_END(zp, "md:direct");
+               return;
+            }
+         }
+      }
+   }
+#endif
+
    // lighting on
    if (type&MD_PGON_LIGHT_ON) {
       // Set lighting values
@@ -800,6 +871,7 @@ void md_render_pgon(mds_pgon *p)
          break;
       }
    }
+
 
    switch(type&MD_PGON_PRIM_MASK) {
       case MD_PGON_PRIM_SOLID:
@@ -993,6 +1065,10 @@ void md_render_only(mds_model *m,mds_parm pm[])
       mdd_light_obj_cback(MD_OBJ_PUSH);
 
    r3_start_block();
+#ifdef DARK_PLATFORM_PS2
+   lgd3d_ps2_md_begin();
+   g_mdDirectUsed = 0;
+#endif
    
    // render first node of first object
    if (render_b2f) 
@@ -1001,6 +1077,10 @@ void md_render_only(mds_model *m,mds_parm pm[])
       render_node_f2b((uchar *)mdd.nodes);
 
    r3_end_block();
+#ifdef DARK_PLATFORM_PS2
+   if (g_mdDirectUsed)
+      r3_ps2_force_setup();
+#endif
 
    // Reset the polygon callback, so
    // we don't use it again

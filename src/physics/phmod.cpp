@@ -11,6 +11,7 @@
 
 //#define PROFILE_ON
 
+#include <ps2zone.h>   // TEMP
 #include <lg.h>
 #include <config.h>
 #include <allocapi.h>
@@ -918,8 +919,9 @@ void cPhysModel::Write(PhysReadWrite func) const
 
 ///////////////////////////////////////
 
-void cPhysModel::SetLocationVec(tPhysSubModId subModId, const mxs_vector & locVec)
+void cPhysModel::SetLocationVec(tPhysSubModId subModId, const mxs_vector & locVec_)
 {
+   const mxs_vector locVec = PhysLoadVecU(locVec_);   // may be unaligned
    Assert_(!_isnan(locVec.x) && !_isnan(locVec.y) && !_isnan(locVec.z));
    AssertSubModIdInRange(subModId);
    m_pPosition[subModId].m_position.loc.vec = locVec;
@@ -1827,32 +1829,32 @@ DECLARE_TIMER(UM_UpdateRefs, Average);
 
 void cPhysModel::UpdateModel(mxs_real dt)
 {
-
+   PS2_ZONE_BEGIN(zu);   // TEMP
    TIMER_Start(UM_UpdateTarget);
    UpdateTargetLocation(dt);
-   TIMER_MarkStop(UM_UpdateTarget);
+   TIMER_MarkStop(UM_UpdateTarget); PS2_ZONE_LAP(zu, "um:UpdateTarget");
 
    TIMER_Start(UM_UpdateRope);
    UpdateRopeClimbing(dt);
-   TIMER_MarkStop(UM_UpdateRope);
+   TIMER_MarkStop(UM_UpdateRope); PS2_ZONE_LAP(zu, "um:UpdateRope");
 
    TIMER_Start(UM_UpdateEnd);
    UpdateEndLocation(dt);
-   TIMER_MarkStop(UM_UpdateEnd);
+   TIMER_MarkStop(UM_UpdateEnd); PS2_ZONE_LAP(zu, "um:UpdateEnd");
 
    for (int i=0; i<NumSubModels(); i++)
    {
       TIMER_Start(UM_UpdateTargetSub);
       UpdateTargetLocation(i, dt);
-      TIMER_MarkStop(UM_UpdateTargetSub);
+      TIMER_MarkStop(UM_UpdateTargetSub); PS2_ZONE_LAP(zu, "um:UpdateTargetSub");
 
       TIMER_Start(UM_UpdateSpringSub);
       UpdateSpringMechanics(i, dt);
-      TIMER_MarkStop(UM_UpdateSpringSub);
+      TIMER_MarkStop(UM_UpdateSpringSub); PS2_ZONE_LAP(zu, "um:UpdateSpringSub");
 
       TIMER_Start(UM_UpdateEndSub);
       UpdateEndLocation(i, dt);
-      TIMER_MarkStop(UM_UpdateEndSub);
+      TIMER_MarkStop(UM_UpdateEndSub); PS2_ZONE_LAP(zu, "um:UpdateEndSub");
    }
 
    TIMER_Start(UM_UpdateRefs);
@@ -1861,13 +1863,13 @@ void cPhysModel::UpdateModel(mxs_real dt)
       SetUpdateRefs(FALSE);
       PhysUpdateRefs(this);
    }
-   TIMER_MarkStop(UM_UpdateRefs);
+   TIMER_MarkStop(UM_UpdateRefs); PS2_ZONE_LAP(zu, "um:UpdateRefs");
 
    TIMER_Start(UM_PreventFall);
    // If we're trying to prevent the player from falling, do it again
    if (IsPlayer())
       PreventPlayerFall();
-   TIMER_MarkStop(UM_PreventFall);
+   TIMER_MarkStop(UM_PreventFall); PS2_ZONE_LAP(zu, "um:PreventFall");
 
    if (NumAttachments() > 0)
    {
@@ -2457,8 +2459,8 @@ void cPhysModel::UpdateMedium()
 
       for (int i=0; i<3; i++)
       {
-         MakeHintedLocationFromVector(&new_loc,
-                                      &GetEndLocationVec(submod_media_trans[i]),
+         const mxs_vector end_vec = PhysLoadVecU(GetEndLocationVec(submod_media_trans[i]));
+         MakeHintedLocationFromVector(&new_loc, &end_vec,
                                       &GetLocation(submod_media_trans[i]));
 
          // @HACK: offset the player eyes by eye amount

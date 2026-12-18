@@ -55,7 +55,11 @@ static void watchdog(void *arg)
       b = Ps2GsBatch();
       ++ticks;
       if (b != lastBatch) { lastBatch = b; stalled = 0; continue; }
-      if (++stalled > 2 && stalled < 8) {
+      // Loads stall for up to ~7 s; reporting then printed (stdout RPC,
+      // mallinfo) while the game thread was inside file I/O, and twice the
+      // mission load hung or crashed in the SIF RPC end handler right after
+      // the first report.  Report only stalls longer than any load.
+      if (++stalled >= 10 && stalled < 15) {
          ee_thread_status_t st;
          uint32_t ua, pc, c;
          struct mallinfo mi = mallinfo();
@@ -69,7 +73,7 @@ static void watchdog(void *arg)
                 (unsigned)*(volatile uint32_t *)0x1000A020, (unsigned)(ua - lastUa),
                 Ps2StackUsed(), mi.uordblks, sbrk(0));
          lastUa = ua;
-         if (stalled == 3) Ps2UnalignedDump();
+         if (stalled == 10) Ps2UnalignedDump();
          Ps2FnRingDump();
       }
    }
@@ -121,7 +125,7 @@ void Ps2FnRingDump(void)
 }
 
 // TEMP: time per loop client (libsrc/darkloop/loopdisp.cpp), in EE cycles.
-#define ZONES 256
+#define ZONES 512   // was full at 256 (new zones were silently dropped)
 static struct { const char *key, *name; uint32_t cycles, calls; } g_zones[ZONES];
 
 void Ps2ZoneAddN(const char *name, uint32_t cycles, uint32_t calls)

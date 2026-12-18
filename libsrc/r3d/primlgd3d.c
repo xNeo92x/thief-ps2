@@ -76,10 +76,19 @@ static int lgd3d_line(r3s_phandle p0, r3s_phandle p1)
 extern texture_manager *r3d_tmgr;
 void r3_use_lgd3d(void)
 {
+   extern int g_r3Ps2Lgd3d;
    r3_setup_prim_funcs(poly_lgd3d_setup_funcs, lgd3d_convert,
       lgd3d_line, lgd3d_draw_point);
    r3_set_prim();
+   g_r3Ps2Lgd3d = 1;
 
    // this is a really gruesome hack
    r3d_tmgr = g_tmgr;
+}
+
+// PS2: md/render.c changed lgd3d's texture behind r3's back; the next r3
+// polygon must run its setup (texture, lgd3d draw function) again.
+void r3_ps2_force_setup(void)
+{
+   r3d_do_setup = TRUE;
 }

@@ -1,8 +1,10 @@
+#include <ps2zone.h>   // TEMP
 #include <stdio.h>
 #include <fcntl.h>
 #include <platform_io.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <ctype.h>
 
 #include <lg.h>
@@ -74,6 +76,35 @@ typedef struct _config_elem
 
 //bool (*config_writables)(char* var);
 Hashtable config_table;
+
+// Lookup cache.  Game code asks config_is_defined("ContactSpew") and the
+// like in physics, motion and AI paths every frame (~1300 lookups/s in the
+// mission, ~5 us each on the EE: name copy, caseless hash, compare).  Keyed
+// by the name pointer (string literals), checked by a string compare, and
+// dropped whenever the table changes (g_cfgGen).
+#define CFG_CACHE 64
+static struct { const char *name; unsigned gen; config_elem *r; char copy[VARNAME_LEN+1]; } g_cfgCache[CFG_CACHE];
+static unsigned g_cfgGen = 1;
+int g_ps2CfgCache = 1;   // !cfgcache 0 looks every name up
+
+static config_elem *config_lookup(const char *varname)
+{
+   config_elem e;
+   config_elem *r = NULL;
+   unsigned h = ((unsigned)(uintptr_t)varname >> 2) & (CFG_CACHE - 1);
+   if (g_ps2CfgCache && g_cfgCache[h].name == varname && g_cfgCache[h].gen == g_cfgGen &&
+       !strcmp(g_cfgCache[h].copy, varname))
+      return g_cfgCache[h].r;
+   strncpy(e.var,varname,VARNAME_LEN+1);
+   hash_lookup(&config_table,&e,(void **)&r);
+   if (strlen(varname) <= VARNAME_LEN) {
+      g_cfgCache[h].name = varname;
+      g_cfgCache[h].gen = g_cfgGen;
+      g_cfgCache[h].r = r;
+      strcpy(g_cfgCache[h].copy, varname);
+   }
+   return r;
+}
 static int config_enabled = 0;
 static char equals_and_colon[] = "=:";                // yep, that's an equals and a colon all right
 static char *assign_str = equals_and_colon;
@@ -146,6 +177,7 @@ errtype config_set_raw_value(const char* var, char* val, uint priority)
       e.val[sizeof(e.val)-1] = '\0';
       e.priority = priority;
       e.origin = NULL;
+      ++g_cfgGen;
       return hash_set(&config_table,&e);
    }
    else
@@ -214,6 +246,7 @@ errtype config_init(void)
 {
    errtype err;
    if (config_enabled++ > 0) return ERR_NOEFFECT;
+   ++g_cfgGen;
    err = hash_init(&config_table,sizeof(config_elem),INITIAL_TBLSIZE,config_hashfunc,config_equfunc);
    if (err != OK) return err;
 //   config_writables = writeable;
@@ -297,6 +330,7 @@ errtype config_set_from_file(const char* var, char* val, uint priority, filename
       e.priority = priority;
       e.origin = rec;
       ref_filename_rec(rec);
+      ++g_cfgGen;
       return hash_set(&config_table,&e);
    }
    else
@@ -519,6 +553,7 @@ errtype config_write_file(const char* in,writefunc writable)
    iter.fn = input;
    hash_iter(&config_table,(HashIterFunc)config_write_iter,&iter);
    close(ofd);
+   ++g_cfgGen;
    hash_destroy(&config_table);
    hash_copy(&config_table,&seen_vars);
    hash_destroy(&seen_vars);
@@ -599,8 +634,9 @@ bool config_get_value(const char* varname, int type, void* fillvec, int* cnt)
    char* s;
    int max = (*cnt > 0) ? *cnt : -1;
    *cnt = 0;
-   strncpy(e.var,varname,VARNAME_LEN+1);
-   hash_lookup(&config_table,&e,(void **)&r);
+   PS2_ZONE_BEGIN(zv);   // TEMP
+   r = config_lookup(varname);
+   PS2_ZONE_END(zv, "cfg:getval");
    if (r == NULL) return FALSE;
    s = r->val;
    while(isspace(*s)) s++;
@@ -648,8 +684,9 @@ bool config_get_raw(const char* varname, char* buf, int bufsize)
 {
    config_elem e;
    config_elem *r;
-   strncpy(e.var,varname,VARNAME_LEN+1);
-   hash_lookup(&config_table,&e,(void **)&r);
+   PS2_ZONE_BEGIN(zc);   // TEMP
+   r = config_lookup(varname);
+   PS2_ZONE_END(zc, "cfg:getraw");
    if (r == NULL) return FALSE;
    strncpy(buf,r->val,bufsize);
    return TRUE;
@@ -764,6 +801,7 @@ errtype config_unset(const char* varname)
 //      free(r->val);
    if (r->origin != NULL)
       free_filename_rec(r->origin);
+   ++g_cfgGen;
    return hash_delete(&config_table,&e);
 }
 
@@ -783,6 +821,7 @@ errtype config_shutdown(void)
 {
    if (--config_enabled > 0) return ERR_NOEFFECT;
    config_enabled = 0;
+   ++g_cfgGen;
    hash_iter(&config_table,config_shutdown_iter,NULL);
    return hash_destroy(&config_table);
 }

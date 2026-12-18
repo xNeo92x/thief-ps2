@@ -13,6 +13,10 @@ EXTERN void MotDmngeInit(int num_motions);
 EXTERN void MotDmngeClose();
 EXTERN void MotDmngeLock(int mot_num);
 EXTERN void MotDmngeUnlock(int mot_num);
+// The data of a locked motion (IRes_DataPeek, remembered while it stays
+// locked: a locked resource does not move).  NULL when not locked.
+EXTERN void *MotDmngeData(int mot_num);
+EXTERN int g_ps2MotDataCache;   // !motcache 0 peeks every time
 
 
 #endif

@@ -1712,6 +1712,10 @@ BOOL bRenderNewSky = FALSE;
 
 #include <ps2zone.h>
 
+#ifdef DARK_PLATFORM_PS2
+int g_ps2ObjHide = 1;   // !objhide 0 skips check_for_object_hiding
+#endif
+
 void portal_render_scene(Position *pos, float zoom)
 {  PROF
    Location *loc = &pos->loc;
@@ -1836,6 +1840,11 @@ void portal_render_scene(Position *pos, float zoom)
       // they are referenced by a visible portal cell, so queue them and let
       // the GPU perform the final clip/depth test.
 #else
+#ifdef DARK_PLATFORM_PS2
+      // !objhide 0: skip the screen-octagon test as the editor does and let
+      // the GS depth test hide objects behind terrain.
+      if (g_ps2ObjHide)
+#endif
       check_for_object_hiding();
 #endif
    }

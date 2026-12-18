@@ -1207,6 +1207,14 @@ void RenderBackendSetSampler(int level, int wrap, int smooth)
    if (level < 0 || level > 1) return;
    G.st.wrap[level] = wrap; G.st.smooth[level] = smooth;
 }
+
+// For lgd3d_set_texture_wrapping: TRUE when the sampler already has this
+// state (other callers set it directly, so lgd3d's own copy is not enough).
+int Ps2GsSamplerIs(int level, int wrap, int smooth)
+{
+   return level >= 0 && level <= 1 && G.st.wrap[level] == wrap &&
+          G.st.smooth[level] == smooth;
+}
 void RenderBackendSetFog(int enabled, uint32_t rgb)
 {
    G.st.fog = enabled;
@@ -1601,29 +1609,47 @@ int Ps2GsDrawLgd3d(const void *vertices, const unsigned short *indices, int coun
 int g_ps2WorldFan = 1;   // !fan 0 sends world polygons as triangle lists
 int g_ps2MtReuse = 1;    // !mtreuse 0 rebuilds both passes for every polygon
 
-// The last lightmap draw's passes. World polygons come in runs with the same
-// base texture and lightmap atlas page; while both stay resident in the same
-// queue batch, unchanged, and the render state is the same, their passes
-// (TEX0 with VRAM page and CLUT slot, TEST, ALPHA, ...) are identical.
-static struct {
+// Passes of recent lightmap draws. While a polygon's base texture and
+// lightmap atlas page stay resident in the same queue batch, unchanged, and
+// the render state is the same, its passes (TEX0 with VRAM page and CLUT
+// slot, TEST, ALPHA, ...) are identical to an earlier polygon's.  World
+// polygons alternate between a few base textures within a cell (one entry
+// missed on ~60% of them, ~97% of those for a different base texture), so
+// a few entries are kept.  Textures used in the current batch are never
+// evicted (make_resident), so an entry's VRAM pages stay valid in its batch.
+#define MTC_ENTRIES 8
+typedef struct {
    sGsTex *base, *lm;
    uint32_t batch;
    int fbp, fbw;
    sState st;
    sVuPass a, b;
    int valid;
-} g_mtc;
+} sMtc;
+static sMtc g_mtcs[MTC_ENTRIES];
+// The keys apart from the ~600-byte entries: the search touches one line.
+static struct { sGsTex *base, *lm; } g_mtcKey[MTC_ENTRIES];
+static int g_mtcNext;
 
-static int mt_cache_hit(sGsTex *base, sGsTex *lm)
+static int mt_cache_hit(const sMtc *e, sGsTex *base, sGsTex *lm)
 {
-   return g_mtc.valid && g_mtc.base == base && g_mtc.lm == lm && g_mtc.batch == G.batch &&
+   return e->valid && e->base == base && e->lm == lm && e->batch == G.batch &&
           base->lastBatch == G.batch && lm->lastBatch == G.batch &&
           base->vramPage >= 0 && lm->vramPage >= 0 && !base->dirty && !lm->dirty &&
           lm->lumaSlot >= 0 && G.clutOwner[lm->lumaSlot] == lm && !lm->lumaDirty &&
           (base->psm != GS_PSM_T8 ||
            (base->clutSlot >= 0 && G.clutOwner[base->clutSlot] == base && !base->clutDirty)) &&
-          g_mtc.fbp == G.fbp && g_mtc.fbw == G.fbw &&
-          !memcmp(&g_mtc.st, &G.st, sizeof(G.st));
+          e->fbp == G.fbp && e->fbw == G.fbw &&
+          !memcmp(&e->st, &G.st, sizeof(G.st));
+}
+
+static sMtc *mt_cache_find(sGsTex *base, sGsTex *lm)
+{
+   int i;
+   for (i = 0; i < MTC_ENTRIES; ++i)
+      if (g_mtcKey[i].base == base && g_mtcKey[i].lm == lm)
+         return mt_cache_hit(&g_mtcs[i], base, lm) ? &g_mtcs[i] : NULL;
+   return NULL;
 }
 
 int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int count,
@@ -1631,15 +1657,16 @@ int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int co
 {
    sGsTex *base = G.st.tex[0], *lm = G.st.tex[1];
    sVuPass a, b;
+   sMtc *hit;
    const uint8_t *vb = (const uint8_t *)vertices;
    uint32_t t0, t1;
    if (!V.on || !G.open || !vertices || count < 3 || !base || !lm) return 0;
    __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
    PS2_ZONE_BEGIN(zm);   // TEMP
    PS2_ZONE_COUNT("gs:mtverts", count);
-   if (g_ps2MtReuse && G.lightmapAlphaTrick && mt_cache_hit(base, lm)) {
+   if (g_ps2MtReuse && G.lightmapAlphaTrick && (hit = mt_cache_find(base, lm)) != NULL) {
       PS2_ZONE_LAP(zm, "gs:mthit");
-      vu_draw(vb, 40, indices, count, &g_mtc.a, &g_mtc.b, fogLinear, fogDist, fan);
+      vu_draw(vb, 40, indices, count, &hit->a, &hit->b, fogLinear, fogDist, fan);
       PS2_ZONE_LAP(zm, "gs:mtdraw");
    } else if (G.lightmapAlphaTrick && G.st.blend == kRenderBackendBlendOpaque &&
        ensure_luma(lm) && make_pair_resident(lm, 1, base, 0)) {
@@ -1649,9 +1676,18 @@ int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int co
       vu_pass(&a, 'A', lm, 1, TFX_DECAL, 1, 32, 1, 0, 0);
       vu_pass(&b, 'B', base, 0, TFX_MODULATE, 0, 24, 1, 1, G.st.fog);
       PS2_ZONE_LAP(zm, "gs:mtpass");
-      g_mtc.base = base; g_mtc.lm = lm; g_mtc.batch = G.batch;
-      g_mtc.fbp = G.fbp; g_mtc.fbw = G.fbw; g_mtc.st = G.st;
-      g_mtc.a = a; g_mtc.b = b; g_mtc.valid = 1;
+      {
+         // replace this pair's old entry, else the next one round robin
+         sMtc *e = NULL;
+         int i;
+         for (i = 0; i < MTC_ENTRIES && !e; ++i)
+            if (g_mtcKey[i].base == base && g_mtcKey[i].lm == lm) e = &g_mtcs[i];
+         if (!e) { e = &g_mtcs[g_mtcNext]; g_mtcNext = (g_mtcNext + 1) % MTC_ENTRIES; }
+         g_mtcKey[e - g_mtcs].base = base; g_mtcKey[e - g_mtcs].lm = lm;
+         e->base = base; e->lm = lm; e->batch = G.batch;
+         e->fbp = G.fbp; e->fbw = G.fbw; e->st = G.st;
+         e->a = a; e->b = b; e->valid = 1;
+      }
       vu_draw(vb, 40, indices, count, &a, &b, fogLinear, fogDist, fan);
       PS2_ZONE_LAP(zm, "gs:mtdraw");
    } else {
@@ -1849,6 +1885,7 @@ static void draw_canvas_cached(const void *pixels, int height, int rowBytes, int
 
 int g_ovScanCpu;   // TEMP (!ovscan): 1 = old CPU scan of the overlay
 static int g_canvasDrew;   // draw_canvas drew at least one strip
+int g_ps2OvSkip = 1;       // !ovskip 0: scan the HUD canvas every frame
 
 // Overlay canvas rows that held pixels at the last present (the in-game HUD
 // canvas is mostly empty): the next clear only zeroes those rows.
@@ -1886,6 +1923,10 @@ static int scan_rows_dma(const uint8_t *pixels, int rowBytes, int y0, int y1, ui
        rowBytes > SPR_SCAN_CHUNK || y1 <= y0)
       return 0;
    if (*D9_CHCR & 0x100) return 0;   // channel busy (nobody else uses it)
+   {  // lgd3d polygons pending in the scratchpad (legacy_primitives.c)
+      extern int Ps2LgdSprBusy(void);
+      if (Ps2LgdSprBusy()) return 0;
+   }
    rows = SPR_SCAN_CHUNK / rowBytes;
    chunks = (y1 - y0 + rows - 1) / rows;
    FlushCache(0);   // CPU-written rows must be in memory for the DMA
@@ -2203,8 +2244,20 @@ int RenderBackendPresentCanvasRect(const void *pixels, int width, int height,
    if (y0 > 0 || y1 < height) g_ov.partial = 1;
    g_ov.scanned = 1;
    {
+      // In the mission the HUD canvas is usually empty (shields, gem and
+      // inventory are drawn on the GS), yet the scan streams the whole
+      // canvas (~0.8 ms).  After 8 empty frames scan only every 4th frame;
+      // anything found brings back the scan of every frame.  A new HUD
+      // element appears at most 3 frames late.  !ovskip 0 scans always.
+      static int s_empty, s_frame;
+      int drewBefore = g_canvasDrew;
+      if (g_ps2OvSkip && s_empty >= 8 && (++s_frame & 3))
+         return 1;
       PS2_ZONE_BEGIN(zo);
+      g_canvasDrew = 0;
       draw_canvas(pixels, width, height, rowBytes, depth, palette, 1, y0, y1);
+      s_empty = g_canvasDrew ? 0 : s_empty + 1;
+      g_canvasDrew |= drewBefore;
       PS2_ZONE_END(zo, "ov:present");
    }
    return 1;

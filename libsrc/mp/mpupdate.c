@@ -21,6 +21,7 @@
 #include <string.h>
 #include <multiped.h>
 #include <mprintf.h>
+#include <ps2zone.h>   // TEMP
 
 // NOTE: this should not be used to index into any arrays on multiped itself
 #define ROOT_JOINT_ID(m_) ((m_)->num_joints)
@@ -139,13 +140,16 @@ uint mp_update(multiped * mp, float dt,ulong app_flags)
    uint result = 0;
 
    g_lAppUpdateFlags=app_flags;
+   PS2_ZONE_BEGIN(zm);   // TEMP
 
    // Go through each motion list, incrementing frames, doing callbacks, updating
    // transition times, etc.
    // Then build and evaluate motion stacks.
    if (mp_update_list(mp, NULL, &mp->main_motion, dt, &result))
    {
+      PS2_ZONE_LAP(zm, "mp:list");
       mp_evaluate_motions(mp, &mp->main_motion, mp_rot[0], &net_xlat);
+      PS2_ZONE_LAP(zm, "mp:eval");
       any_active = TRUE;
    }
    else
@@ -240,6 +244,7 @@ uint mp_update(multiped * mp, float dt,ulong app_flags)
       }
    }
 
+   PS2_ZONE_LAP(zm, "mp:overlays");
    // Now we've evaluated the whole-body motion and each of the overlay motions.
    // Build the final net motion list by combining the overlays with the main
    // motion.
@@ -308,9 +313,12 @@ uint mp_update(multiped * mp, float dt,ulong app_flags)
       {
          mp_change_heading(mp, dt);
       }
+      PS2_ZONE_LAP(zm, "mp:combine");
 
       mp_apply_motion(mp, mp_net_rot, &net_xlat, -1);
+      PS2_ZONE_LAP(zm, "mp:apply");
    }
+   PS2_ZONE_END(zm, "mp:rest");
 
    mp_dump_joint_map(mp);
 
@@ -664,16 +672,23 @@ bool mp_get_motion_data(multiped * mp,
       case MT_CAPTURE:
          // Copy the capture data for the relevant frame.
          cm = m->components;
+         {
+         PS2_ZONE_BEGIN(zg);   // TEMP
 
          // follow convention that first component has xlat
          mp_capture_component_xlat_func(mp,&m->info,cm,frame,trans);
+         PS2_ZONE_LAP(zg, "gd:xlat");
          // compute root orientation
          mp_capture_root_rot_func(mp,&m->info,frame,&rot[ROOT_JOINT_ID(mp)]);
+         PS2_ZONE_LAP(zg, "gd:root");
 
          cm++;
          for (i = 1; i < m->num_components; i++, cm++)
          {
             mp_capture_component_rot_func(&m->info,cm,frame,&rot[cm->joint_id]);
+         }
+         PS2_ZONE_END(zg, "gd:comps");
+         PS2_ZONE_COUNT("gd:ncomp", m->num_components);
          }
 
 

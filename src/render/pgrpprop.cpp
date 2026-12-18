@@ -63,6 +63,9 @@
 #include <dbmem.h>
 
 static IParticleGroupProperty *particle_group_prop = NULL;
+#ifdef DARK_PLATFORM_PS2
+static BOOL g_pgListDirty = TRUE;   // see pgroup_list_rebuild
+#endif
 static IPGroupLaunchInfoProperty *particle_launch_info_prop = NULL;
 
 static ITrait *attach_inv_trait = NULL;
@@ -428,6 +431,9 @@ public:
 
    STDMETHOD_(void, Notify) (THIS_ ePropertyNotifyMsg msg, PropNotifyData data)
    {
+#ifdef DARK_PLATFORM_PS2
+      g_pgListDirty = TRUE;
+#endif
       // make sure we delete all groups on reset
       if (NOTIFY_MSG(msg) == kObjNotifyReset)
       {
@@ -449,6 +455,9 @@ public:
    void OnListenMsg(ePropertyListenMsg msg, ObjID obj,
                       uPropListenerValue val)
    {
+#ifdef DARK_PLATFORM_PS2
+      g_pgListDirty = TRUE;
+#endif
       cParent::OnListenMsg(msg, obj, val);
 
       if (msg & (kListenPropModify | kListenPropSet))
@@ -1128,6 +1137,107 @@ EXTERN void pgroup_show_counts(void);
                ((x) == PAT_LAUNCH_ONE_SHOT || (x) == PAT_LAUNCH_CONTINUOUS)
 
 
+// One concrete particle group per frame: simulate it if it runs and keep
+// its "has refs" (render) flag in step.  Returns TRUE if it is to be slain.
+static BOOL pgroup_update_one(ObjID obj, ParticleGroup *pg)
+{
+
+   PS2_ZONE_BEGIN(zo);   // TEMP
+   if (LAUNCHING(pg->anim_type) || pg->active) {
+      if (ParticleGroupSim(obj))
+         return TRUE;
+   }
+   PS2_ZONE_LAP(zo, "pu:onesim");
+
+   BOOL force_unreffed = FALSE;
+
+   // This opt-in is stronger than the ordinary attached/trailing rule
+   // below.  The old negated test made every pre-1006 particle group
+   // (including all Gold groups) behave as if it had opted in.
+   if (pg->force_match_unrefs && pg->attach_obj != OBJ_NULL
+    && !ObjHasRefs(pg->attach_obj))
+   {
+      if (ObjHasRefs(obj))
+         { PS2_ZONE_COUNT("pu:setrefs0", 1); ObjSetHasRefs(obj, FALSE); }
+      force_unreffed = TRUE;
+   }
+
+   if (!pg->ignore_attach_refs)
+   {
+      if ((pg->motion_type == PGMT_OBJECT_TRAILING) ||
+          (pg->motion_type == PGMT_OBJECT_ATTACHED))
+      {
+         if (pg->attach_obj != OBJ_NULL)
+         {
+            if (!ObjHasRefs(pg->attach_obj))
+            {
+               if (ObjHasRefs(obj))
+                  { PS2_ZONE_COUNT("pu:setrefs0", 1); ObjSetHasRefs(obj, FALSE); }
+               force_unreffed = TRUE;
+            }
+         }
+      }
+   }
+
+   if (!force_unreffed)
+   {
+      if (LAUNCHING(pg->anim_type)) {
+         if (ObjHasRefs(obj)) {
+            if (!pg->active && pg->pl.n == 0)
+               { PS2_ZONE_COUNT("pu:setrefs0", 1); ObjSetHasRefs(obj, FALSE); }
+         } else {
+            if (pg->active || pg->pl.n != 0)
+               { PS2_ZONE_COUNT("pu:setrefs1", 1); ObjSetHasRefs(obj, TRUE); }
+         }
+      } else {
+         if (ObjHasRefs(obj)) {
+            if (!pg->active)
+               { PS2_ZONE_COUNT("pu:setrefs0", 1); ObjSetHasRefs(obj, FALSE); }
+         } else {
+            if (pg->active)
+               { PS2_ZONE_COUNT("pu:setrefs1", 1); ObjSetHasRefs(obj, TRUE); }
+         }
+      }
+   }
+   PS2_ZONE_END(zo, "pu:onerefs");
+   return FALSE;
+}
+
+#ifdef DARK_PLATFORM_PS2
+// PS2: the concrete groups and their ParticleGroup pointers, rebuilt after
+// any change to the property (OnListenMsg/Notify set g_pgListDirty).  Each
+// property lookup costs ~3-15 us on the EE and the training mission has
+// ~220 groups, of which ~12 run.  Groups that neither run nor launch only
+// keep their render flag in step, so they are visited every 4th frame.
+// `!pgcache 0` = the old walk over the property every frame.
+extern "C" int g_ps2PgCache;
+int g_ps2PgCache = 1;
+static cDynArray<ObjID> g_pgObjs;
+static cDynArray<ParticleGroup *> g_pgPtrs;
+static unsigned g_pgFrame;
+
+static void pgroup_list_rebuild(void)
+{
+   sPropertyObjIter iter;
+   ObjID obj;
+
+   g_pgObjs.SetSize(0);
+   g_pgPtrs.SetSize(0);
+   g_pgListDirty = FALSE;
+   particle_group_prop->IterStart(&iter);
+   while (particle_group_prop->IterNext(&iter, &obj)) {
+      if (OBJ_IS_CONCRETE(obj)) {
+         ParticleGroup *pg = ObjGetParticleGroup(obj);
+         if (pg) {
+            g_pgObjs.Append(obj);
+            g_pgPtrs.Append(pg);
+         }
+      }
+   }
+   particle_group_prop->IterStop(&iter);
+}
+#endif
+
 DECLARE_TIMER(PGRP_Total, Average);
 EXTERN void ParticleGroupUpdate(void)
 {
@@ -1142,82 +1252,45 @@ EXTERN void ParticleGroupUpdate(void)
    ObjID obj;
 
    PS2_ZONE_BEGIN(zu);   // TEMP
-   particle_group_prop->IterStart(&iter);
-   while (particle_group_prop->IterNext(&iter, &obj)) {
-      PS2_ZONE_LAP(zu, "pu:iter+refs");
-      if (OBJ_IS_CONCRETE(obj)) {
-         
-         ParticleGroup *pg = ObjGetParticleGroup(obj);
-         PS2_ZONE_LAP(zu, "pu:get");
-
-         if (LAUNCHING(pg->anim_type) || pg->active) {
-            BOOL slay = ParticleGroupSim(obj);
-            PS2_ZONE_LAP(zu, "pu:sim");
-            if (slay) {
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2PgCache) {
+      if (g_pgListDirty)
+         pgroup_list_rebuild();
+      PS2_ZONE_LAP(zu, "pu:rebuild");
+      ++g_pgFrame;
+      int n = g_pgObjs.Size();
+      for (int i = 0; i < n; ++i) {
+         obj = g_pgObjs[i];
+         // a group set or deleted during this loop: look it up again
+         ParticleGroup *pg = g_pgListDirty ? ObjGetParticleGroup(obj) : g_pgPtrs[i];
+         if (pg == NULL)
+            continue;
+         if (!(LAUNCHING(pg->anim_type) || pg->active) && ((i ^ g_pgFrame) & 3))
+            continue;
+         PS2_ZONE_COUNT("pu:visit", 1);   // TEMP
+         if (pgroup_update_one(obj, pg))
+            deferredSlayList.Append(obj);
+      }
+      PS2_ZONE_LAP(zu, "pu:cached");
+   } else
+#endif
+   {
+      particle_group_prop->IterStart(&iter);
+      while (particle_group_prop->IterNext(&iter, &obj)) {
+         if (OBJ_IS_CONCRETE(obj)) {
+            ParticleGroup *pg = ObjGetParticleGroup(obj);
+            if (pgroup_update_one(obj, pg))
                deferredSlayList.Append(obj);
-               continue;
-            }
-         }
-
-         BOOL force_unreffed = FALSE;
-
-         // This opt-in is stronger than the ordinary attached/trailing rule
-         // below.  The old negated test made every pre-1006 particle group
-         // (including all Gold groups) behave as if it had opted in.
-         if (pg->force_match_unrefs && pg->attach_obj != OBJ_NULL
-          && !ObjHasRefs(pg->attach_obj))
-         {
-            if (ObjHasRefs(obj))
-               ObjSetHasRefs(obj, FALSE);
-            force_unreffed = TRUE;
-         }
-
-         if (!pg->ignore_attach_refs)
-         {
-            if ((pg->motion_type == PGMT_OBJECT_TRAILING) ||
-                (pg->motion_type == PGMT_OBJECT_ATTACHED))
-            {
-               if (pg->attach_obj != OBJ_NULL)
-               {
-                  if (!ObjHasRefs(pg->attach_obj))
-                  {
-                     if (ObjHasRefs(obj))
-                        ObjSetHasRefs(obj, FALSE);
-                     force_unreffed = TRUE;
-                  }
-               }
-            }
-         }
-
-         if (!force_unreffed)
-         {
-            if (LAUNCHING(pg->anim_type)) {
-               if (ObjHasRefs(obj)) {
-                  if (!pg->active && pg->pl.n == 0)
-                     ObjSetHasRefs(obj, FALSE);
-               } else {
-                  if (pg->active || pg->pl.n != 0)
-                     ObjSetHasRefs(obj, TRUE);
-               }
-            } else {
-               if (ObjHasRefs(obj)) {
-                  if (!pg->active)
-                     ObjSetHasRefs(obj, FALSE);
-               } else {
-                  if (pg->active)
-                     ObjSetHasRefs(obj, TRUE);
-               }
-            }
          }
       }
-   }
 
-   // technically, we should call Set on the property since
-   // we probably updated it, but unfortunately, if we did,
-   // we'd get a modify message on the property, which would
-   // make us think we'd editted it, because we're fools
-   PS2_ZONE_LAP(zu, "pu:iter+refs");
-   particle_group_prop->IterStop(&iter);
+      // technically, we should call Set on the property since
+      // we probably updated it, but unfortunately, if we did,
+      // we'd get a modify message on the property, which would
+      // make us think we'd editted it, because we're fools
+      particle_group_prop->IterStop(&iter);
+      PS2_ZONE_LAP(zu, "pu:iterall");
+   }
 
    pObjSys->Lock();
    for (int i=0; i<deferredSlayList.Size(); i++)

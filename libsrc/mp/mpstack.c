@@ -6,6 +6,7 @@
 #include <fix.h>
 #include <math.h>
 #include <multiped.h>
+#include <ps2zone.h>   // TEMP
 
 // NOTE: this should not be used to index into any arrays on multiped itself
 #define ROOT_JOINT_ID(m_) ((m_)->num_joints)
@@ -84,7 +85,9 @@ void mp_evaluate_stack(multiped * mp, quat * rot, mxs_vector * xlat)
    else
    {
       // Transition.
+      PS2_ZONE_BEGIN(zt);   // TEMP
       mp_evaluate_transition(mp, (mps_transition_node *) m, rot, xlat);
+      PS2_ZONE_END(zt, "ev:trans");
    }
 }
 

@@ -244,6 +244,15 @@ void quat_slerp(quat * dest, quat * q1, quat * q2, float t)
 	float cos_omega, omega, sin_omega, s1, s2;
 	quat sum, dif, qs;
 
+	// Motion capture data is sampled at whole frames (mp_evaluate_motion
+	// rounds the frame), so most calls interpolate at t == 0: the result is
+	// q1, without acosf and three sinf (expensive on the EE).
+	if (t == 0.0f)
+	{
+		if (dest != q1) quat_copy(dest, q1);
+		return;
+	}
+
 // Make sure we're taking the shorter arc.
 
 	sum.w = q1->w + q2->w;
@@ -275,11 +284,11 @@ void quat_slerp(quat * dest, quat * q1, quat * q2, float t)
 
 // Check for cases where rotations are nearly opposite, which causes numerical
 // weirdness.
-	if ((1.0 + cos_omega) > EPSILON)
+	if ((1.0f + cos_omega) > (float)EPSILON)
 	{
 	// Check for case where rotations are very close, which also causes 
 	// weirdness. 
-		if ((1.0 - cos_omega) > EPSILON)
+		if ((1.0f - cos_omega) > (float)EPSILON)
 		{
 	omega = acosf(cos_omega);
 	sin_omega = sinf(omega);

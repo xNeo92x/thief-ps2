@@ -126,6 +126,7 @@
 #endif
 
 // must be last header
+#include <ps2zone.h>   // TEMP
 #include <dbmem.h>
 
 
@@ -233,8 +234,19 @@ BOOL IsCreaturePositionValid(ObjID objID)
    return TRUE;
 }
 
+#ifdef DARK_PLATFORM_PS2
+// PLAYTEST check: a physics position test per creature, twice a frame
+// (~30 us each), which only prints a message.  !cretvalid 1 turns it on.
+EXTERN int g_ps2CretValidate;
+int g_ps2CretValidate=0;
+#endif
+
 BOOL ValidateCreaturePosition(ObjID objID)
 {
+#ifdef DARK_PLATFORM_PS2
+   if (!g_ps2CretValidate)
+      return TRUE;
+#endif
    if (!IsCreaturePositionValid (objID))
    {
       mxs_vector loc;
@@ -783,9 +795,12 @@ void CreaturesUpdate(const ulong timeDelta)
 
       AssertMsg1(pCHandle->pCreature,"no creature at entry %d",i);
 
+      PS2_ZONE_BEGIN(zu);   // TEMP
       ValidateCreaturePosition(pCHandle->pCreature->GetObjID());
+      PS2_ZONE_LAP(zu, "cr:validate");
 
       cAI *pAI = (cAI *)pAIMan->GetAI(pCHandle->pCreature->GetObjID());
+      PS2_ZONE_LAP(zu, "cr:getai");
 
       if (pAI)
       {
@@ -806,6 +821,7 @@ void CreaturesUpdate(const ulong timeDelta)
 
       if(!pCHandle->pCreature->IsFrozen())
          pCHandle->pCreature->Update(timeDelta);
+      PS2_ZONE_END(zu, "cr:update");
    }
    pObjSys->Unlock();
    SafeRelease(pObjSys);
@@ -3868,15 +3884,20 @@ void cCreature::Update(const ulong timeDelta)
 
    gUseHeadTracking = TRUE;
 
+   PS2_ZONE_BEGIN(zc);   // TEMP
    // Only run a single frame for now...
    moved = SubFrameUpdate(timeDelta);
+   PS2_ZONE_LAP(zc, "cr:subframe");
 
    if(moved)
    {
       ComputeBoundingData();
+      PS2_ZONE_LAP(zc, "cr:bounds");
       if (!IsBallistic() && !PhysObjIsRope(m_ObjID))
          UpdateObjPosition();
+      PS2_ZONE_LAP(zc, "cr:objpos");
       CreatureAttachmentsPosUpdate(m_ObjID);
+      PS2_ZONE_LAP(zc, "cr:attach");
    }
 
    gUseHeadTracking = FALSE;
@@ -3994,9 +4015,11 @@ BOOL cCreature::SubFrameUpdate(const ulong dt)
    else
    {
 
+      PS2_ZONE_BEGIN(zs);   // TEMP
       TIMER_Start(CREAT_HackMpUpdate);
       flags=HackMpUpdate(&m_sMultiped, (float)dt,NULL,m_MotorState.focus);
       TIMER_MarkStop(CREAT_HackMpUpdate);
+      PS2_ZONE_LAP(zs, "cs:mpupdate");
 
       mxs_vector new_pos;
       mx_copy_vec(&new_pos, &m_sMultiped.global_pos);
@@ -4004,6 +4027,7 @@ BOOL cCreature::SubFrameUpdate(const ulong dt)
       UpdateCreatureOnObject(this, GetStandingObj(), &new_pos);
 
       ValidateCreaturePosition(m_ObjID);
+      PS2_ZONE_LAP(zs, "cs:onobj");
 
       TIMER_Start(CREAT_UpdatePhysics);
       if (UpdateCreaturePhysics(m_ObjID, &new_pos))
@@ -4014,6 +4038,7 @@ BOOL cCreature::SubFrameUpdate(const ulong dt)
          MoveButt(&new_pos, &orient, TRUE);
       }
       TIMER_MarkStop(CREAT_UpdatePhysics);
+      PS2_ZONE_END(zs, "cs:physics");
 
       ValidateCreaturePosition(m_ObjID);
    }
@@ -4022,7 +4047,9 @@ post_update:
    {
       AUTO_TIMER(CREAT_PostUpdate);
 
+   PS2_ZONE_BEGIN(zq);   // TEMP
    PostUpdateFilter(dt);
+   PS2_ZONE_LAP(zq, "cs:postfilter");
 
    // XXX this should check if terrain collision occured when updating
    // physics models, and deal accordingly
@@ -4032,8 +4059,10 @@ post_update:
    if(m_pMotorResolver && flags)
       m_pMotorResolver->NotifyAboutFrameFlags(flags);
 
+   PS2_ZONE_LAP(zq, "cs:attphys+flags");
    // process motions that ended during creature frame
    ProcessCompletedMotions();
+   PS2_ZONE_END(zq, "cs:completed");
 
    if (m_pMotorResolver)
       m_pMotorResolver->NotifyAboutFrameUpdateEnd();

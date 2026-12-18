@@ -22,6 +22,12 @@
 
 MotDataHandle *motDataHandles=NULL;
 static int    *motDataLockCnt=NULL;
+// Data pointer per locked motion.  The skeleton update reads every joint's
+// rotation through IRes_DataPeek, which takes the resource thread lock and
+// searches the resource cache (~10 us on the EE, ~17 joints per creature
+// and frame).  A locked resource stays where it is, so it is peeked once.
+static void  **motDataPtr=NULL;
+int g_ps2MotDataCache=1;
 static int g_nMotHandles=0;
 
 void MotDmngeInit(int num_motions)
@@ -32,6 +38,8 @@ void MotDmngeInit(int num_motions)
    motDataHandles=(MotDataHandle *)Malloc(num_motions*sizeof(MotDataHandle));
    motDataLockCnt=(int *)Malloc(num_motions*sizeof(int));
    memset(motDataLockCnt,0,sizeof(int)*num_motions);
+   motDataPtr=(void **)Malloc(num_motions*sizeof(void *));
+   memset(motDataPtr,0,sizeof(void *)*num_motions);
    
    md=motDataHandles;
    for(i=0;i<num_motions;i++,md++)
@@ -59,8 +67,10 @@ void MotDmngeClose()
       }
       Free(motDataHandles);
       Free(motDataLockCnt);
+      Free(motDataPtr);
       motDataHandles=NULL;
       motDataLockCnt=NULL;
+      motDataPtr=NULL;
    }
    g_nMotHandles=0;
 }
@@ -74,6 +84,7 @@ void MotDmngeLock(int mot_num)
    if (motDataLockCnt[mot_num]==0)
    {
       IResMan *pResMan = AppGetObj(IResMan);
+      motDataPtr[mot_num]=NULL;
       char name[30];
       strcpy(name,MotDescGetName(mot_num));
       strcat(name,"_.mc");
@@ -115,6 +126,7 @@ void MotDmngeUnlock(int mot_num)
    if (motDataLockCnt[mot_num]==0)
    {
       MotDataHandle *md=&motDataHandles[mot_num];
+      motDataPtr[mot_num]=NULL;
       if (*md) {
          IRes_Unlock(*md);
          SafeRelease(*md);
@@ -122,4 +134,18 @@ void MotDmngeUnlock(int mot_num)
       }
    }
    // mprintf("freeing %d\n",mot_num);
+}
+
+void *MotDmngeData(int mot_num)
+{
+   MotDataHandle h=motDataHandles[mot_num];
+   void *p;
+   if (!h)
+      return NULL;
+   if (g_ps2MotDataCache && (p=motDataPtr[mot_num])!=NULL)
+      return p;
+   p=IRes_DataPeek(h);
+   if (motDataLockCnt[mot_num]>0)
+      motDataPtr[mot_num]=p;
+   return p;
 }

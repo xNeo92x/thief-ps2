@@ -112,7 +112,10 @@ static void mm_transform_weighted_data_chunk(mms_data_chunk *d,
       if (nb > MM_WBATCH) nb = MM_WBATCH;
       for (i = 0; i < nb; i++)
       {
-         const float t = mmd_weights[d->weight_start+b+i];
+         // The weights sit in the packed model data and may be unaligned
+         // (a plain lwc1 trapped ~3300 times a second with a guard in view).
+         const float t = ((const struct { float f; } __attribute__((packed)) *)
+                          &mmd_weights[d->weight_start+b+i])->f;
          for (k = 0; k < nc; ++k)
             if (cw[k] == t) break;
          if (k == nc) {
@@ -313,7 +316,9 @@ static void mm_o2w_weighted_data_chunk(mms_data_chunk *d, quat *qchild)
 
    // calculate the orientations based on vertex weight
    for (i = 0; i < d->verts; ++i) {
-      quat_slerp(&q, &qid, qchild, mmd_weights[d->weight_start + i]);
+      quat_slerp(&q, &qid, qchild,
+                 ((const struct { float f; } __attribute__((packed)) *)
+                  &mmd_weights[d->weight_start + i])->f);   // may be unaligned
       quat_to_matrix(&delta, &q);
       mx_mat_mul_vec(&v, &delta, &mmd_vert_vecs[d->vert_start + i]);
       r3_transform_o2w(&mmd_buff_point(d->vert_start + i)->p, &v);

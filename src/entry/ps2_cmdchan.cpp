@@ -25,6 +25,18 @@
 //   !vuraw 0|1                      VU1 vertices prepared by the EE / raw
 //   !mousepoll 0|1                  game-mode mouse poll only on change / always
 //   !modelkeep 0|1                  keep the last unreferenced models loaded
+//   !lgdspr 0|1                     lgd3d polygon buffer in the scratchpad
+//   !mddirect 0|1                   MD polygons straight into lgd3d (no r3)
+//   !motcache 0|1                   cache locked motion data pointers
+//   !cretvalid 0|1                  PLAYTEST creature position check
+//   !cfgcache 0|1                   config lookup cache
+//   !uvinline 0|1                   inline world UV loop with prefetch
+//   !wrapskip 0|1                   skip unchanged texture wrapping
+//   !mlvert 0|1                     vertex-major model lighting
+//   !objhide 0|1                    object screen-octagon hiding test
+//   !ovskip 0|1                     scan an empty HUD canvas every 4th frame
+//   !propcache 0|1                  cache ObjHasRefs/ObjRenderType per frame
+//   !pgcache 0|1                    cached particle group list, idle groups every 4th frame
 //   !wbounds 0|1                    object screen bounds from the world bbox
 //   !sndskip 0|1                    skip re-propagating sounds nothing moved for
 //   !sndtone 0|1                    replace the sound mix by a 440 Hz tone
@@ -61,6 +73,18 @@ extern "C" int g_ps2MousePollAlways;   // libsrc/ui/event.c
 extern "C" int g_ps2ModelKeep;   // src/render/objmodel.c
 extern int g_ps2SndSkip;   // src/sound/psndinst.cpp
 extern "C" int g_ps2WorldBounds;   // src/render/rendobj.cpp
+extern "C" int g_ps2PgCache;   // src/render/pgrpprop.cpp
+extern "C" int g_ps2PropCache;   // src/render/rendprop.cpp
+extern "C" int g_ps2MdDirect;   // libsrc/md/render.c
+extern "C" int g_ps2MotDataCache;   // src/motion/motdmnge.c
+extern "C" int g_ps2CretValidate;   // src/motion/creature.cpp
+extern "C" int g_ps2CfgCache;   // libsrc/config/config.c
+extern "C" int g_ps2UvInline;   // src/portal/ptdrawhw.c
+extern "C" int g_ps2WrapSkip;   // libsrc/lgd3d/legacy_driver.cpp
+extern "C" int g_ps2MlVertexMajor;   // src/render/mlight.c
+extern "C" int g_ps2ObjHide;   // src/portal/portal.c
+extern "C" int g_ps2OvSkip;   // libsrc/lgd3d/ps2/gs_backend.c
+extern "C" void Ps2LgdSetSpr(int on);   // libsrc/lgd3d/legacy_primitives.c
 extern "C" int g_ps2SndTone;   // libsrc/sound/ps2_audsrv.cpp
 extern "C" int g_ps2SpinPause;   // gs_backend.c
 extern "C" void Ps2PadCloseAll(void);   // libsrc/input/ps2_gamepad.cpp
@@ -183,6 +207,42 @@ void RunLine(const std::string &s)
       unsigned ms = std::strtoul(p + 6, nullptr, 10);
       std::printf("[cmd] game thread sleeps %u ms\n", ms);
       for (; ms >= 100; ms -= 100) DelayThread(100 * 1000);
+   } else if (!std::strcmp(op, "lgdspr")) {
+      Ps2LgdSetSpr(std::atoi(p + 7));
+      std::printf("[cmd] lgd3d polygon buffer in %s\n", std::atoi(p + 7) ? "scratchpad" : "RAM");
+   } else if (!std::strcmp(op, "ovskip")) {
+      g_ps2OvSkip = std::atoi(p + 7);
+      std::printf("[cmd] HUD canvas scan skip %d\n", g_ps2OvSkip);
+   } else if (!std::strcmp(op, "objhide")) {
+      g_ps2ObjHide = std::atoi(p + 8);
+      std::printf("[cmd] object hiding test %d\n", g_ps2ObjHide);
+   } else if (!std::strcmp(op, "mlvert")) {
+      g_ps2MlVertexMajor = std::atoi(p + 7);
+      std::printf("[cmd] vertex-major lighting %d\n", g_ps2MlVertexMajor);
+   } else if (!std::strcmp(op, "wrapskip")) {
+      g_ps2WrapSkip = std::atoi(p + 9);
+      std::printf("[cmd] skip unchanged wrapping %d\n", g_ps2WrapSkip);
+   } else if (!std::strcmp(op, "uvinline")) {
+      g_ps2UvInline = std::atoi(p + 9);
+      std::printf("[cmd] inline world uv %d\n", g_ps2UvInline);
+   } else if (!std::strcmp(op, "cfgcache")) {
+      g_ps2CfgCache = std::atoi(p + 9);
+      std::printf("[cmd] config lookup cache %d\n", g_ps2CfgCache);
+   } else if (!std::strcmp(op, "cretvalid")) {
+      g_ps2CretValidate = std::atoi(p + 10);
+      std::printf("[cmd] creature position check %d\n", g_ps2CretValidate);
+   } else if (!std::strcmp(op, "motcache")) {
+      g_ps2MotDataCache = std::atoi(p + 9);
+      std::printf("[cmd] motion data cache %d\n", g_ps2MotDataCache);
+   } else if (!std::strcmp(op, "mddirect")) {
+      g_ps2MdDirect = std::atoi(p + 9);
+      std::printf("[cmd] md direct %d\n", g_ps2MdDirect);
+   } else if (!std::strcmp(op, "propcache")) {
+      g_ps2PropCache = std::atoi(p + 10);
+      std::printf("[cmd] render property cache %d\n", g_ps2PropCache);
+   } else if (!std::strcmp(op, "pgcache")) {
+      g_ps2PgCache = std::atoi(p + 8);
+      std::printf("[cmd] particle group cache %d\n", g_ps2PgCache);
    } else if (!std::strcmp(op, "wbounds")) {
       g_ps2WorldBounds = std::atoi(p + 8);
       std::printf("[cmd] world bounds %d\n", g_ps2WorldBounds);

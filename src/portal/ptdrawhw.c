@@ -6,6 +6,7 @@
 // $Header: r:/t2repos/thief2/src/portal/ptdrawhw.c,v 1.17 2000/02/19 13:18:43 toml Exp $
 
 #include <math.h>
+#include <ps2zone.h>   // TEMP
 
 #include <g2pt.h>
 #include <r3d.h>
@@ -696,8 +697,10 @@ void draw_surface_lgd3d(PortalPolygonCore *poly, PortalPolygonRenderInfo *render
       portal_sky_spans = 0;
    }
 
+   PS2_ZONE_BEGIN(zpc1);   // TEMP
    if (post_clip_uv) {
       mxs_vector u_vec, v_vec, pt;
+      PS2_ZONE_COUNT(motion ? "dr:pcmotion" : "dr:pcclip", 1);
       if (motion) {
          portal_position_portal_texture(&u_vec, &v_vec, &pt,
                &(cur_pool[r_vertex_list[voff + render->texture_anchor]]),
@@ -736,6 +739,7 @@ void draw_surface_lgd3d(PortalPolygonCore *poly, PortalPolygonRenderInfo *render
       info.scale_v /= portal_worldrep_texture_scale;
       ptlgd3d_calc_uv(n, final, &info);
    }
+   PS2_ZONE_END(zpc1, "dr:postclipuv");
 
    if (hw.lm != NULL) {
       int pix_per_lm = 4 - hw.mip_level;
@@ -872,6 +876,8 @@ poly_done:
 
 #include <ps2zone.h>
 
+int g_ps2UvInline = 1;   // !uvinline 0: matrix library calls per vertex
+
 void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo *render,
                         PortalLightMap *lt, int voff, void *clip)
 {
@@ -890,6 +896,8 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
 
    hw.tex = portal_get_texture(render->texture_id);
    hw.lm = NULL;
+   PS2_ZONE_LAP(zd, "dr:gettex");   // TEMP
+   PS2_ZONE_COUNT("dr:nverts", n);   // TEMP
 
    if (bRenderNewSky && (!hw.tex || is_new_sky_surface(render->texture_id)))
    {
@@ -917,6 +925,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       u_scale /= portal_worldrep_texture_scale;
       v_scale /= portal_worldrep_texture_scale;
 
+      PS2_ZONE_LAP(zd, "dr:uvpre");   // TEMP
       p_uvec = &render->tex_u;
       p_vvec = &render->tex_v;
       anchor = &(cur_pool[r_vertex_list[voff + render->texture_anchor]]);
@@ -928,6 +937,54 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       u2 = mx_mag2_vec(p_uvec);
       v2 = mx_mag2_vec(p_vvec);
 
+#ifdef DARK_PLATFORM_PS2
+      if (g_ps2UvInline) {
+         // Same arithmetic as below, inline: the matrix library's vector
+         // functions use unaligned-safe loads (MX_PS2_UNALIGNED), and the
+         // world and screen point of the next vertex are prefetched.
+         const uchar *vl = &r_vertex_list[voff];
+         const float ax = anchor->x, ay = anchor->y, az = anchor->z;
+         float a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2;
+         if (uv == 0.0f) {
+            const float su = u_scale/u2, sv = v_scale/v2;
+            a0 = p_uvec->x*su; a1 = p_uvec->y*su; a2 = p_uvec->z*su;
+            b0 = p_vvec->x*sv; b1 = p_vvec->y*sv; b2 = p_vvec->z*sv;
+            c0 = c1 = c2 = d0 = d1 = d2 = 0.0f;
+         } else {
+            const float denom = 1.0f/(u2*v2 - (uv*uv));
+            const float k_u2 = u2 * v_scale * denom, k_v2 = v2 * u_scale * denom;
+            const float uvu = u_scale * denom * uv, uvv = v_scale * denom * uv;
+            const float ux = p_uvec->x, uy = p_uvec->y, uz = p_uvec->z;
+            const float vx = p_vvec->x, vy = p_vvec->y, vz = p_vvec->z;
+            // u = u_base + k_v2*du - uvu*dv ; v = v_base + k_u2*dv - uvv*du
+            a0 = ux; a1 = uy; a2 = uz; b0 = vx; b1 = vy; b2 = vz;
+            c0 = k_v2; c1 = uvu; c2 = k_u2; d0 = uvv; d1 = 0.0f; d2 = 0.0f;
+         }
+         __builtin_prefetch(&cur_pool[vl[0]]);
+         __builtin_prefetch(&cur_ph[vl[0]], 1);
+         for (i=0; i < n; ++i) {
+            const int idx = vl[i];
+            const mxs_vector *w = &cur_pool[idx];
+            r3s_phandle p = &cur_ph[idx];
+            float dx, dy, dz, du, dv;
+            if (i + 1 < n) {
+               __builtin_prefetch(&cur_pool[vl[i + 1]]);
+               __builtin_prefetch(&cur_ph[vl[i + 1]], 1);
+            }
+            dx = w->x - ax; dy = w->y - ay; dz = w->z - az;
+            du = dx*a0 + dy*a1 + dz*a2;
+            dv = dx*b0 + dy*b1 + dz*b2;
+            vlist[i] = p;
+            if (uv == 0.0f) {
+               p->grp.u = du + u_base;
+               p->grp.v = dv + v_base;
+            } else {
+               p->grp.u = u_base + c0 * du - c1 * dv;
+               p->grp.v = v_base + c2 * dv - d0 * du;
+            }
+         }
+      } else
+#endif
       if (uv == 0.0) {
          mxs_vector uvec, vvec;
 
@@ -979,6 +1036,8 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
 
    PS2_ZONE_LAP(zd, "dr:uv");
    n = r3_clip_polygon(n, vlist, &final);
+   PS2_ZONE_LAP(zd, "dr:r3clip");   // TEMP
+   if (final != vlist) PS2_ZONE_COUNT("dr:r3clipped", 1);   // TEMP
 
    if (n <= 2) { END_PROF; return; }
    STAT(++stat_num_poly_considered;)
@@ -1032,6 +1091,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
    if ((lt == NULL)||(poly->flags & RENDER_DOESNT_LIGHT)||(flat_level >= 0)) {
       hw.lm = NULL;
    } else {
+      PS2_ZONE_LAP(zd, "dr:mip");   // TEMP
       porthw_get_cached_lightmap(&hw, render, lt);
       if (hw.lm) ++portal_flatlm_stats.frame_lightmap_draws;
    }
@@ -1057,8 +1117,10 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       portal_sky_spans = 0;
    }
 
+   PS2_ZONE_BEGIN(zpc2);   // TEMP
    if (post_clip_uv) {
       mxs_vector u_vec, v_vec, pt;
+      PS2_ZONE_COUNT(motion ? "dr:pcmotion" : "dr:pcclip", 1);
       if (motion) {
          portal_position_portal_texture(&u_vec, &v_vec, &pt,
                &(cur_pool[r_vertex_list[voff + render->texture_anchor]]),
@@ -1097,6 +1159,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       info.scale_v /= portal_worldrep_texture_scale;
       ptlgd3d_calc_uv(n, final, &info);
    }
+   PS2_ZONE_END(zpc2, "dr:postclipuv");
 
    if (hw.lm != NULL) {
       int pix_per_lm = 4 - hw.mip_level;
@@ -1120,8 +1183,12 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       info.v0 = (hw.lm_v0 - lt->base_v) * two_to_n(-log_scale_v)
               / portal_worldrep_texture_scale;
       {
-         LGD3D_tex_coord *uv2 = temp_malloc(n*sizeof(*uv2));
-         LGD3D_tex_coord **puv2 = temp_malloc(n*sizeof(*puv2));
+         // On the stack for ordinary polygons (two temp_mallocs per world
+         // polygon otherwise).
+         LGD3D_tex_coord uv2_stack[64], *puv2_stack[64];
+         const int uv2_heap = n > 64;
+         LGD3D_tex_coord *uv2 = uv2_heap ? temp_malloc(n*sizeof(*uv2)) : uv2_stack;
+         LGD3D_tex_coord **puv2 = uv2_heap ? temp_malloc(n*sizeof(*puv2)) : puv2_stack;
          int i;
 
          for (i=0; i<n; i++) {
@@ -1141,10 +1208,13 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          lgd3d_set_texture(hw.lm);
          lgd3d_set_texture_level(0);
          lgd3d_set_texture(hw.tex);
+         PS2_ZONE_LAP(zd, "dr:setstate");   // TEMP
          lgd3d_TrifanMTD(n, final, puv2);
          PS2_ZONE_LAP(zd, "dr:trifanMTD");
-         temp_free(puv2);
-         temp_free(uv2);
+         if (uv2_heap) {
+            temp_free(puv2);
+            temp_free(uv2);
+         }
          r3d_do_setup = TRUE;
       }
    } else {
@@ -1363,8 +1433,10 @@ void draw_surface_texture_only(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       portal_sky_spans = 0;
    }
 
+   PS2_ZONE_BEGIN(zpc3);   // TEMP
    if (post_clip_uv) {
       mxs_vector u_vec, v_vec, pt;
+      PS2_ZONE_COUNT(motion ? "dr:pcmotion" : "dr:pcclip", 1);
       if (motion) {
          portal_position_portal_texture(&u_vec, &v_vec, &pt,
                &(cur_pool[r_vertex_list[voff + render->texture_anchor]]),
@@ -1403,6 +1475,7 @@ void draw_surface_texture_only(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       info.scale_v /= portal_worldrep_texture_scale;
       ptlgd3d_calc_uv(n, final, &info);
    }
+   PS2_ZONE_END(zpc3, "dr:postclipuv");
 
    // Are we a translucent medium border (e.g., water)?
    if (poly->flags & PORTAL_SPLITS_OBJECT)

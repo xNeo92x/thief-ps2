@@ -110,6 +110,62 @@ typedef struct { float x, y, z; } __attribute__((packed, aligned(1))) ml_vec_u;
 
 #define A_FLT_PTR(array,index,step) ((float *)(((uchar *)array)+(step)*(index)))
 
+#if defined(DARK_PLATFORM_PS2) && defined(RGB_LIGHTING)
+int g_ps2MlVertexMajor = 1;   // !mlvert 0: the light-major loops below
+
+// The loops below run per light over all vertices, decoding each packed
+// normal and loading each (unaligned) model point again for every light.
+// Here the vertex is the outer loop: normal and point are read once, the
+// lights' values come from a small aligned copy.  Per vertex the lights are
+// added in the same order (near lights, then far lights) with the same
+// arithmetic, so the result is identical.
+static void ml_light_vertex_major(int num, float *out, ulong *norm, int norm_step,
+                                  ushort *pmap, int pmap_step, mxs_vector *pts)
+{
+   float lx[MAX_LIGHTS], ly[MAX_LIGHTS], lz[MAX_LIGHTS];
+   float br[MAX_LIGHTS], bg[MAX_LIGHTS], bb[MAX_LIGHTS], bm[MAX_LIGHTS];
+   const int nn = num_near_light, nt = num_near_light + num_far_light;
+   const int rgb = mld_multi_rgb;
+   int i, j;
+   for (i = 0; i < nt; ++i) {
+      const mls_multi_light *l = &light_data[i];
+      lx[i] = l->loc.x; ly[i] = l->loc.y; lz[i] = l->loc.z;
+      br[i] = l->bright.x; bg[i] = l->bright.y; bb[i] = l->bright.z;
+      bm[i] = MAG_VEC(l->bright);
+   }
+   for (j = 0; j < num; ++j) {
+      const int n = A_ULONG_ENTRY(norm,j,norm_step);
+      const int pt = pmap ? A_USHORT_ENTRY(pmap,j,pmap_step) : j;
+      const float nx = X_NORM(n);
+      const float ny = Y_NORM(n);
+      const float nz = Z_NORM(n);
+      float *o = rgb ? &out[j*3] : &out[j];
+      float o0 = o[0], o1 = 0.0f, o2 = 0.0f;
+      float px = 0.0f, py = 0.0f, pz = 0.0f;
+      if (rgb) { o1 = o[1]; o2 = o[2]; }
+      if (nn) { px = ML_PT(pts, pt).x; py = ML_PT(pts, pt).y; pz = ML_PT(pts, pt).z; }
+      for (i = 0; i < nn; ++i) {
+         const float vx = lx[i] - px, vy = ly[i] - py, vz = lz[i] - pz;
+         float lt = (nx * vx + ny * vy + nz * vz);
+         if (lt > 0) {
+            lt = lt / (vx*vx + vy*vy + vz*vz);
+            if (rgb) { o0 += lt * br[i]; o1 += lt * bg[i]; o2 += lt * bb[i]; }
+            else o0 += lt * bm[i];
+         }
+      }
+      for (; i < nt; ++i) {
+         const float lt = nx * lx[i] + ny * ly[i] + nz * lz[i];
+         if (lt > 0) {
+            if (rgb) { o0 += lt * br[i]; o1 += lt * bg[i]; o2 += lt * bb[i]; }
+            else o0 += lt * bm[i];
+         }
+      }
+      o[0] = o0;
+      if (rgb) { o[1] = o1; o[2] = o2; }
+   }
+}
+#endif
+
 void ml_multi_light_cback(int num, float *out, ulong *norm,
                           int norm_step, ushort *pmap, int pmap_step,
                           mxs_vector *pts)
@@ -167,6 +223,13 @@ void ml_multi_light_cback(int num, float *out, ulong *norm,
 
    if (light_invalid)
       ml_multi_compute_lights_in_object_space();      
+
+#if defined(DARK_PLATFORM_PS2) && defined(RGB_LIGHTING)
+   if (g_ps2MlVertexMajor && num_near_light + num_far_light <= MAX_LIGHTS) {
+      ml_light_vertex_major(num, out, norm, norm_step, pmap, pmap_step, pts);
+      goto clamp;
+   }
+#endif
 
    light = light_data;
 
@@ -263,6 +326,9 @@ void ml_multi_light_cback(int num, float *out, ulong *norm,
       ++light;
    }
 
+#if defined(DARK_PLATFORM_PS2) && defined(RGB_LIGHTING)
+clamp:
+#endif
 #ifdef RGB_LIGHTING
    if (mld_multi_rgb)
       num *= 3;

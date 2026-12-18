@@ -34,6 +34,10 @@ static int (*prim_point_func)(r3s_phandle p);
 static poly_setup_func *poly_setup_funcs;
 static int (*convert_func)(int n, r3s_phandle *vl);
 
+// PS2: 1 while r3_use_lgd3d's primitive functions are installed
+// (md/render.c draws model polygons straight into lgd3d then).
+int g_r3Ps2Lgd3d = 0;
+
 // Use this to set up an alternative primitive driver.
 void r3_setup_prim_funcs(
    poly_setup_func *setup_func_list,
@@ -41,6 +45,7 @@ void r3_setup_prim_funcs(
    int (*line_func)(r3s_phandle p0, r3s_phandle p1),
    int (*point_func)(r3s_phandle p))
 {
+   g_r3Ps2Lgd3d = 0;
    poly_setup_funcs = setup_func_list;
    convert_func = convert;
    prim_line_func = line_func;

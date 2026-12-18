@@ -70,8 +70,22 @@ inline void MonoPrintVector(const mxs_vector & v)
 
 ///////////////////////////////////////////////////////////////////////////////
 
-inline BOOL EqualVectors(const mxs_vector & v1, const mxs_vector & v2)
+// A physics model's positions (cPhysPos) are three packed 22-byte Positions,
+// so references to the 2nd and 3rd location vectors are unaligned; on the EE
+// a plain lwc1 through them traps (src/entry/ps2_unaligned.c).
+#ifdef DARK_PLATFORM_PS2
+struct sPhysVecU { mxs_vector v; } __attribute__((packed, aligned(1)));
+inline mxs_vector PhysLoadVecU(const mxs_vector & v)
 {
+   return ((const sPhysVecU *)&v)->v;
+}
+#else
+inline const mxs_vector & PhysLoadVecU(const mxs_vector & v) { return v; }
+#endif
+
+inline BOOL EqualVectors(const mxs_vector & v1_, const mxs_vector & v2_)
+{
+   const mxs_vector v1 = PhysLoadVecU(v1_), v2 = PhysLoadVecU(v2_);
    return ((v1.x == v2.x) && (v1.y == v2.y) && (v1.z == v2.z));
 }
 

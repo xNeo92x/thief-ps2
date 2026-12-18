@@ -147,10 +147,21 @@ extern "C" BOOL lgd3d_overlays_master_switch(BOOL on) {
 extern "C" BOOL lgd3d_get_texture_wrapping(uint level) {
   return level < 2 ? g_wrap[level] : FALSE;
 }
+#ifdef DARK_PLATFORM_PS2
+extern "C" int Ps2GsSamplerIs(int level, int wrap, int smooth);
+extern "C" int g_ps2WrapSkip;
+int g_ps2WrapSkip = 1;   // !wrapskip 0 flushes on every call
+#endif
 extern "C" BOOL lgd3d_set_texture_wrapping(uint level, BOOL wrap) {
   BOOL old;
   if (level >= 2)
     return FALSE;
+#ifdef DARK_PLATFORM_PS2
+  // The world draw sets both levels before every polygon; an unchanged
+  // sampler needs neither the polygon flush nor the state write.
+  if (g_ps2WrapSkip && g_wrap[level] == wrap && Ps2GsSamplerIs((int)level, wrap, TRUE))
+    return wrap;
+#endif
   lgd3d_render_flush();
   old = g_wrap[level];
   g_wrap[level] = wrap;

@@ -792,8 +792,28 @@ static void do_trifan(int n, sLgd3dVertex *vlist)
 // needs several draws even without a state change, and each draw costs a
 // VU state block and texture checks (~10 us on the PS2).
 #define MAX_POLY_VERTS 256
+#ifdef DARK_PLATFORM_PS2
+// PS2: the polygon buffer (8 KB, as big as the EE's whole data cache) and
+// its index list live in the 16 KB scratchpad by default: written per
+// vertex here and read back once by the VU1 packer, so in RAM they evicted
+// the model and world data around them.  The HUD overlay scan
+// (gs_backend.c scan_rows_dma) also uses the scratchpad; it asks
+// Ps2LgdSprBusy() and scans by CPU while polygons are pending there.
+// `!lgdspr 0` keeps them in RAM.
+static sLgd3dVertex ram_poly_vertex_buffer[MAX_POLY_VERTS];
+static ushort ram_tri_index_buffer[3*MAX_POLY_VERTS];
+#define SPR_POLY_VERTS ((sLgd3dVertex *)0x70000000)
+#define SPR_TRI_INDEX ((ushort *)(0x70000000 + MAX_POLY_VERTS * sizeof(sLgd3dVertex)))
+static sLgd3dVertex *poly_vertex_buffer = SPR_POLY_VERTS;
+static ushort *tri_index_buffer = SPR_TRI_INDEX;
+int Ps2LgdSprBusy(void)
+{
+   return poly_vertex_buffer == SPR_POLY_VERTS && num_poly_verts > 0;
+}
+#else
 sLgd3dVertex poly_vertex_buffer[MAX_POLY_VERTS];
 ushort tri_index_buffer[3*MAX_POLY_VERTS];
+#endif
 
 static void flush_polys(void)
 {
@@ -814,6 +834,16 @@ static void flush_polys(void)
 
    num_polys = tri_index = num_poly_verts = 0;
 }
+
+#ifdef DARK_PLATFORM_PS2
+// `!lgdspr`: switch the polygon buffer between scratchpad and RAM.
+void Ps2LgdSetSpr(int on)
+{
+   flush_polys();
+   poly_vertex_buffer = on ? SPR_POLY_VERTS : ram_poly_vertex_buffer;
+   tri_index_buffer = on ? SPR_TRI_INDEX : ram_tri_index_buffer;
+}
+#endif
 
 #define MAX_POINTS 50
 sLgd3dVertex point_buffer[MAX_POINTS];
@@ -1390,6 +1420,134 @@ static int lgd3d_rgblit_trifan(int n, r3s_point **ppl)
    end();
    return CLIP_NONE;
 }
+
+#ifdef DARK_PLATFORM_PS2
+// PS2: one MD model polygon straight from the model's buffers into the
+// polygon buffer (md/render.c md_render_pgon), instead of md writing light
+// and u/v into the r3 points and r3_draw_poly -> lgd3d_convert -> the
+// lgd3d_*trifan/_poly function reading them back.  Same arithmetic as
+// those functions: bm != NULL is lgd3d_rgblit_trifan (rgb lit),
+// lgd3d_lit_trifan (mono lit) or lgd3d_trifan (unlit); bm == NULL is
+// lgd3d_rgb_poly, lgd3d_spoly or lgd3d_poly with the current colour.
+// uv: 2 floats per corner (textured only); lit: 3 (rgb) or 1 float per
+// corner, NULL = unlit.  The caller guarantees no clipping is needed.
+// Returns 0 when it cannot draw (the caller takes the r3 path).
+static grs_bitmap *ps2_md_bm;
+static int ps2_md_id = TDRV_ID_INVALID;
+
+// Start of a model: forget the texture remembered from the last one.
+void lgd3d_ps2_md_begin(void)
+{
+   ps2_md_bm = NULL;
+   ps2_md_id = TDRV_ID_INVALID;
+}
+
+int lgd3d_ps2_md_poly(int n, r3s_point **ppl, grs_bitmap *bm,
+                      const float *uv, const float *lit, int rgb)
+{
+   sLgd3dVertex *vlist;
+   int j;
+
+   static unsigned cyc_tex, cyc_alloc, cyc_conv, cyc_free, calls, verts;   // TEMP
+   unsigned c0_, c1_, c2_, c3_, c4_;
+   if (lgd3d_punt_buffer || lgd3d_punt_d3d)
+      return 0;
+
+   __asm__ volatile("mfc0 %0, $9" : "=r"(c0_));
+   if (bm) {
+      // the texture manager maps bm to a texture id (and may queue a load);
+      // skip it while lgd3d still has the id this path set for bm
+      if (bm != ps2_md_bm || next_id != ps2_md_id || next_id < 0) {
+         g_tmgr->set_texture(bm);
+         ps2_md_bm = bm;
+         ps2_md_id = next_id;
+      }
+   } else {
+      SetPoly();
+      ps2_md_bm = NULL;
+   }
+
+   __asm__ volatile("mfc0 %0, $9" : "=r"(c1_));
+   vlist = PolyMalloc(n);
+   __asm__ volatile("mfc0 %0, $9" : "=r"(c2_));
+   if (bm) {
+      if (lit && rgb) {
+         for (j = 0; j < n; ++j, uv += 2, lit += 3) {
+            int r, g, b;
+            vlist[j].tu = uv[0];
+            vlist[j].tv = uv[1];
+            r = (int)(255*lit[0]); if (r>255) r = 255; else if (r<0) r = 0;
+            g = (int)(255*lit[1]); if (g>255) g = 255; else if (g<0) g = 0;
+            b = (int)(255*lit[2]); if (b>255) b = 255; else if (b<0) b = 0;
+            vlist[j].color = PackColor(r, g, b,
+                                       get_vertex_alpha((g2s_point *)&ppl[j]->grp));
+            vlist[j].specular = fog_specular;
+            setxyz(&vlist[j], ppl[j]);
+         }
+      } else if (lit) {
+         uint32 c0 = (lgd3d_alpha << 24) + 0xffffff;
+         for (j = 0; j < n; ++j, uv += 2, ++lit) {
+            float i = *lit;
+            if (i>1.0) i = 1.0;
+            vlist[j].tu = uv[0];
+            vlist[j].tv = uv[1];
+            make_scolor(&vlist[j].color, c0, i);
+            vlist[j].specular = fog_specular;
+            setxyz(&vlist[j], ppl[j]);
+         }
+      } else {
+         uint32 c0 = (lgd3d_alpha << 24) + 0xffffff;
+         for (j = 0; j < n; ++j, uv += 2) {
+            vlist[j].tu = uv[0];
+            vlist[j].tv = uv[1];
+            setxyz(&vlist[j], ppl[j]);
+            vlist[j].color = c0;
+            vlist[j].specular = fog_specular;
+         }
+      }
+   } else {
+      uint32 c0 = get_color();
+      if (lit && rgb) {
+         int rc = (c0 >> 16) & 255, gc = (c0 >> 8) & 255, bc = c0 & 255;
+         for (j = 0; j < n; ++j, lit += 3) {
+            int r, g, b;
+            r = (int)(rc*lit[0]); if (r>255) r = 255;
+            g = (int)(gc*lit[1]); if (g>255) g = 255;
+            b = (int)(bc*lit[2]); if (b>255) b = 255;
+            vlist[j].color = PackColor(r, g, b,
+                                       get_vertex_alpha((g2s_point *)&ppl[j]->grp));
+            vlist[j].specular = fog_specular;
+            setxyz(&vlist[j], ppl[j]);
+         }
+      } else if (lit) {
+         for (j = 0; j < n; ++j, ++lit) {
+            float i = *lit;
+            if (i>1.0) i = 1.0;
+            make_scolor(&vlist[j].color, c0, i);
+            vlist[j].specular = fog_specular;
+            setxyz(&vlist[j], ppl[j]);
+         }
+      } else {
+         for (j = 0; j < n; ++j) {
+            vlist[j].color = c0;
+            vlist[j].specular = fog_specular;
+            setxyz(&vlist[j], ppl[j]);
+         }
+      }
+   }
+   __asm__ volatile("mfc0 %0, $9" : "=r"(c3_));
+   PolyFree(n, vlist);
+   __asm__ volatile("mfc0 %0, $9" : "=r"(c4_));
+   cyc_tex += c1_ - c0_; cyc_alloc += c2_ - c1_; cyc_conv += c3_ - c2_; cyc_free += c4_ - c3_;
+   verts += n;
+   if (++calls == 4000) {
+      printf("[mdpoly] per poly cycles: tex %u alloc+flush %u convert %u free %u; %u verts/poly x100\n",
+             cyc_tex / calls, cyc_alloc / calls, cyc_conv / calls, cyc_free / calls, verts * 100 / calls);
+      cyc_tex = cyc_alloc = cyc_conv = cyc_free = calls = verts = 0;
+   }
+   return 1;
+}
+#endif
 
 int lgd3d_trifan(int n, r3s_point **ppl)
 {

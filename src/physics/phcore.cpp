@@ -18,6 +18,7 @@
 
 //#define CLSN_COUNT
 
+#include <ps2zone.h>   // TEMP
 #include <tracy/Tracy.hpp>
 #include <lg.h>
 
@@ -1831,9 +1832,11 @@ static void UpdateModelDynamics(cPhysModel *pModel, mxs_real dt)
 #endif
 
    ObjID objID = pModel->GetObjID();
+   PS2_ZONE_BEGIN(zy);   // TEMP
 
    mxs_real friction;
    BOOL base_friction = PhysGetFriction(objID, &friction);
+   PS2_ZONE_LAP(zy, "md:friction");
 
    // Update the model's dynamics
    if (pModel->IsRope())
@@ -1847,6 +1850,7 @@ static void UpdateModelDynamics(cPhysModel *pModel, mxs_real dt)
       }
    }
 
+   PS2_ZONE_LAP(zy, "md:trans");
    // Have we become non-physical?
    if (g_PhysModels.Get(objID) == NULL)
       return;
@@ -1855,11 +1859,13 @@ static void UpdateModelDynamics(cPhysModel *pModel, mxs_real dt)
 
    if (pModel->IsPlayer())
       UpdateModelRotDynamics(pModel, pModel->GetDynamics(PLAYER_HEAD), friction, dt);
+   PS2_ZONE_LAP(zy, "md:rot");
 
    // Apply constriants
    mx_copy_vec(&velocity, &pModel->GetVelocity());
    pModel->ApplyConstraints(&velocity);
    pModel->GetDynamics()->SetVelocity(velocity);
+   PS2_ZONE_END(zy, "md:constr");
 
 #if 0
    if (pModel->IsPlayer())
@@ -1895,6 +1901,7 @@ DECLARE_TIMER(UD_UpdateModel, Average);
 static void UpdateDynamics(mxs_real dt)
 {
    ZoneScopedN("Physics dynamics");
+   PS2_ZONE_BEGIN(zd);   // TEMP
    cPhysModel *pModel;
    cPhysModel *pNextModel;
    int  i;
@@ -1907,6 +1914,7 @@ static void UpdateDynamics(mxs_real dt)
 
       pNextModel = g_PhysModels.GetNextMoving(pModel);
       pModel->ClearConstraints();
+      PS2_ZONE_COUNT("ud:nmoving", 1);   // TEMP
       pModel = pNextModel;
    }
 
@@ -1926,7 +1934,7 @@ static void UpdateDynamics(mxs_real dt)
 
       pModel = pNextModel;
    }
-   UD_TIMER_Stop(UD_BuildConstraints);
+   UD_TIMER_Stop(UD_BuildConstraints); PS2_ZONE_LAP(zd, "ud:BuildConstraints");
 
    // Update moving terrain
    UD_TIMER_Start(UD_MovingTerr);
@@ -1955,7 +1963,7 @@ static void UpdateDynamics(mxs_real dt)
 
       pModel = pNextModel;
    }
-   UD_TIMER_Stop(UD_MovingTerr);
+   UD_TIMER_Stop(UD_MovingTerr); PS2_ZONE_LAP(zd, "ud:MovingTerr");
 
    // Update ballistic dynamics
    UD_TIMER_Start(UD_Ballistic);
@@ -1969,7 +1977,7 @@ static void UpdateDynamics(mxs_real dt)
 
       pModel = pNextModel;
    }
-   UD_TIMER_Stop(UD_Ballistic);
+   UD_TIMER_Stop(UD_Ballistic); PS2_ZONE_LAP(zd, "ud:Ballistic");
 
    // Update based on object contacts
    UD_TIMER_Start(UD_UpdateContacts);
@@ -1980,7 +1988,7 @@ static void UpdateDynamics(mxs_real dt)
       UpdateObjectContacts(pModel, dt);
       pModel = pNextModel;
    }
-   UD_TIMER_Stop(UD_UpdateContacts);
+   UD_TIMER_Stop(UD_UpdateContacts); PS2_ZONE_LAP(zd, "ud:UpdateContacts");
 
    UD_TIMER_Start(UD_MovingTerrPost);
    pModel = g_PhysModels.GetFirstMoving();
@@ -1994,7 +2002,7 @@ static void UpdateDynamics(mxs_real dt)
          PostMovingTerrainUpdate(pModel);
       pModel = g_PhysModels.GetPreviousMoving(pModel);
    }
-   UD_TIMER_Stop(UD_MovingTerrPost);
+   UD_TIMER_Stop(UD_MovingTerrPost); PS2_ZONE_LAP(zd, "ud:MovingTerrPost");
 
    gInsideMT = FALSE;
 
@@ -2039,7 +2047,7 @@ static void UpdateDynamics(mxs_real dt)
 
       pModel = pNextModel;
    }
-   UD_TIMER_Stop(UD_UpdateModel);
+   UD_TIMER_Stop(UD_UpdateModel); PS2_ZONE_LAP(zd, "ud:UpdateModel");
 
    #ifndef SHIP
    if (config_is_defined("phys_num_awake"))
@@ -6745,42 +6753,52 @@ static void PhysicsFrame(mxs_real dt)
    #endif
 
    AutoAppIPtr_(ObjectSystem, pObjSys);
+   PS2_ZONE_BEGIN(zp);   // TEMP
    pObjSys->Lock();
    CreaturePosPropLock();
 
    g_PhysModels.ApplyDeferredVelocities();
 
+   PS2_ZONE_LAP(zp, "pf:lock+defvel");
    TIMER_Start(PHYS_ValidatePos);
    ValidatePositions();
    TIMER_MarkStop(PHYS_ValidatePos);
+   PS2_ZONE_LAP(zp, "pf:validate");
 
    TIMER_Start(PHYS_StartFrame);
    StartFrame(dt);
    TIMER_MarkStop(PHYS_StartFrame);
+   PS2_ZONE_LAP(zp, "pf:start");
 
    TIMER_Start(PHYS_UpdateControls);
    UpdateControls(dt);
    TIMER_MarkStop(PHYS_UpdateControls);
+   PS2_ZONE_LAP(zp, "pf:controls");
 
    TIMER_Start(PHYS_UpdateDynamics);
    UpdateDynamics(dt);
    TIMER_MarkStop(PHYS_UpdateDynamics);
+   PS2_ZONE_LAP(zp, "pf:dynamics");
 
    TIMER_Start(PHYS_CheckTerrColls);
    CheckTerrainCollisions(0, dt);
    TIMER_MarkStop(PHYS_CheckTerrColls);
+   PS2_ZONE_LAP(zp, "pf:terrcoll");
 
    TIMER_Start(PHYS_CheckObjColls);
    CheckObjectCollisions(0, dt);
    TIMER_MarkStop(PHYS_CheckObjColls);
+   PS2_ZONE_LAP(zp, "pf:objcoll");
 
    TIMER_Start(PHYS_ResColls);
    ResolveCollisions(dt);
    TIMER_MarkStop(PHYS_ResColls);
+   PS2_ZONE_LAP(zp, "pf:resolve");
 
    TIMER_Start(PHYS_UpdatePos);
    UpdatePositions();
    TIMER_MarkStop(PHYS_UpdatePos);
+   PS2_ZONE_LAP(zp, "pf:updpos");
 
 #ifdef PER_FRAME_TIMING
    mprintf("------------------------------------\n");
@@ -6805,6 +6823,7 @@ static void PhysicsFrame(mxs_real dt)
 
    pObjSys->Unlock();
    CreaturePosPropUnlock();
+   PS2_ZONE_END(zp, "pf:unlock");
 }
 
 void PhysClearTimers()

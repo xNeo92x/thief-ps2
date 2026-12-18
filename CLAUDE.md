@@ -45,6 +45,58 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## Night of 2026-12-18 (start room 38-40 fps in the same view, measured on hardware)
+
+All measured in the start room; each change has a `!` toggle in
+`ps2_cmdchan.cpp` (default on) and the image was compared with `!gsshot`.
+- **Hardware square root:** `sqrtf` was newlib's bit-by-bit software loop.
+  `-fno-math-errno` (toolchain flags, also in the CMake cache) makes it the
+  FPU's `sqrt.s`. `-fsingle-precision-constant` was already global.
+- **World polygons** (`ptdrawhw.c`, ~13 us less each):
+  - UV loop inline with prefetch (`!uvinline`); the matrix library loads
+    every float unaligned-safe (`MX_PS2_UNALIGNED`).
+  - Lightmap UVs on the stack instead of two `temp_malloc`s.
+  - `lgd3d_set_texture_wrapping` skips an unchanged sampler (`!wrapskip`):
+    it flushed lgd3d twice per polygon.
+  - Pass cache with 8 entries (`gs_backend.c`, `!mtreuse`): misses came
+    from base texture changes.
+- **Creatures** (50-100 -> ~30 ms/s):
+  - Motion data pointer cached while the motion is locked
+    (`MotDmngeData`, `!motcache`); `DataPeek` took the resource lock per
+    joint.
+  - `quat_slerp` copies at t=0 (frames are whole).
+  - The PLAYTEST `ValidateCreaturePosition` is off (`!cretvalid`).
+- **Config lookups:** cached by name pointer (`config.c`, `!cfgcache`):
+  ~1300 `config_is_defined` per second in game code, ~6 ms/s.
+- **Models:**
+  - MD polygons straight into lgd3d (`md/render.c`, `!mddirect`).
+  - The lgd3d polygon buffer sits in the scratchpad (`!lgdspr`).
+  - Lighting loops vertex-major (`mlight.c`, `!mlvert`): normal and point
+    are read once.
+- **Unaligned traps fixed:**
+  - Mesh vertex weights (`xformseg.c`, ~3300/s with the guard in view;
+    guard 4.5 -> 2.8 ms per frame).
+  - Physics positions (`PhysLoadVecU` in `phutils.h`: `EqualVectors`,
+    `SetLocationVec`, `UpdateMedium`).
+  - No new traps in the start room now.
+- **HUD canvas:** empty in the mission, but scanned every frame. It is now
+  scanned every 4th frame after 8 empty ones (`!ovskip`); Screen Manager
+  30 -> 7 ms/s. Not verified yet: HUD texts (item names, messages) still
+  appear.
+- **Particles and render properties:**
+  - Cached particle group list; idle groups are visited every 4th frame
+    (`!pgcache`).
+  - Per-frame cache for `ObjHasRefs`/`ObjRenderType` (`!propcache`).
+- **Measured and kept as they were:**
+  - The object hiding test costs as much as it saves (`!objhide 0`: same
+    total).
+  - Physics with only the player moving is spread thin (~0.4 ms per frame).
+  - `-O2` for portal/r3d/mm had no effect.
+- The zone table was full again (new zones were dropped silently); it now
+  holds 512.
+- The watchdog prints only after 10 s without frames: a print during the
+  load once coincided with a crash in `_fxio_intr` (`rpc_packet_free`).
+
 ## Late on 2026-12-18 (start room 32-36 fps in this view, measured on hardware)
 
 - MD models (torches, door): only ~1.6 texture switches and ~2 lgd3d
