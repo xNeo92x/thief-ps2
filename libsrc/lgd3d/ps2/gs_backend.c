@@ -325,17 +325,19 @@ static void queue_reserve(int bytes)
 // VU1 data memory layout (qwords), see vu1_lgd3d.vsm.
 #define VU_BATCH 42                     // vertices per batch (14 triangles)
 #define VU_STATE_QW 16                  // A+D state packet per pass, at most
-#define VU_BUF_QW (3 + 2 * VU_STATE_QW + 4 * VU_BATCH)   // input buffer: 203
+#define VU_BUF_QW (5 + 2 * VU_STATE_QW + 4 * VU_BATCH)   // input buffer: 205
 #define VU_BASE 8
 #define VU_OFFSET VU_BUF_QW
 
 extern uint32_t PS2Vu1Lgd3d_CodeStart[], PS2Vu1Lgd3d_CodeEnd[], PS2Vu1Lgd3d_Init[];
+extern uint32_t PS2Vu1Lgd3d_Raw[];
 
 static struct {
    int on;
    uint32_t *buf[2], *end[2];
    int cur;
    uint32_t *p;          // write position, always qword aligned
+   uint32_t *endp;       // end of the current buffer, same segment as p
    uint32_t *seg;        // open CNT tag
    uint32_t *direct;     // open DIRECT code
    uint32_t directQw;
@@ -344,7 +346,12 @@ static struct {
    float cSx, cSy;       // constants in VU memory (scale)
    int constValid;
    uint32_t batches, verts;   // TEMP statistics
+   int rawAddr;          // MSCAL address of the raw-vertex entry
 } V;
+
+// 1: vu_draw copies lgd3d vertices as they are and VU1 computes fog, q and
+// the texture rebase (PS2Vu1Lgd3d_Raw); 0: the EE prepares them (entry 0).
+int g_ps2VuRaw = 1;
 
 static void flush_queue(void);
 
@@ -375,7 +382,7 @@ static inline void vs_word4(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 // Room for qw more qwords plus the segment/END overhead, else kick.
 static inline void vs_ensure(int qw)
 {
-   if (V.p + (qw + 8) * 4 > V.end[V.cur]) flush_queue();
+   if (V.p + (qw + 8) * 4 > V.endp) flush_queue();
 }
 
 static void vs_write_consts(void)
@@ -384,17 +391,34 @@ static void vs_write_consts(void)
    vs_close_direct();
    vs_open_seg();
    // The constants are read by every batch: wait for running ones.
-   vs_word4(VIF_FLUSHE, VIF_STCYCL(1, 1), VIF_NOP, VIF_UNPACK_V4_32(2, 0, 0));
+   vs_word4(VIF_FLUSHE, VIF_STCYCL(1, 1), VIF_NOP, VIF_UNPACK_V4_32(3, 0, 0));
    f = (float *)V.p;
    f[0] = G.sx; f[1] = G.sy; f[2] = -16777215.0f; f[3] = 1.0f;
    f[4] = G.gs->OffsetX / 16.0f; f[5] = G.gs->OffsetY / 16.0f; f[6] = 16777215.0f; f[7] = 0.0f;
-   V.p += 8;
+   f[8] = 1.0f; f[9] = 0.5f; f[10] = 255.5f; f[11] = 1.0f / 1073741824.0f;   // 2^-30
+   V.p += 12;
    V.cSx = G.sx; V.cSy = G.sy; V.constValid = 1;
 }
 
+// The CPU writes the VIF chain through the uncached accelerated segment
+// (0x30000000): stores are merged in the UCAB and never allocate D-cache
+// lines (a cached store miss fills the 64-byte line from memory first, and
+// every vertex writes a fresh line).  Nothing reads the chain back.  When the
+// mode changes, the cache is written back and invalidated first, so no stale
+// cached line of a buffer can be written over the uncached data later.
+int g_ps2VifUcab = 1;   // !ucab 0 writes the chain through the cache
+static int g_vifUcabCur = -1;
+
 static void vs_begin_buffer(void)
 {
-   V.p = V.buf[V.cur];
+   if (g_vifUcabCur != g_ps2VifUcab) {
+      FlushCache(0);
+      g_vifUcabCur = g_ps2VifUcab;
+   }
+   V.p = (uint32_t *)(((uint32_t)V.buf[V.cur] & 0x0FFFFFFFu) |
+                      (g_vifUcabCur ? 0x30000000u : 0u));
+   V.endp = (uint32_t *)(((uint32_t)V.end[V.cur] & 0x0FFFFFFFu) |
+                         (g_vifUcabCur ? 0x30000000u : 0u));
    V.seg = V.direct = NULL;
    V.vuBusy = 0;
    vs_open_seg();
@@ -420,12 +444,26 @@ static uint64_t *vif_gif(int qw)
    return (uint64_t *)r;
 }
 
+// TEMP experiment (!spinpause N): wait loops poll the DMA/VIF registers
+// only every N loop iterations of a short delay, to see whether the polling
+// itself slows other bus traffic (sound to the IOP).
+int g_ps2SpinPause = 0;
+static inline void spin_pause(void)
+{
+   int n = g_ps2SpinPause;
+   while (n-- > 0) __asm__ volatile("nop; nop; nop; nop; nop; nop; nop; nop");
+}
+static inline void wait_gif_dma(void)
+{
+   while (*(volatile uint32_t *)0x1000A000 & 0x100) spin_pause();
+}
+
 static void vs_wait_idle(void)
 {
-   while (*D1_CHCR & 0x100) ;
+   while (*D1_CHCR & 0x100) spin_pause();
    // The DMA ends when the VIF has the last codes; FLUSH there waits for
    // the VU and PATH1, so wait until the VIF is idle with an empty FIFO.
-   while (*VIF1_STAT & 0x1F000003u) ;
+   while (*VIF1_STAT & 0x1F000003u) spin_pause();
 }
 
 static void free_pending(void);
@@ -454,6 +492,7 @@ static void vs_kick(int wait)
    V.p[2] = VIF_NOP; V.p[3] = VIF_FLUSH;
    V.p += 4;
    FlushCache(0);
+   __asm__ volatile("sync.l" ::: "memory");   // drain the UCAB
    *D1_QWC = 0;
    *D1_TADR = (uint32_t)V.buf[V.cur] & 0x0FFFFFFFu;
    *D1_CHCR = 0x145;     // from memory, chain mode, transfer tags' VIF codes, start
@@ -495,22 +534,28 @@ static void vs_init(void)
 {
    const int codeDw = (int)(PS2Vu1Lgd3d_CodeEnd - PS2Vu1Lgd3d_CodeStart) / 2;
    const int initAddr = (int)(PS2Vu1Lgd3d_Init - PS2Vu1Lgd3d_CodeStart) / 2;
+   int at;
    GSQUEUE *q = G.gs->Os_Queue;
    int i;
    V.buf[0] = (uint32_t *)((uint32_t)q->pool[0] & 0x0FFFFFFFu);
    V.buf[1] = (uint32_t *)((uint32_t)q->pool[1] & 0x0FFFFFFFu);
    V.end[0] = (uint32_t *)((uint32_t)q->pool_max[0] & 0x0FFFFFFFu);
    V.end[1] = (uint32_t *)((uint32_t)q->pool_max[1] & 0x0FFFFFFFu);
-   printf("[vu1] pools %p-%p %p-%p code %d dwords init @%d\n", q->pool[0], q->pool_max[0],
-          q->pool[1], q->pool_max[1], codeDw, initAddr);
+   V.rawAddr = (int)(PS2Vu1Lgd3d_Raw - PS2Vu1Lgd3d_CodeStart) / 2;
+   printf("[vu1] pools %p-%p %p-%p code %d dwords init @%d raw @%d\n", q->pool[0], q->pool_max[0],
+          q->pool[1], q->pool_max[1], codeDw, initAddr, V.rawAddr);
    *VIF1_FBRST = 1;      // reset VIF1
    *VIF1_ERR = 0;
    V.cur = 0;
    V.on = 1;
    vs_begin_buffer();
-   // Upload the microprogram (MPG takes at most 256 instructions).
-   vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MPG(codeDw, 0));
-   for (i = 0; i < codeDw * 2; ++i) *V.p++ = PS2Vu1Lgd3d_CodeStart[i];
+   // Upload the microprogram; one MPG takes at most 256 instructions.
+   for (at = 0; at < codeDw; at += 128) {
+      const int k = codeDw - at > 128 ? 128 : codeDw - at;
+      while (((uint32_t)V.p & 15) != 12) *V.p++ = VIF_NOP;   // MPG data on a dword boundary
+      *V.p++ = VIF_MPG(k, at);
+      for (i = 0; i < k * 2; ++i) *V.p++ = PS2Vu1Lgd3d_CodeStart[at * 2 + i];
+   }
    while ((uint32_t)V.p & 15) *V.p++ = VIF_NOP;
    vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(initAddr));
    V.vuBusy = 1;
@@ -571,7 +616,7 @@ static void flush_queue(void)
       // are REF tags into EE buffers that get rewritten right after a flush,
       // so wait until the DMA has read them (otherwise the first canvas
       // strip showed rows of a later strip).
-      dmaKit_wait(DMA_CHANNEL_GIF, 0);
+      wait_gif_dma();
    }
    g_zFlush += gs_cycles() - zt0; ++g_zFlushN;
    ++G.batch;
@@ -1353,10 +1398,11 @@ static inline uint32_t *vu_copy_block(uint32_t *w, const sVuPass *ps)
    return (uint32_t *)q;
 }
 
-static inline uint32_t *vu_tag(uint32_t *w, const sVuPass *ps, int n, int eop)
+static inline uint32_t *vu_tag(uint32_t *w, const sVuPass *ps, int n, int eop, int fan)
 {
    uint64_t *q = (uint64_t *)w;
-   q[0] = GIF_TAG(n, eop, 1, ps->prim, GSKIT_GIF_FLG_PACKED, 3);
+   const uint64_t prim = fan ? (ps->prim & ~(uint64_t)7) | GS_PRIM_PRIM_TRIFAN : ps->prim;
+   q[0] = GIF_TAG(n, eop, 1, prim, GSKIT_GIF_FLG_PACKED, 3);
    q[1] = ((uint64_t)GS_ST) | ((uint64_t)GS_RGBAQ << 4) | ((uint64_t)GS_XYZF2 << 8);
    return w + 4;
 }
@@ -1364,8 +1410,12 @@ static inline uint32_t *vu_tag(uint32_t *w, const sVuPass *ps, int n, int eop)
 #define VU_VERT(i) ((const sPs2LVert *)(vb + stride * (idx ? idx[done + (i)] : done + (i))))
 
 // Triangle list (count vertices, through idx if given) in one or two passes.
+// fan: the count vertices are one triangle fan (count <= VU_BATCH); the GS
+// draws it as PRIM TRIFAN, so each polygon vertex is prepared once instead of
+// once per triangle, and repeating textures are rebased per polygon.
 static void vu_draw(const uint8_t *vb, int stride, const unsigned short *idx, int count,
-                    const sVuPass *p1, const sVuPass *p2, int fogLinear, float fogDist)
+                    const sVuPass *p1, const sVuPass *p2, int fogLinear, float fogDist,
+                    int fan)
 {
    const uint8_t *vlut = G.vertLut, *alut = G.alphaLut;
    const float invDist = fogLinear && fogDist > 0.0f ? 1.0f / fogDist : 0.0f;
@@ -1373,19 +1423,24 @@ static void vu_draw(const uint8_t *vb, int stride, const unsigned short *idx, in
    const int npass = p2 ? 2 : 1;
    const int c1 = p1->nregs ? p1->nregs + 1 : 0, c2 = p2 && p2->nregs ? p2->nregs + 1 : 0;
    uint32_t prevColor = 0, cr = 0, cg = 0, cb = 0, ca = 0;
+   uint32_t vt[16] __attribute__((aligned(16)));
    int havePrev = 0, done = 0;
+   const int raw = g_ps2VuRaw;
+   uint32_t prevSpec = 0;
+   int haveSpec = 0;
 
    if (!V.constValid || V.cSx != G.sx || V.cSy != G.sy) {
       vs_ensure(4);
       vs_write_consts();
    }
-   count -= count % 3;
+   if (!fan) count -= count % 3;
    while (done < count) {
       int n = count - done, i, size;
       uint32_t *w;
       float du1 = 0.0f, dv1 = 0.0f, du2 = 0.0f, dv2 = 0.0f;
+      PS2_ZONE_BEGIN(zv);   // TEMP
       if (n > VU_BATCH) n = VU_BATCH;
-      size = 3 + c1 + c2 + 4 * n;
+      size = 5 + c1 + c2 + 4 * n;
       vs_ensure(size + 2);
       vs_close_direct();
       vs_open_seg();
@@ -1393,34 +1448,74 @@ static void vu_draw(const uint8_t *vb, int stride, const unsigned short *idx, in
       w = V.p;
       w[0] = (uint32_t)c1; w[1] = (uint32_t)npass; w[2] = (uint32_t)n; w[3] = (uint32_t)c2;
       w = vu_copy_block(w + 4, p1);
-      w = vu_tag(w, p1, n, npass == 1);
+      w = vu_tag(w, p1, n, npass == 1, fan);
       if (p2) {
          w = vu_copy_block(w, p2);
-         w = vu_tag(w, p2, n, 1);
+         w = vu_tag(w, p2, n, 1, fan);
       } else {
          // keep the layout: header counts 3 fixed qwords (header, 2 tags)
          w[0] = w[1] = w[2] = w[3] = 0;
          w += 4;
       }
+      {
+         // Raw entry: (invDist, fogOn, rebase1, rebase2), (group, 0, 0, 0).
+         float *h = (float *)w;
+         h[0] = invDist; h[1] = fog ? 1.0f : 0.0f;
+         h[2] = p1->rebase ? 1.0f : 0.0f; h[3] = p2 && p2->rebase ? 1.0f : 0.0f;
+         w[4] = (uint32_t)(fan ? n : 3); w[5] = w[6] = w[7] = 0;
+         w += 8;
+      }
+      PS2_ZONE_LAP(zv, "gs:vuhdr");
+      PS2_ZONE_COUNT("gs:vuvtx", n);
+      if (raw) {
+         const int uvOff1 = p1->uvOff, uvOff2 = p2 ? p2->uvOff : p1->uvOff;
+         for (i = 0; i < n; ++i, w += 16) {
+            const sPs2LVert *s = VU_VERT(i);
+            const uint32_t *sw = (const uint32_t *)s;
+            const uint32_t *a = (const uint32_t *)((const uint8_t *)s + uvOff1);
+            const uint32_t *b = (const uint32_t *)((const uint8_t *)s + uvOff2);
+            vt[0] = sw[0]; vt[1] = sw[1]; vt[2] = sw[2]; vt[3] = sw[3];
+            vt[4] = a[0]; vt[5] = a[1]; vt[6] = b[0]; vt[7] = b[1];
+            if (!havePrev || s->color != prevColor) {
+               const uint32_t c = s->color;
+               prevColor = c; havePrev = 1;
+               vt[8] = vlut[(c >> 16) & 255]; vt[9] = vlut[(c >> 8) & 255];
+               vt[10] = vlut[c & 255]; vt[11] = alut[c >> 24];
+            }
+            if (!haveSpec || s->specular != prevSpec) {
+               prevSpec = s->specular; haveSpec = 1;
+               ((float *)vt)[12] = (float)(prevSpec >> 24);
+            }
+            {
+               uint64_t r0, r1, r2, r3;
+               __asm__ volatile(
+                  "lq %0, 0(%4)\n lq %1, 16(%4)\n lq %2, 32(%4)\n lq %3, 48(%4)\n"
+                  "sq %0, 0(%5)\n sq %1, 16(%5)\n sq %2, 32(%5)\n sq %3, 48(%5)\n"
+                  : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3)
+                  : "r"(vt), "r"(w) : "memory");
+            }
+         }
+      } else
       for (i = 0; i < n; ++i, w += 16) {
          const sPs2LVert *s = VU_VERT(i);
-         float *f = (float *)w;
+         float *f = (float *)vt;
          const float q = s->rhw > 0.0f ? s->rhw : 1.0f;
          const float *uv1 = (const float *)((const uint8_t *)s + p1->uvOff);
          float fg = 0.0f;
-         if (i % 3 == 0 && (p1->rebase || (p2 && p2->rebase))) {
-            const sPs2LVert *b = VU_VERT(i + 1), *c = VU_VERT(i + 2);
+         if ((fan ? i == 0 : i % 3 == 0) && (p1->rebase || (p2 && p2->rebase))) {
+            const int m = fan ? n : 3;
             int k;
             for (k = 0; k < npass; ++k) {
                const sVuPass *ps = k ? p2 : p1;
-               const float *a0, *a1, *a2;
                float mu, mv, du, dv;
+               int e;
                if (!ps->rebase) continue;
-               a0 = (const float *)((const uint8_t *)s + ps->uvOff);
-               a1 = (const float *)((const uint8_t *)b + ps->uvOff);
-               a2 = (const float *)((const uint8_t *)c + ps->uvOff);
-               mu = a0[0]; if (a1[0] < mu) mu = a1[0]; if (a2[0] < mu) mu = a2[0];
-               mv = a0[1]; if (a1[1] < mv) mv = a1[1]; if (a2[1] < mv) mv = a2[1];
+               mu = mv = 1e30f;
+               for (e = 0; e < m; ++e) {
+                  const float *a = (const float *)((const uint8_t *)VU_VERT(i + e) + ps->uvOff);
+                  if (a[0] < mu) mu = a[0];
+                  if (a[1] < mv) mv = a[1];
+               }
                du = (float)(int)mu; if (du > mu) du -= 1.0f;   // floor
                dv = (float)(int)mv; if (dv > mv) dv -= 1.0f;
                if (k) { du2 = du; dv2 = dv; } else { du1 = du; dv1 = dv; }
@@ -1449,10 +1544,23 @@ static void vu_draw(const uint8_t *vb, int stride, const unsigned short *idx, in
             const float *uv2 = (const float *)((const uint8_t *)s + p2->uvOff);
             f[8] = uv2[0] - du2; f[9] = uv2[1] - dv2; f[10] = 1.0f; f[11] = q;
          }
-         w[12] = cr; w[13] = cg; w[14] = cb; w[15] = ca;
+         vt[12] = cr; vt[13] = cg; vt[14] = cb; vt[15] = ca;
+         // The vertex is built in a cached scratch block and stored as four
+         // whole qwords: through the UCAB every load between single-word
+         // stores ends the write gathering, so word stores went out one by
+         // one (TX79 manual 6.x, uncached accelerated stores).
+         {
+            uint64_t r0, r1, r2, r3;
+            __asm__ volatile(
+               "lq %0, 0(%4)\n lq %1, 16(%4)\n lq %2, 32(%4)\n lq %3, 48(%4)\n"
+               "sq %0, 0(%5)\n sq %1, 16(%5)\n sq %2, 32(%5)\n sq %3, 48(%5)\n"
+               : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3)
+               : "r"(vt), "r"(w) : "memory");
+         }
       }
       V.p = w;
-      vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(0));
+      PS2_ZONE_END(zv, "gs:vuloop");
+      vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(raw ? V.rawAddr : 0));
       V.vuBusy = 1;
       ++V.batches; V.verts += n * npass;
       done += n;
@@ -1478,7 +1586,7 @@ int Ps2GsDrawLgd3d(const void *vertices, const unsigned short *indices, int coun
       vu_pass(&ps, 0, NULL, 0, TFX_MODULATE, 0, 24, 0,
               G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
    }
-   vu_draw((const uint8_t *)vertices, 32, indices, count, &ps, NULL, fogLinear, fogDist);
+   vu_draw((const uint8_t *)vertices, 32, indices, count, &ps, NULL, fogLinear, fogDist, 0);
    ++G.statDraws;
    __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
    g_drawCycles += t1 - t0;
@@ -1488,8 +1596,38 @@ int Ps2GsDrawLgd3d(const void *vertices, const unsigned short *indices, int coun
 
 // Base texture plus lightmap (world polygons): vertices of 40 bytes, the
 // lgd3d vertex followed by the lightmap's u, v. Same passes as draw_impl.
+// fan: indices is NULL and count vertices form one triangle fan (at most
+// PS2_VU_FAN_MAX); otherwise count indexed triangle-list vertices.
+int g_ps2WorldFan = 1;   // !fan 0 sends world polygons as triangle lists
+int g_ps2MtReuse = 1;    // !mtreuse 0 rebuilds both passes for every polygon
+
+// The last lightmap draw's passes. World polygons come in runs with the same
+// base texture and lightmap atlas page; while both stay resident in the same
+// queue batch, unchanged, and the render state is the same, their passes
+// (TEX0 with VRAM page and CLUT slot, TEST, ALPHA, ...) are identical.
+static struct {
+   sGsTex *base, *lm;
+   uint32_t batch;
+   int fbp, fbw;
+   sState st;
+   sVuPass a, b;
+   int valid;
+} g_mtc;
+
+static int mt_cache_hit(sGsTex *base, sGsTex *lm)
+{
+   return g_mtc.valid && g_mtc.base == base && g_mtc.lm == lm && g_mtc.batch == G.batch &&
+          base->lastBatch == G.batch && lm->lastBatch == G.batch &&
+          base->vramPage >= 0 && lm->vramPage >= 0 && !base->dirty && !lm->dirty &&
+          lm->lumaSlot >= 0 && G.clutOwner[lm->lumaSlot] == lm && !lm->lumaDirty &&
+          (base->psm != GS_PSM_T8 ||
+           (base->clutSlot >= 0 && G.clutOwner[base->clutSlot] == base && !base->clutDirty)) &&
+          g_mtc.fbp == G.fbp && g_mtc.fbw == G.fbw &&
+          !memcmp(&g_mtc.st, &G.st, sizeof(G.st));
+}
+
 int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int count,
-                     int fogLinear, float fogDist)
+                     int fogLinear, float fogDist, int fan)
 {
    sGsTex *base = G.st.tex[0], *lm = G.st.tex[1];
    sVuPass a, b;
@@ -1497,13 +1635,25 @@ int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int co
    uint32_t t0, t1;
    if (!V.on || !G.open || !vertices || count < 3 || !base || !lm) return 0;
    __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
-   if (G.lightmapAlphaTrick && G.st.blend == kRenderBackendBlendOpaque &&
+   PS2_ZONE_BEGIN(zm);   // TEMP
+   PS2_ZONE_COUNT("gs:mtverts", count);
+   if (g_ps2MtReuse && G.lightmapAlphaTrick && mt_cache_hit(base, lm)) {
+      PS2_ZONE_LAP(zm, "gs:mthit");
+      vu_draw(vb, 40, indices, count, &g_mtc.a, &g_mtc.b, fogLinear, fogDist, fan);
+      PS2_ZONE_LAP(zm, "gs:mtdraw");
+   } else if (G.lightmapAlphaTrick && G.st.blend == kRenderBackendBlendOpaque &&
        ensure_luma(lm) && make_pair_resident(lm, 1, base, 0)) {
       // Pass A: lightmap level -> destination alpha. Pass B: base texture
       // times destination alpha.
+      PS2_ZONE_LAP(zm, "gs:mtres");
       vu_pass(&a, 'A', lm, 1, TFX_DECAL, 1, 32, 1, 0, 0);
       vu_pass(&b, 'B', base, 0, TFX_MODULATE, 0, 24, 1, 1, G.st.fog);
-      vu_draw(vb, 40, indices, count, &a, &b, fogLinear, fogDist);
+      PS2_ZONE_LAP(zm, "gs:mtpass");
+      g_mtc.base = base; g_mtc.lm = lm; g_mtc.batch = G.batch;
+      g_mtc.fbp = G.fbp; g_mtc.fbw = G.fbw; g_mtc.st = G.st;
+      g_mtc.a = a; g_mtc.b = b; g_mtc.valid = 1;
+      vu_draw(vb, 40, indices, count, &a, &b, fogLinear, fogDist, fan);
+      PS2_ZONE_LAP(zm, "gs:mtdraw");
    } else {
       // Fallback (non-grey lightmap or blended surface): base, then a
       // multiply pass using the lightmap's luminance.
@@ -1519,9 +1669,9 @@ int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int co
          vu_pass(&b, 0, lm, 1, TFX_MODULATE, 1, 32, 1, 1, 0);
          G.st.blend = saved; G.st.depthWrite = savedWrite;
       }
-      if (haveBase && haveLm) vu_draw(vb, 40, indices, count, &a, &b, fogLinear, fogDist);
-      else if (haveBase) vu_draw(vb, 40, indices, count, &a, NULL, fogLinear, fogDist);
-      else if (haveLm) vu_draw(vb, 40, indices, count, &b, NULL, fogLinear, fogDist);
+      if (haveBase && haveLm) vu_draw(vb, 40, indices, count, &a, &b, fogLinear, fogDist, fan);
+      else if (haveBase) vu_draw(vb, 40, indices, count, &a, NULL, fogLinear, fogDist, fan);
+      else if (haveLm) vu_draw(vb, 40, indices, count, &b, NULL, fogLinear, fogDist, fan);
    }
    ++G.statDraws;
    __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
@@ -2150,6 +2300,8 @@ static void perf_report(void)
    printf("[perf] convRows=%d rows=%ums upload=%ums sprite=%ums linear=%d ", g_convRows,
           (unsigned)(g_tRows / 294912u), (unsigned)(g_tUpload / 294912u), (unsigned)(g_tSprite / 294912u), g_lutLinear);
    g_convRows = 0; g_tRows = g_tUpload = g_tSprite = 0;
+   { extern void Ps2SndReport(void); Ps2SndReport(); }   // TEMP
+   { extern void Ps2RpcReport(void); Ps2RpcReport(); }   // TEMP
    { extern void Ps2AllocStats(unsigned *, unsigned *); unsigned pg, sb; struct mallinfo mi = mallinfo(); Ps2AllocStats(&pg, &sb); printf("[heap] used=%d arena=%d brk=%p slabPages=%u slabUsed=%u ", mi.uordblks, mi.arena, sbrk(0), pg, sb); }
    { extern void Ps2UnalignedStats(uint32_t *, uint32_t *, uint32_t *); uint32_t n, pc, c; Ps2UnalignedStats(&n, &pc, &c); if (n) printf("[ua] total=%u top=%08x:%u ", (unsigned)n, (unsigned)pc, (unsigned)c); }
    { extern unsigned Ps2StackUsed(void); printf("[stack] %u ", Ps2StackUsed()); }
@@ -2225,8 +2377,8 @@ static void wait_blit(void)
    {
       uint32_t t0 = gs_cycles();
       uint32_t waited;
-      while (g_blitPending) ;
-      dmaKit_wait(DMA_CHANNEL_GIF, 0);
+      while (g_blitPending) spin_pause();
+      wait_gif_dma();
       waited = gs_cycles() - t0;
       P.vsync += waited;
       g_blitWaited += waited;

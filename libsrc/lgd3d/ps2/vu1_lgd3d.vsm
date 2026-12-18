@@ -11,7 +11,9 @@
 ;   next           pass 1 GIF tag (PACKED, NREG 3: ST, RGBAQ, XYZF2; PRE=1
 ;                  with PRIM, NLOOP = n; EOP=1 if it is the last pass)
 ;   next c2 + 1    pass 2 state and tag, as for pass 1 (only with 2 passes)
-;   then per vertex:
+;   next 2         raw entry only: (invDist, fogOn, rebase1, rebase2) floats
+;                  and (group, 0, 0, 0) int; unused by entry 0
+;   then per vertex (entry 0):
 ;                  qw 0: x, y, z (0..1, 1 = near), fog (0..255.99)  floats
 ;                  qw 1: u, v, 1, q of pass 1                      floats
 ;                  qw 2: u, v, 1, q of pass 2 (unused with 1 pass) floats
@@ -25,7 +27,7 @@
 ; XYZF2 = ftoi4(x*sx + ox, y*sy + oy, (1 - z) * 16777215, fog): 12.4 fixed
 ; point X/Y, Z in bits 4..27 and F in bits 4..11 as PACKED XYZF2 wants.
 ;
-; The output goes to one of two buffers (qw 414 and 700, 286 each),
+; The output goes to one of two buffers (qw 418 and 704, 286 each),
 ; alternated through VI05 so a buffer is never rewritten while the GIF still
 ; reads it, and is sent with one XGKICK. VI05 persists between runs; the
 ; init entry sets it once.
@@ -36,13 +38,30 @@
 ;
 ; Entry points (MSCAL takes the address in 8-byte units):
 ;   0                      draw a batch
+;   PS2Vu1Lgd3d_Raw        draw a batch of raw vertices (see below)
 ;   PS2Vu1Lgd3d_Init       set VI05
+;
+; Raw vertices (PS2Vu1Lgd3d_Raw): the EE only copies the lgd3d vertex.
+;   qw 0: x, y, z, rhw                          floats, as lgd3d has them
+;   qw 1: u, v of pass 1, u, v of pass 2          floats
+;   qw 2: R, G, B, A, already GS-scaled          int32
+;   qw 3: x = specular alpha (fog level 0..255)  float
+; Per vertex VU1 computes q = max(rhw, 2^-30) (q = 1 before; the GS uses
+; S/Q, so only the ratio matters), the linear fog
+;   fog = fogOn * min(255.5, specA * clamp(1 - invDist / q, 0, 1) + 0.5)
+; and rebases repeating textures: the integer part (truncated) of the first
+; vertex's u, v of each group (3 = triangle list, n = one fan) is subtracted
+; from the group's vertices, times rebase1/rebase2 (1 = repeat, 0 = clamp).
+; Constant qw 2: (1, 0.5, 255.5, 2^-30).
+; More registers: VF07 specular, VF08 fog, VF12 rebase offset, VF16 batch
+; floats, VF17 constants, VI14 vertices left in the group, VI15 group size.
 
 		.vu
 		.align 4
 		.global	PS2Vu1Lgd3d_CodeStart
 		.global	PS2Vu1Lgd3d_CodeEnd
 		.global	PS2Vu1Lgd3d_Init
+		.global	PS2Vu1Lgd3d_Raw
 PS2Vu1Lgd3d_CodeStart:
 		NOP						xtop		VI01
 		NOP						lq.xyzw		VF10,0(VI00)
@@ -51,13 +70,13 @@ PS2Vu1Lgd3d_CodeStart:
 		NOP						ilw.y		VI11,0(VI01)
 		NOP						ilw.z		VI12,0(VI01)
 		NOP						ilw.w		VI13,0(VI01)
-		NOP						iaddiu		VI06,VI00,1114
+		NOP						iaddiu		VI06,VI00,1122
 		NOP						isub		VI05,VI06,VI05
 		NOP						iaddiu		VI04,VI05,0
 		NOP						iaddiu		VI02,VI01,1
 		NOP						iadd		VI08,VI01,VI10
 		NOP						iadd		VI08,VI08,VI13
-		NOP						iaddiu		VI08,VI08,3
+		NOP						iaddiu		VI08,VI08,5
 		NOP						iaddiu		VI03,VI10,1
 copy1:
 		NOP						lq.xyzw		VF01,0(VI02)
@@ -133,8 +152,149 @@ kick:
 		NOP						xgkick		VI05
 		NOP[E]						NOP
 		NOP						NOP
+PS2Vu1Lgd3d_Raw:
+		NOP						xtop		VI01
+		NOP						lq.xyzw		VF10,0(VI00)
+		NOP						lq.xyzw		VF11,1(VI00)
+		NOP						lq.xyzw		VF17,2(VI00)
+		NOP						ilw.x		VI10,0(VI01)
+		NOP						ilw.y		VI11,0(VI01)
+		NOP						ilw.z		VI12,0(VI01)
+		NOP						ilw.w		VI13,0(VI01)
+		NOP						iaddiu		VI06,VI00,1122
+		NOP						isub		VI05,VI06,VI05
+		NOP						iaddiu		VI04,VI05,0
+		NOP						iaddiu		VI02,VI01,1
+		NOP						iadd		VI08,VI01,VI10
+		NOP						iadd		VI08,VI08,VI13
+		NOP						iaddiu		VI08,VI08,5
+		NOP						iaddiu		VI03,VI10,1
+		NOP						lq.xyzw		VF16,-2(VI08)
+		NOP						ilw.x		VI15,-1(VI08)
+rcopy1:
+		NOP						lq.xyzw		VF01,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddi		VI03,VI03,-1
+		NOP						sq.xyzw		VF01,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						ibne		VI03,VI00,rcopy1
+		NOP						NOP
+		NOP						iaddiu		VI07,VI08,0
+		NOP						iaddiu		VI09,VI12,0
+		NOP						iaddiu		VI14,VI00,0
+		NOP						ibeq		VI09,VI00,rpass2
+		NOP						NOP
+rloop1:
+		NOP						lq.xyzw		VF02,0(VI07)
+		NOP						lq.xyzw		VF03,1(VI07)
+		NOP						lq.xyzw		VF04,2(VI07)
+		NOP						lq.xyzw		VF07,3(VI07)
+		NOP						ibne		VI14,VI00,rkeep1
+		NOP						NOP
+		ftoi0.xy	VF12,VF03			NOP
+		itof0.xy	VF12,VF12			NOP
+		mulz.xy		VF12,VF12,VF16z			NOP
+		NOP						iaddiu		VI14,VI15,0
+rkeep1:
+		maxw.w		VF02,VF02,VF17w			NOP
+		sub.xy		VF03,VF03,VF12			NOP
+		NOP						div		Q,VF00w,VF02w
+		mulw.xy		VF05,VF03,VF02w			NOP
+		addw.z		VF05,VF00,VF02w			NOP
+		NOP						waitq
+		mulq.x		VF08,VF16,Q			NOP
+		sub.x		VF08,VF17,VF08			NOP
+		maxx.x		VF08,VF08,VF00x			NOP
+		minix.x		VF08,VF08,VF17x			NOP
+		mulx.x		VF08,VF08,VF07x			NOP
+		addy.x		VF08,VF08,VF17y			NOP
+		miniz.x		VF08,VF08,VF17z			NOP
+		muly.x		VF08,VF08,VF16y			NOP
+		addx.w		VF02,VF11,VF08x			NOP
+		maxx.z		VF02,VF02,VF00x			NOP
+		miniw.z		VF02,VF02,VF00w			NOP
+		mul.xyzw	VF06,VF02,VF10			NOP
+		add.xyzw	VF06,VF06,VF11			NOP
+		ftoi4.xyzw	VF06,VF06			NOP
+		NOP						sq.xyzw		VF05,0(VI04)
+		NOP						sq.xyzw		VF04,1(VI04)
+		NOP						sq.xyzw		VF06,2(VI04)
+		NOP						iaddi		VI14,VI14,-1
+		NOP						iaddiu		VI07,VI07,4
+		NOP						iaddiu		VI04,VI04,3
+		NOP						iaddi		VI09,VI09,-1
+		NOP						NOP
+		NOP						ibne		VI09,VI00,rloop1
+		NOP						NOP
+rpass2:
+		NOP						iaddi		VI11,VI11,-1
+		NOP						NOP
+		NOP						ibeq		VI11,VI00,rkick
+		NOP						NOP
+		NOP						iaddiu		VI03,VI13,1
+rcopy2:
+		NOP						lq.xyzw		VF01,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddi		VI03,VI03,-1
+		NOP						sq.xyzw		VF01,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						ibne		VI03,VI00,rcopy2
+		NOP						NOP
+		NOP						iaddiu		VI07,VI08,0
+		NOP						iaddiu		VI09,VI12,0
+		NOP						iaddiu		VI14,VI00,0
+		NOP						ibeq		VI09,VI00,rkick
+		NOP						NOP
+rloop2:
+		NOP						lq.xyzw		VF02,0(VI07)
+		NOP						lq.xyzw		VF03,1(VI07)
+		NOP						lq.xyzw		VF04,2(VI07)
+		NOP						lq.xyzw		VF07,3(VI07)
+		NOP						mr32.xyzw	VF03,VF03
+		NOP						mr32.xyzw	VF03,VF03
+		NOP						ibne		VI14,VI00,rkeep2
+		NOP						NOP
+		ftoi0.xy	VF12,VF03			NOP
+		itof0.xy	VF12,VF12			NOP
+		mulw.xy		VF12,VF12,VF16w			NOP
+		NOP						iaddiu		VI14,VI15,0
+rkeep2:
+		maxw.w		VF02,VF02,VF17w			NOP
+		sub.xy		VF03,VF03,VF12			NOP
+		NOP						div		Q,VF00w,VF02w
+		mulw.xy		VF05,VF03,VF02w			NOP
+		addw.z		VF05,VF00,VF02w			NOP
+		NOP						waitq
+		mulq.x		VF08,VF16,Q			NOP
+		sub.x		VF08,VF17,VF08			NOP
+		maxx.x		VF08,VF08,VF00x			NOP
+		minix.x		VF08,VF08,VF17x			NOP
+		mulx.x		VF08,VF08,VF07x			NOP
+		addy.x		VF08,VF08,VF17y			NOP
+		miniz.x		VF08,VF08,VF17z			NOP
+		muly.x		VF08,VF08,VF16y			NOP
+		addx.w		VF02,VF11,VF08x			NOP
+		maxx.z		VF02,VF02,VF00x			NOP
+		miniw.z		VF02,VF02,VF00w			NOP
+		mul.xyzw	VF06,VF02,VF10			NOP
+		add.xyzw	VF06,VF06,VF11			NOP
+		ftoi4.xyzw	VF06,VF06			NOP
+		NOP						sq.xyzw		VF05,0(VI04)
+		NOP						sq.xyzw		VF04,1(VI04)
+		NOP						sq.xyzw		VF06,2(VI04)
+		NOP						iaddi		VI14,VI14,-1
+		NOP						iaddiu		VI07,VI07,4
+		NOP						iaddiu		VI04,VI04,3
+		NOP						iaddi		VI09,VI09,-1
+		NOP						NOP
+		NOP						ibne		VI09,VI00,rloop2
+		NOP						NOP
+rkick:
+		NOP						xgkick		VI05
+		NOP[E]						NOP
+		NOP						NOP
 PS2Vu1Lgd3d_Init:
-		NOP						iaddiu		VI05,VI00,700
+		NOP						iaddiu		VI05,VI00,704
 		NOP[E]						NOP
 		NOP						NOP
 		.align 4

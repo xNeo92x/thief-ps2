@@ -326,6 +326,27 @@ void objmodelIncRef(int idx)
 
 static BOOL FreeModel(int idx,BOOL drop);
 
+#ifdef DARK_PLATFORM_PS2
+// Model tweqs (torch flames) switch an object between a few models many
+// times a second.  When an object leaves a model nobody else uses, its refs
+// drop to 0 and the model was freed with its textures, then loaded again on
+// the next switch back (~580 us per switch on the PS2).  The last few models
+// that reached 0 refs stay loaded; one is freed when it falls out of this
+// ring and still has 0 refs.  An entry is honoured only while its handle
+// still holds the same resource.
+// Off by default: with it on, torches were drawn wrong on hardware
+// (2026-12-18, cause unknown).  !modelkeep 1 turns it on.
+int g_ps2ModelKeep = 0;
+#define PS2_MODEL_KEEP 32
+static struct { int idx; IRes *res; } g_modelKeep[PS2_MODEL_KEEP];
+static int g_modelKeepNext;
+
+static void ModelKeepClear(void)
+{
+   memset(g_modelKeep, 0, sizeof(g_modelKeep));
+}
+#endif
+
 void objmodelDecRef(int idx)
 {
    VALIDATE_MH_INDEX(idx,"objmodelDecRef");
@@ -340,7 +361,23 @@ void objmodelDecRef(int idx)
 
    g_aModelHandles[idx].refs--;
    if (g_aModelHandles[idx].refs==0)
+   {
+#ifdef DARK_PLATFORM_PS2
+      if (g_ps2ModelKeep && g_aModelHandles[idx].mhandle != NULL)
+      {
+         int old = g_modelKeep[g_modelKeepNext].idx;
+         IRes *oldRes = g_modelKeep[g_modelKeepNext].res;
+         if (oldRes && g_aModelHandles[old].used && g_aModelHandles[old].mhandle == oldRes
+             && g_aModelHandles[old].refs == 0)
+            FreeModel(old,FALSE);
+         g_modelKeep[g_modelKeepNext].idx = idx;
+         g_modelKeep[g_modelKeepNext].res = g_aModelHandles[idx].mhandle;
+         g_modelKeepNext = (g_modelKeepNext + 1) % PS2_MODEL_KEEP;
+         return;
+      }
+#endif
       FreeModel(idx,FALSE);
+   }
 }
 
 static int GetFreeModelIndex(void)
@@ -987,6 +1024,9 @@ void objmodelReset(void)
 void objmodelFreeAllModels()
 {
    int i;
+#ifdef DARK_PLATFORM_PS2
+   ModelKeepClear();
+#endif
    for(i = 0; i < MAX_OBJMODELS; ++i)
       FreeModel(i,TRUE);
 }
@@ -1175,6 +1215,51 @@ void objmodel_set_debug_tex(int type)
 
 // Have we already loaded a model with this name?  If so, return the
 // idx.
+#ifdef DARK_PLATFORM_PS2
+#include <strings.h>
+#include <ps2zone.h>   // TEMP
+// Model tweqs (torch flames etc.) switch between the same few models many
+// times a second; each switch looked the name up in the resource manager
+// (~290 us on the PS2).  Remember recent name -> index results; an entry
+// counts only while its handle still holds the same resource under the
+// same name, so a freed or reused handle is never returned.
+#define PS2_MIDX_CACHE 16
+static struct { char name[32]; int idx; IRes *res; } g_midxCache[PS2_MIDX_CACHE];
+static int g_midxNext;
+
+static int midx_cache_find(const char *objName)
+{
+   int i;
+   for (i = 0; i < PS2_MIDX_CACHE; ++i)
+   {
+      int idx = g_midxCache[i].idx;
+      if (g_midxCache[i].res && strcasecmp(g_midxCache[i].name, objName) == 0)
+      {
+         if (IS_VALID_MH_INDEX(idx) && g_aModelHandles[idx].used == TRUE
+             && g_aModelHandles[idx].mhandle == g_midxCache[i].res
+             && strcasecmp((const char *)IRes_GetName(g_midxCache[i].res), objName) == 0)
+         {
+            PS2_ZONE_COUNT("om:midxhit", 1);   // TEMP
+            return idx;
+         }
+         PS2_ZONE_COUNT("om:midxstale", 1);   // TEMP
+         g_midxCache[i].res = NULL;
+         return MIDX_INVALID;
+      }
+   }
+   return MIDX_INVALID;
+}
+
+static void midx_cache_add(const char *objName, int idx, IRes *res)
+{
+   if (strlen(objName) >= sizeof(g_midxCache[0].name)) return;
+   strcpy(g_midxCache[g_midxNext].name, objName);
+   g_midxCache[g_midxNext].idx = idx;
+   g_midxCache[g_midxNext].res = res;
+   g_midxNext = (g_midxNext + 1) % PS2_MIDX_CACHE;
+}
+#endif
+
 int objmodelGetIdx(char *objName)
 {
    IResMan *pResMan;
@@ -1185,6 +1270,12 @@ int objmodelGetIdx(char *objName)
    i = FindFXHandleByName(objName);
    if (i != -1 && g_aFXHandle[i].set)
       return g_aFXHandle[i].idx;
+
+#ifdef DARK_PLATFORM_PS2
+   idx = midx_cache_find(objName);
+   if (idx != MIDX_INVALID)
+      return idx;
+#endif
 
    // First, try checking whether we already have this resource loaded.
    pResMan = AppGetObj(IResMan);
@@ -1199,6 +1290,9 @@ int objmodelGetIdx(char *objName)
           && g_aModelHandles[idx].used == TRUE
           && g_aModelHandles[idx].mhandle == pRes)
       {
+#ifdef DARK_PLATFORM_PS2
+         midx_cache_add(objName, idx, pRes);
+#endif
          SafeRelease(pRes);
          return idx;
       }

@@ -5,6 +5,7 @@
  * $Date: 1997/06/02 16:46:58 $
  *
  */
+#include <ps2zone.h>
 #include <lg.h>
 #include <mouse.h>
 #include <kb.h>
@@ -695,15 +696,18 @@ errtype uiSetKeyboardPolling(ubyte* codes)
 void ui_poll_keyboard(void)
 {
    uchar *key;
-   for (key = ui_poll_keys; *key != KBC_NONE; key++)
+   for (key = ui_poll_keys; *key != KBC_NONE; key++) {
+      PS2_ZONE_COUNT("ui:pollkeyn", 1);   // TEMP
       if (kb_state(*key) == KBS_DOWN)
       {
+         PS2_ZONE_COUNT("ui:keydown", 1);   // TEMP
          uiPollKeyEvent ev;
          ev.type = UI_EVENT_KBD_POLL;
          ev.action = KBS_DOWN;
          ev.scancode = *key;
          uiDispatchEvent((uiEvent*)&ev);
       }
+   }
 }
 
 void ui_pop_up_keys(void)
@@ -740,10 +744,30 @@ errtype uiMakeMotionEvent(uiMouseEvent* ev)
 }
 
 // Generate a fake mouse motion event and send it along...
+#ifdef DARK_PLATFORM_PS2
+// In game mode the UI dispatches a mouse motion event every frame.  The
+// input binder turns it into bound commands (mlook, mturn), each running
+// "echo $freelook" / "echo $mouse_sensitivity" through the command parser:
+// ~1.2 ms per frame on the PS2.  The PS2 has no mouse; when the position
+// and buttons are the same as at the last dispatched poll the event carries
+// no motion, so it is skipped.  !mousepoll 1 dispatches every frame again.
+int g_ps2MousePollAlways = 0;
+#endif
+
 Point ui_poll_mouse_position(void)
 {
    uiMouseEvent ev;
+#ifdef DARK_PLATFORM_PS2
+   static Point lastPos = { -32768, -32768 };
+   static short lastButtons = -1;
+#endif
    uiMakeMotionEvent(&ev);
+#ifdef DARK_PLATFORM_PS2
+   if (!g_ps2MousePollAlways && PointsEqual(ev.pos, lastPos) && ev.buttons == lastButtons)
+      return ev.pos;
+   lastPos = ev.pos;
+   lastButtons = ev.buttons;
+#endif
    uiDispatchEvent((uiEvent *)(&ev));
    return ev.pos;
 }
@@ -831,8 +855,10 @@ errtype uiPoll(void)
     extern Point LastCursorPos;
    extern struct _cursor* LastCursor;
    extern void ui_update_cursor(Point pos);
+   PS2_ZONE_BEGIN(zu);   // TEMP
 
    call_deferred();
+   PS2_ZONE_LAP(zu, "ui:deferred");
 
    mouse_set_velocity(0,0);
    if (uiJoystickMouseEmulation)
@@ -867,6 +893,7 @@ errtype uiPoll(void)
 #endif // BURN_QUEUE
 
 //   ui_mouse_get_xy(&ui_mousestate.x,&ui_mousestate.y);
+   PS2_ZONE_LAP(zu, "ui:queue");
    mouse_get_xy(&ui_mousestate.x,&ui_mousestate.y);
 
 
@@ -935,12 +962,15 @@ errtype uiPoll(void)
          else msdone = TRUE;
       }
    }
+   PS2_ZONE_LAP(zu, "ui:events");
    if (poll_mouse_motion)
    {
       ui_mousestate = ui_poll_mouse_position();
    }
+   PS2_ZONE_LAP(zu, "ui:mousepos");
    if (ui_poll_keys != NULL && (uiGlobalEventMask & UI_EVENT_KBD_POLL))
       ui_poll_keyboard();
+   PS2_ZONE_LAP(zu, "ui:pollkeys");
    ui_flush_mouse_events(mouse_get_time(),ui_mousestate);
    if (!PointsEqual(ui_mousestate,last_mouse))
    {
@@ -949,7 +979,9 @@ errtype uiPoll(void)
    }
 
 out:
+   PS2_ZONE_LAP(zu, "ui:cursor");
    call_deferred();
+   PS2_ZONE_END(zu, "ui:deferred2");
 
    return err;
 }

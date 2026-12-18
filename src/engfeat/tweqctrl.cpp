@@ -64,6 +64,7 @@
 #include <iobjnet.h>
 #include <netmsg.h>
 
+#include <ps2zone.h>
 #include <dbmem.h>
 #include <vhot.h>
 
@@ -667,24 +668,22 @@ int processTweqModels(ObjID obj, void* state , int ms)
    int toast_me=TWEQ_STATUS_QUO;
 
 #ifdef NEW_NETWORK_ENABLED
-   // Don't do tweqing of proxy objects.
-   // @TBD: this is potentially called frame-by-frame; should we store
-   // pNetManager and pObjectSystem?
-   AutoAppIPtr(NetManager);
-   if (pNetManager->Networking()) {
-      AutoAppIPtr(ObjectNetworking);
-      if (pObjectNetworking->ObjIsProxy(obj)) {
-         return toast_me;
-      }
-   }
+   // Don't do tweqing of proxy objects.  Uses the interfaces cached at
+   // init (as tweq_process_needed does): AutoAppIPtr's aggregate lookup
+   // cost ~100 us per call on the PS2, every frame for each running tweq.
+   if (g_pNetMan->Networking() && g_pObjNet->ObjIsProxy(obj))
+      return toast_me;
 #endif
 
+   PS2_ZONE_BEGIN(zc);   // TEMP
    if (!PROPERTY_GET(tweq_models_prop,obj,&mds_cfg))
    {
       Warning(("Cant get ModelCfg for obj %s\n",ObjEditName(obj)));      
       return toast_me;
    }
+   PS2_ZONE_LAP(zc, "tw:getcfg");
    if (!tweq_process_needed(&mds_cfg->cfg,obj)) return toast_me;
+   PS2_ZONE_END(zc, "tw:needed");
    addTime(&twq_state->tm_info.cur_time,ms,&mds_cfg->cfg);  //need to pass jitter/curve flags in here!
    while ((toast_me==TWEQ_STATUS_QUO)&&(twq_state->tm_info.cur_time>TWEQ_DURATION(&mds_cfg->cfg)))
    {  // go to next model
@@ -706,6 +705,17 @@ int processTweqModels(ObjID obj, void* state , int ms)
    if (!tweq_halt_is_killtype(toast_me))
    {  // turn the name into a model number, set the property, all here
       int misc_flag = mds_cfg->cfg.flg_misc;
+      // Setting the model name property runs its listeners (model lookup,
+      // render data): ~200 us per object on the PS2.  Most frames the frame
+      // index has not moved, so leave an unchanged model alone.
+      char cur_name[64];
+      PS2_ZONE_BEGIN(zg);   // TEMP
+      BOOL same = ObjGetModelName(obj,cur_name) &&
+          strcmp(cur_name,mds_cfg->names[TWEQ_FRAME(twq_state)].text)==0;
+      PS2_ZONE_END(zg, "tw:getname");
+      if (same)
+         return toast_me;
+      PS2_ZONE_COUNT("tw:setname", 1);   // TEMP
       if (misc_flag&(TWEQ_MC_ANCHOR | TWEQ_MC_VHOT))
       {
          mxs_vector init_anchor;
@@ -911,14 +921,25 @@ static enum eTweqType cur_type;
 // hmmm... maybe this should be a #define
 // especially as we want the flags field to know if we are a sim object, and should filter on were
 //   we drawn in the world... hmmm....
+// TRUE when the object is still around and its tweq ran this frame: only
+// then can its state have changed and need TouchValue (listeners).  A
+// stopped tweq's state is untouched; the training mission iterates ~180
+// model tweqs per frame with ~6 running, and touching every one cost
+// ~1.3 ms per frame on the PS2.
 static BOOL actOnObj(ObjID obj, sTweqBaseState *state, int (*process_call)(ObjID obj, void *data, int ms))
 {
    BOOL remains=TRUE; // is the obj still around
+   BOOL ran=FALSE;
    
+   PS2_ZONE_COUNT("tw:objs", 1);   // TEMP
    if (!OBJ_IS_ABSTRACT(obj))
       if (state->flg_anim&TWEQ_AS_ONOFF)   // if we are off, dont run
       {
+         PS2_ZONE_COUNT("tw:active", 1);   // TEMP
+         ran=TRUE;
+         PS2_ZONE_BEGIN(zq);   // TEMP
          int rv=(*process_call)(obj,state,cur_ms);
+         PS2_ZONE_END(zq, "tw:proc");
          if (rv!=TWEQ_STATUS_QUO)
          {
             if (rv==TWEQ_HALT_STOP)
@@ -939,7 +960,7 @@ static BOOL actOnObj(ObjID obj, sTweqBaseState *state, int (*process_call)(ObjID
             }
          }
       }
-   return remains;
+   return remains && ran;
 }
 
 // do the thing!
@@ -967,82 +988,100 @@ void RunAllTweqs(int ms)
 
    cur_type=kTweqTypeScale;
    cur_prop=(IProperty *)tweq_scalestate_prop;   // Scale 
+   { PS2_ZONE_BEGIN(zt);   // TEMP
    IProperty_IterStart(tweq_scalestate_prop,&iter);
    while (PROPERTY_ITER_NEXT_VALUE(tweq_scalestate_prop,&iter,&obj,&tweq_vector))
       if (actOnObj(obj,&tweq_vector->state,processTweqScale))
          tweq_scalestate_prop->TouchValue(obj,tweq_vector);
    IProperty_IterStop(tweq_scalestate_prop,&iter);
+   PS2_ZONE_END(zt, "tw:scale"); }
    
    cur_type=kTweqTypeRotate;
    cur_prop=(IProperty *)tweq_rotatestate_prop;  // Rotate
+   { PS2_ZONE_BEGIN(zt);   // TEMP
    IProperty_IterStart(tweq_rotatestate_prop,&iter);
    while (PROPERTY_ITER_NEXT_VALUE(tweq_rotatestate_prop,&iter,&obj,&tweq_vector))
       if (actOnObj(obj,&tweq_vector->state,processTweqRotate))
          tweq_rotatestate_prop->TouchValue(obj,tweq_vector);   
    IProperty_IterStop(tweq_rotatestate_prop,&iter);
+   PS2_ZONE_END(zt, "tw:rotate"); }
 
    cur_type=kTweqTypeJoints;
    cur_prop=(IProperty *)tweq_jointsstate_prop;  // Joints
+   { PS2_ZONE_BEGIN(zt);   // TEMP
    IProperty_IterStart(tweq_jointsstate_prop,&iter);
    while (PROPERTY_ITER_NEXT_VALUE(tweq_jointsstate_prop,&iter,&obj,&tweq_joints))
       if (actOnObj(obj,&tweq_joints->state,processTweqJoints))
          tweq_jointsstate_prop->TouchValue(obj,tweq_joints);
    IProperty_IterStop(tweq_jointsstate_prop,&iter);           
+   PS2_ZONE_END(zt, "tw:joints"); }
 
    cur_type=kTweqTypeModels;   
    cur_prop=(IProperty *)tweq_modelsstate_prop;  // models
+   { PS2_ZONE_BEGIN(zt);   // TEMP
    IProperty_IterStart(tweq_modelsstate_prop,&iter);
    while (PROPERTY_ITER_NEXT_VALUE(tweq_modelsstate_prop,&iter,&obj,&tweq_simple))
       if (actOnObj(obj,&tweq_simple->state,processTweqModels))
          tweq_modelsstate_prop->TouchValue(obj,tweq_simple);
    IProperty_IterStop(tweq_modelsstate_prop,&iter);
+   PS2_ZONE_END(zt, "tw:models"); }
 
    cur_type=kTweqTypeDelete;   
    cur_prop=(IProperty *)tweq_deletestate_prop;  // delete
+   { PS2_ZONE_BEGIN(zt);   // TEMP
    IProperty_IterStart(tweq_deletestate_prop,&iter);
    while (PROPERTY_ITER_NEXT_VALUE(tweq_deletestate_prop,&iter,&obj,&tweq_simple))
       if (actOnObj(obj,&tweq_simple->state,processTweqDelete))
          tweq_deletestate_prop->TouchValue(obj,tweq_simple);
    IProperty_IterStop(tweq_deletestate_prop,&iter);
+   PS2_ZONE_END(zt, "tw:delete"); }
 
 
    cur_type=kTweqTypeFlicker;
    cur_prop=(IProperty *)tweq_flickerstate_prop; // flicker
+   { PS2_ZONE_BEGIN(zt);   // TEMP
    IProperty_IterStart(tweq_flickerstate_prop,&iter);
    while (PROPERTY_ITER_NEXT_VALUE(tweq_flickerstate_prop,&iter,&obj,&tweq_simple))
       if (actOnObj(obj,&tweq_simple->state,processTweqFlicker))
          tweq_flickerstate_prop->TouchValue(obj,tweq_simple);
    IProperty_IterStop(tweq_flickerstate_prop,&iter);
+   PS2_ZONE_END(zt, "tw:flicker"); }
 
    cur_type=kTweqTypeLock;
    cur_prop=(IProperty *)tweq_lockstate_prop; // lock
+   { PS2_ZONE_BEGIN(zt);   // TEMP
    IProperty_IterStart(tweq_lockstate_prop,&iter);
    while (PROPERTY_ITER_NEXT_VALUE(tweq_lockstate_prop,&iter,&obj,&tweq_lock))
       if (actOnObj(obj,&tweq_lock->state,processTweqLock))
          tweq_lockstate_prop->TouchValue(obj,tweq_lock);
    IProperty_IterStop(tweq_lockstate_prop,&iter);
+   PS2_ZONE_END(zt, "tw:lock"); }
 
 
    cur_type=kTweqTypeEmitter;   
    cur_prop=(IProperty *)tweq_emitterstate_prop; // emitter
    emit_cfg_prop = tweq_emitter_prop;
+   { PS2_ZONE_BEGIN(zt);   // TEMP
    IProperty_IterStart(tweq_emitterstate_prop,&iter);
    while (PROPERTY_ITER_NEXT_VALUE(tweq_emitterstate_prop,&iter,&obj,&tweq_simple))
       if (actOnObj(obj,&tweq_simple->state,processTweqEmitter))
          tweq_emitterstate_prop->TouchValue(obj,tweq_simple);   
    IProperty_IterStop(tweq_emitterstate_prop,&iter);
+   PS2_ZONE_END(zt, "tw:emitter"); }
 
    for (i=0; i < NUM_EXTRA_EMITTERS; ++i)
    {
       cur_type=kTweqTypeNull;
       cur_prop=(IProperty *)tweq_extra_emitterstate_prop[i]; // extra emitters
       emit_cfg_prop = tweq_extra_emitter_prop[i];
+      PS2_ZONE_BEGIN(zt);   // TEMP
       IProperty_IterStart(cur_prop,&iter);
       while (PROPERTY_ITER_NEXT_VALUE(tweq_extra_emitterstate_prop[i],
                    &iter,&obj,&tweq_simple))
          if (actOnObj(obj,&tweq_simple->state,processTweqEmitter))
             tweq_extra_emitterstate_prop[i]->TouchValue(obj,tweq_simple);   
       IProperty_IterStop(cur_prop,&iter);
+      PS2_ZONE_END(zt, "tw:xemit");
    }
 
    do_launches(); 

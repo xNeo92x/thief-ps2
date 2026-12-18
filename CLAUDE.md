@@ -45,7 +45,32 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## Where it stands (2026-12-17, evening)
+## Where it stands (2026-12-18, evening)
+
+**2026-12-18 (all on hardware):** start room 39-40 fps (avgwork ~25 ms),
+game data from the internal SSD, sound works.
+- SSD: the PSBBN drive's exFAT partition (`OPL`, ata0p3) is `mass0:`;
+  `OPL:/THIEF` holds a copy of the game data. USB modules load only when the
+  SSD has no data (a USB mount during the first SSD write hung once).
+- Sound: audsrv's EE callback thread runs at priority 96, below the game
+  thread (64), so the IOP got ~20% of the data (distorted sound).
+  `cPs2SndMixer::Init` raises it to 31. The user's monitor has no audio;
+  listen on the TV. `tools/ps2/audio_test` is a stand-alone audsrv tone test.
+- Heap: slab pages come in 256 KB chunks with a free page list
+  (`ps2_alloc.c`); single 8 KB memaligns fragmented the heap so SIM.PCX
+  (in-game menu) found no 300 KB block.
+- Low-level UI: game-mode mouse poll dispatched only on change (~1.2 ms per
+  frame through the command parser). Tweqs: TouchValue only for tweqs that
+  ran; model tweqs set the model only when the name changes; a name->index
+  cache in `objmodelGetIdx`. Sound re-propagation skipped while player,
+  facing and source are unmoved (forced every 8 frames).
+- World/VU: cell-point pool (portal.c), fans to VU1, lightmap-pass reuse,
+  UCAB VIF writes, raw-vertex VU1 program (`PS2Vu1Lgd3d_Raw`).
+- `!modelkeep 1` (keep the last unreferenced models loaded) drew torches
+  wrong; off by default, cause unknown.
+- The zone table was full at 128 (silently dropped zones); now 256.
+
+## State on 2026-12-17, evening
 
 **The training mission (`miss1.mis`) runs on the real PS2**: 3D world with
 lightmap shadows, HUD, walking/jumping/crouching with both sticks, the
@@ -243,7 +268,12 @@ Lines are engine commands (`CommandExecute`) or `!wait ms`,
 `!pad names [ms]`, `!stick lx ly rx ry [ms]`, `!release`, `!shot`
 (canvas -> `host:shot.ppm`), `!gsshot` (GS draw buffer ->
 `host:gsshot.ppm`, ~2 s), `!tgtshot`, `!hudcache 0|1`, `!ovscan 0|1`,
-`!vu0 0|1`.
+`!vu0 0|1`, `!fan`, `!mtreuse`, `!ucab`, `!vuraw`, `!mousepoll`,
+`!modelkeep`, `!sndskip`, `!sndtone` (all 0|1), `!sleep ms`, `!spin ms`,
+`!padclose`, `!spinpause n`, `!rele 0|1` (see the file's header).
+Never write raw DMAC registers: D_CTRL 0 stops all DMA and hangs the PS2.
+`ps2client execee host:thief.elf iopreset` resets the IOP as a stand-alone
+boot would (no network afterwards).
 Cheats such as `add_hp -5` need `txm_toggle 1000` first (the cheat code is
 1000 because `getenv("USER")` is NULL on the PS2). The user navigates the
 menus; drive the game only once they report being in the mission.

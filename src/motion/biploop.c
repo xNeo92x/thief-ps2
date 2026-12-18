@@ -39,6 +39,7 @@
 #include <mvrutils.h>
 
 // This must be last
+#include <ps2zone.h>
 #include <dbmem.h>
 
 
@@ -235,9 +236,12 @@ static eLoopMessageResult LGAPI _LoopFunc(void* data, eLoopMessage msg, tLoopMes
       case kMsgNormalFrame:
          if (SimStateCheckFlags(kSimAI))
          {
+            PS2_ZONE_BEGIN(zb);   // TEMP
             cur_time = GetSimFrameTime();
             PuppetsUpdate(cur_time);
+            PS2_ZONE_LAP(zb, "bp:puppets");
             CreaturesUpdate(cur_time);
+            PS2_ZONE_END(zb, "bp:creatures");
             // update other multipeds here too
          }
          break;

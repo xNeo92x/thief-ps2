@@ -19,8 +19,22 @@
 //   !hudcache 0|1                   HUD health shields drawn directly / cached
 //   !ovscan 0|1                     overlay rows found by DMA / by the CPU
 //   !vu0 0|1                        r3d point transform on the FPU / VU0
+//   !fan 0|1                        world polygons as triangle lists / fans
+//   !mtreuse 0|1                    lightmap draws rebuild / reuse equal passes
+//   !ucab 0|1                       VIF chain written cached / through the UCAB
+//   !vuraw 0|1                      VU1 vertices prepared by the EE / raw
+//   !mousepoll 0|1                  game-mode mouse poll only on change / always
+//   !modelkeep 0|1                  keep the last unreferenced models loaded
+//   !sndskip 0|1                    skip re-propagating sounds nothing moved for
+//   !sndtone 0|1                    replace the sound mix by a 440 Hz tone
+//   !sleep ms                       block the game thread (DelayThread)
+//   !spin ms                        busy-loop the game thread (no DMA)
+//   !padclose                       close both pad ports (experiment)
+//   !spinpause n                    delay between register polls in GS waits
+//   !rele 0|1                       DMAC release cycle (D_CTRL.RELE), prints D_CTRL
 // Results go to stdout as "[cmd] ..." lines (ps2link console).
 
+extern "C" int DelayThread(int microseconds);
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,6 +52,16 @@ extern "C" int Ps2GsDumpTarget(const char *path, int slot);
 extern "C" int g_ps2HudCache;   // inv_rend.c
 extern "C" int g_ovScanCpu;     // gs_backend.c
 extern "C" int g_ps2Vu0Xform;   // r3d xfrmproj.c
+extern "C" int g_ps2WorldFan;   // gs_backend.c
+extern "C" int g_ps2MtReuse;    // gs_backend.c
+extern "C" int g_ps2VifUcab;    // gs_backend.c
+extern "C" int g_ps2VuRaw;      // gs_backend.c
+extern "C" int g_ps2MousePollAlways;   // libsrc/ui/event.c
+extern "C" int g_ps2ModelKeep;   // src/render/objmodel.c
+extern int g_ps2SndSkip;   // src/sound/psndinst.cpp
+extern "C" int g_ps2SndTone;   // libsrc/sound/ps2_audsrv.cpp
+extern "C" int g_ps2SpinPause;   // gs_backend.c
+extern "C" void Ps2PadCloseAll(void);   // libsrc/input/ps2_gamepad.cpp
 
 namespace
 {
@@ -134,6 +158,50 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "hudcache")) {
       g_ps2HudCache = std::atoi(p + 9);
       std::printf("[cmd] hudcache %d\n", g_ps2HudCache);
+   } else if (!std::strcmp(op, "sndtone")) {
+      g_ps2SndTone = std::atoi(p + 8);
+      std::printf("[cmd] sound tone %d\n", g_ps2SndTone);
+   } else if (!std::strcmp(op, "spin")) {
+      const unsigned ms = std::strtoul(p + 5, nullptr, 10);
+      std::printf("[cmd] game thread spins %u ms\n", ms);
+      unsigned t0, t;
+      __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+      do { __asm__ volatile("mfc0 %0, $9" : "=r"(t)); } while ((t - t0) / 294912u < ms);
+   } else if (!std::strcmp(op, "padclose")) {
+      Ps2PadCloseAll();
+   } else if (!std::strcmp(op, "spinpause")) {
+      g_ps2SpinPause = std::atoi(p + 10);
+      std::printf("[cmd] spin pause %d\n", g_ps2SpinPause);
+   } else if (!std::strcmp(op, "rele")) {
+      volatile unsigned *dctrl = (volatile unsigned *)0x1000E000;
+      const unsigned old = *dctrl;
+      *dctrl = std::atoi(p + 5) ? (old | 2u) : (old & ~2u);
+      std::printf("[cmd] D_CTRL %08x -> %08x\n", old, *dctrl);
+   } else if (!std::strcmp(op, "sleep")) {
+      unsigned ms = std::strtoul(p + 6, nullptr, 10);
+      std::printf("[cmd] game thread sleeps %u ms\n", ms);
+      for (; ms >= 100; ms -= 100) DelayThread(100 * 1000);
+   } else if (!std::strcmp(op, "sndskip")) {
+      g_ps2SndSkip = std::atoi(p + 8);
+      std::printf("[cmd] sound skip %d\n", g_ps2SndSkip);
+   } else if (!std::strcmp(op, "modelkeep")) {
+      g_ps2ModelKeep = std::atoi(p + 10);
+      std::printf("[cmd] model keep %d\n", g_ps2ModelKeep);
+   } else if (!std::strcmp(op, "mousepoll")) {
+      g_ps2MousePollAlways = std::atoi(p + 10);
+      std::printf("[cmd] mouse poll always %d\n", g_ps2MousePollAlways);
+   } else if (!std::strcmp(op, "vuraw")) {
+      g_ps2VuRaw = std::atoi(p + 6);
+      std::printf("[cmd] vu raw %d\n", g_ps2VuRaw);
+   } else if (!std::strcmp(op, "ucab")) {
+      g_ps2VifUcab = std::atoi(p + 5);
+      std::printf("[cmd] vif ucab %d\n", g_ps2VifUcab);
+   } else if (!std::strcmp(op, "mtreuse")) {
+      g_ps2MtReuse = std::atoi(p + 8);
+      std::printf("[cmd] mt reuse %d\n", g_ps2MtReuse);
+   } else if (!std::strcmp(op, "fan")) {
+      g_ps2WorldFan = std::atoi(p + 4);
+      std::printf("[cmd] world fan %d\n", g_ps2WorldFan);
    } else if (!std::strcmp(op, "vu0")) {
       g_ps2Vu0Xform = std::atoi(p + 4);
       std::printf("[cmd] vu0 xform %d\n", g_ps2Vu0Xform);

@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <algorithm>
 
 #include <zipstrm.h>
@@ -224,7 +225,10 @@ int ZInflateStreamToMem(IStoreStream* pStream, int nStreamSize, void* pData, int
 
 	auto* inputBuffer = static_cast<unsigned char*>(ZipMalloc(nStreamSize));
 	if (!inputBuffer)
+	{
+		printf("[zip] no memory for %d compressed bytes\n", nStreamSize);   // TEMP
 		return -1;
+	}
 
 	int totalReadSize = 0;
 	while (totalReadSize < nStreamSize)
@@ -233,6 +237,8 @@ int ZInflateStreamToMem(IStoreStream* pStream, int nStreamSize, void* pData, int
 			reinterpret_cast<char*>(inputBuffer + totalReadSize));
 		if (readSize <= 0)
 		{
+			printf("[zip] read %d of %d bytes failed at %d (pos %ld)\n", nStreamSize - totalReadSize,
+			       nStreamSize, totalReadSize, (long)pStream->GetPos());   // TEMP
 			Free(inputBuffer);
 			return -1;
 		}
@@ -250,6 +256,9 @@ int ZInflateStreamToMem(IStoreStream* pStream, int nStreamSize, void* pData, int
 		const auto result = inflate(&stream, Z_FINISH);
 		if (result == Z_STREAM_END)
 			actualRead = static_cast<int>(stream.total_out);
+		else
+			printf("[zip] inflate %d of %d bytes: result %d, out %lu of %d\n", nStreamSize, nStreamSize,
+			       result, (unsigned long)stream.total_out, nSize);   // TEMP
 		inflateEnd(&stream);
 	}
 	Free(inputBuffer);

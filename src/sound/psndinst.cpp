@@ -937,6 +937,60 @@ BOOL cPropSndInst::MergeSounds(cSoundInfoList *pSoundInfoList)
 // This function is called once per frame.  It repropagates any active sounds that
 // are ready to be repropagated.
 
+#ifdef DARK_PLATFORM_PS2
+// Sounds near the player (torches) were re-propagated through the room
+// graph every frame (~280 us each, ~5 per frame on the PS2).  The result
+// depends on where the player stands and looks and where the source is;
+// when none of that moved since the last propagation it is skipped, but at
+// least every kPs2SndForce frames it runs anyway (doors opening or
+// closing change the paths).  !sndskip 0 turns this off.
+int g_ps2SndSkip = 1;
+static const int kPs2SndForce = 8;
+static struct
+{
+   const cSoundInfo *info;
+   int handle, skipped;
+   mxs_vector player, src;
+   mxs_angvec fac;
+} g_ps2SndLast[kMaxActiveSounds];
+
+static BOOL Ps2SndUnmoved(int i, const cSoundInfo *pSoundInfo)
+{
+   ObjPos *player = PlayerObjectExists() ? ObjPosGet(PlayerObject()) : NULL;
+   const mxs_vector *src = NULL;
+   if (pSoundInfo->flags & kSIF_OnObject)
+   {
+      ObjPos *pos = ObjPosGet(pSoundInfo->SrcObject);
+      if (pos) src = &pos->loc.vec;
+   }
+   else
+      src = &pSoundInfo->SrcPoint;
+   if (!player || !src)
+   {
+      g_ps2SndLast[i].info = NULL;
+      return FALSE;
+   }
+   BOOL same = g_ps2SndSkip && g_ps2SndLast[i].info == pSoundInfo
+      && g_ps2SndLast[i].handle == pSoundInfo->Handle
+      && g_ps2SndLast[i].skipped < kPs2SndForce
+      && memcmp(&g_ps2SndLast[i].player, &player->loc.vec, sizeof(mxs_vector)) == 0
+      && memcmp(&g_ps2SndLast[i].fac, &player->fac, sizeof(mxs_angvec)) == 0
+      && memcmp(&g_ps2SndLast[i].src, src, sizeof(mxs_vector)) == 0;
+   if (same)
+   {
+      g_ps2SndLast[i].skipped++;
+      return TRUE;
+   }
+   g_ps2SndLast[i].info = pSoundInfo;
+   g_ps2SndLast[i].handle = pSoundInfo->Handle;
+   g_ps2SndLast[i].skipped = 0;
+   g_ps2SndLast[i].player = player->loc.vec;
+   g_ps2SndLast[i].fac = player->fac;
+   g_ps2SndLast[i].src = *src;
+   return FALSE;
+}
+#endif
+
 void cPropSndInst::UpdateActiveSounds()
 {
    cPlayerSoundList *pPlayerList;
@@ -949,6 +1003,15 @@ void cPropSndInst::UpdateActiveSounds()
          if (--m_ActiveSound[i]->FramesUntilUpdate <= 0)
          {
             pSoundInfo = m_ActiveSound[i];
+
+#ifdef DARK_PLATFORM_PS2
+            if (Ps2SndUnmoved(i, pSoundInfo))
+            {
+               PS2_ZONE_COUNT("snd:skip", 1);   // TEMP
+               pSoundInfo->FramesUntilUpdate = kMaxUpdateFrequency;
+               continue;
+            }
+#endif
 
             pSoundInfo->flags &= ~kSIF_HasBeenUpdated;
 
@@ -987,6 +1050,7 @@ void cPropSndInst::UpdateActiveSounds()
                             ((pSoundInfo->flags & kSIF_NetSent) ? kGSF_NetSent : kGSF_None);
 
             // Re-propagate sound
+            PS2_ZONE_BEGIN(zr);   // TEMP
             if (pSoundInfo->flags & kSIF_OnObject)
             {
                g_pPropSnd->GenerateSoundHandle(pSoundInfo->Handle,
@@ -1008,6 +1072,7 @@ void cPropSndInst::UpdateActiveSounds()
                                                &pSoundInfo->AppsfxParms,
                                                gen_flags, pSoundInfo->Data);
             }
+            PS2_ZONE_END(zr, "snd:reprop");
 
             mxs_real min_dist = mx_dist_vec(&ObjPosGet(PlayerObject())->loc.vec,
                                             &ObjPosGet(pSoundInfo->ActiveObject)->loc.vec);

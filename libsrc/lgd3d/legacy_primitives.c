@@ -711,7 +711,9 @@ static void ModernMaterialDraw(int primitive, sRenderBackendVertex *vertices, in
 extern int Ps2GsDrawLgd3d(const void *vertices, const unsigned short *indices, int count,
                           int fogLinear, float fogDist);
 extern int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int count,
-                            int fogLinear, float fogDist);
+                            int fogLinear, float fogDist, int fan);
+extern int g_ps2WorldFan;
+#define PS2_VU_FAN_MAX 42   // VU_BATCH in gs_backend.c
 static int ps2_vu_draw(const sLgd3dVertex *src, const ushort *indices, int count)
 {
    grs_bitmap *bitmap = tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ? g_legacyBitmaps[tex_id] : NULL;
@@ -1615,11 +1617,16 @@ int lgd3d_TrifanMTD(int n, r3s_point **ppl, LGD3D_tex_coord **uv2)
          mv[i].u1 = uv2[i]->u;
          mv[i].v1 = uv2[i]->v;
       }
+      PS2_ZONE_LAP(zl, "l:convert");
+      if (g_ps2WorldFan && n <= PS2_VU_FAN_MAX &&
+          Ps2GsDrawLgd3dMT(mv, NULL, n, fog_linear_table, fog_linear_distance, 1)) {
+         PS2_ZONE_END(zl, "l:material+gs");
+         return CLIP_NONE;
+      }
       for (i = 2; i < n; ++i) {
          fan[j++] = 0; fan[j++] = (ushort)(i - 1); fan[j++] = (ushort)i;
       }
-      PS2_ZONE_LAP(zl, "l:convert");
-      if (Ps2GsDrawLgd3dMT(mv, fan, count, fog_linear_table, fog_linear_distance)) {
+      if (Ps2GsDrawLgd3dMT(mv, fan, count, fog_linear_table, fog_linear_distance, 0)) {
          PS2_ZONE_END(zl, "l:material+gs");
          return CLIP_NONE;
       }

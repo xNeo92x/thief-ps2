@@ -45,6 +45,7 @@
 #include <palette.h>
 
 // Must be last header 
+#include <ps2zone.h>
 #include <dbmem.h>
 
 
@@ -236,8 +237,13 @@ static eLoopMessageResult LGAPI _LoopFunc(void* data, eLoopMessage msg, tLoopMes
          break;
       case kMsgNormalFrame:
       case kMsgPauseFrame:   
+      {
+         PS2_ZONE_BEGIN(zu);   // TEMP
          uiPoll();
+         PS2_ZONE_LAP(zu, "ui:poll");
          uiJoystickPoller();
+         PS2_ZONE_END(zu, "ui:joy");
+      }
          break;
 
       case kMsgEnd:

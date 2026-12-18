@@ -121,7 +121,7 @@ void Ps2FnRingDump(void)
 }
 
 // TEMP: time per loop client (libsrc/darkloop/loopdisp.cpp), in EE cycles.
-#define ZONES 128
+#define ZONES 256
 static struct { const char *key, *name; uint32_t cycles, calls; } g_zones[ZONES];
 
 void Ps2ZoneAddN(const char *name, uint32_t cycles, uint32_t calls)
@@ -166,11 +166,55 @@ void Ps2ZoneReport(void)
    int i;
    if (++tick % 5) return;
    if (tick % 10 == 0) Ps2UnalignedDump();
-   printf("[zone] ms/s and calls/s:");
+   for (i = 0; i < ZONES && g_zones[i].name; ++i) {}
+   printf("[zone] (%d zones) ms/s and calls/s:", i);
    for (i = 0; i < ZONES && g_zones[i].name; ++i) {
       unsigned ms = (unsigned)(g_zones[i].cycles / 294912u / 5);
       if (ms >= 2 || (g_zones[i].cycles == 0 && g_zones[i].calls)) printf(" %s=%u/%u", g_zones[i].name, ms, (unsigned)(g_zones[i].calls / 5));
       g_zones[i].cycles = g_zones[i].calls = 0;
    }
    printf("\n");
+}
+
+// TEMP: count SIF RPC calls per caller (linked with --wrap=sceSifCallRpc);
+// printed once per second by Ps2RpcReport (gs_backend.c).
+#include <sifrpc.h>
+int __real_sceSifCallRpc(SifRpcClientData_t *cd, int rpc_number, int mode, void *sendbuf,
+                         int ssize, void *recvbuf, int rsize, SifRpcEndFunc_t endfunc, void *efarg);
+#define RPC_SLOTS 24
+static struct { void *ra; unsigned calls, cycles; int fn; } g_rpc[RPC_SLOTS];
+
+int __wrap_sceSifCallRpc(SifRpcClientData_t *cd, int rpc_number, int mode, void *sendbuf,
+                         int ssize, void *recvbuf, int rsize, SifRpcEndFunc_t endfunc, void *efarg)
+{
+   void *ra = __builtin_return_address(0);
+   uint32_t t0, t1;
+   int i, r;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   r = __real_sceSifCallRpc(cd, rpc_number, mode, sendbuf, ssize, recvbuf, rsize, endfunc, efarg);
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   for (i = 0; i < RPC_SLOTS; ++i)
+      if (g_rpc[i].ra == ra || !g_rpc[i].ra)
+      {
+         g_rpc[i].ra = ra;
+         g_rpc[i].fn = rpc_number;
+         g_rpc[i].calls++;
+         g_rpc[i].cycles += t1 - t0;
+         break;
+      }
+   return r;
+}
+
+void Ps2RpcReport(void)
+{
+   int i;
+   printf("[rpc]");
+   for (i = 0; i < RPC_SLOTS && g_rpc[i].ra; ++i)
+   {
+      if (g_rpc[i].calls)
+         printf(" %p/%d:%u:%uus", g_rpc[i].ra, g_rpc[i].fn, g_rpc[i].calls,
+                (unsigned)(g_rpc[i].cycles / 295u));
+      g_rpc[i].calls = g_rpc[i].cycles = 0;
+   }
+   printf(" ");
 }

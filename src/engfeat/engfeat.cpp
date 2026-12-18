@@ -26,6 +26,7 @@
 
 #include <objtype.h>
 #include <engfeat.h>
+#include <ps2zone.h>
 #include <engfprop.h>
 #include <simtime.h>
 
@@ -511,21 +512,26 @@ void EngineFeaturesUpdateSimFrame(void)
 {
    int ms=GetSimFrameTime();
 
+   PS2_ZONE_BEGIN(ze);   // TEMP
    TIMER_Start(EF_ScriptMsgPump);
    pScriptMan->PumpMessages();
    TIMER_MarkStop(EF_ScriptMsgPump);
+   PS2_ZONE_LAP(ze, "ef:script");
 
    TIMER_Start(EF_RunAllTweqs);
    RunAllTweqs(ms);
    TIMER_MarkStop(EF_RunAllTweqs);
+   PS2_ZONE_LAP(ze, "ef:tweqs");
 
    TIMER_Start(EF_SelfLit);
    SelfLitUpdateAll();
    TIMER_MarkStop(EF_SelfLit);
+   PS2_ZONE_LAP(ze, "ef:selflit");
 
    TIMER_Start(EF_Shadow);
    ShadowUpdateAll();
    TIMER_MarkStop(EF_Shadow);
+   PS2_ZONE_END(ze, "ef:shadow");
 }
 
 void EngineFeaturesUpdateRendFrame(void)
@@ -621,7 +627,11 @@ static eLoopMessageResult LGAPI EngFeatLoopFunc(void* data, eLoopMessage msg, tL
       case kMsgNormalFrame:
          if (SimStateCheckFlags(kSimGameSpec))
             EngineFeaturesUpdateSimFrame();
+         {
+         PS2_ZONE_BEGIN(zp);
          PlaytestFrame();
+         PS2_ZONE_END(zp, "ef:playtest");
+         }
          break;
    }
    return result;

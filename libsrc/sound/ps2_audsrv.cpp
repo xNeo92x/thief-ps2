@@ -37,11 +37,15 @@
 #include <lg.h>
 #include <mixerlck.h>
 #include <mprintf.h>
+#include <stdio.h>
 
 #define IS_STREAM  (mStateFlags & kSndFlagStream)
 #define IS_LOOP    (mStateFlags & kSndFlagLooped)
 #define IS_AUDIBLE (mStateFlags & kSndFlagAudible)
 #define MIXER_MUTEX cMixerAutoLock mixerLock(mpMixer->MutexRef())
+
+// TEMP: !sndtone 1 outputs a 440 Hz test tone instead of the mix.
+extern "C" { int g_ps2SndTone = 0; }
 
 namespace
 {
@@ -50,6 +54,13 @@ const int kChunkFrames = 512;                  // ~23 ms per mix chunk
 const int kChunkBytes = kChunkFrames * 4;      // stereo s16
 // Lower number = higher priority.  ps2_main.cpp drops the game thread to 64.
 const int kMixerThreadPriority = 32;
+
+// TEMP diagnostics (Ps2SndReport)
+static unsigned g_tonePhase;
+static volatile unsigned g_sndChunks, g_sndVoiceSum, g_sndVoiceMax, g_sndPeak,
+   g_sndActive, g_sndUnderruns, g_sndSamples, g_sndAudible, g_sndSilentGain;
+static volatile int g_sndMaster, g_sndGroup0, g_sndQueued, g_sndAvail;
+static volatile unsigned g_sndFills, g_sndWakes;
 const int kMixerStackSize = 16 * 1024;
 
 float MillibelsToGain(int32 millibels)
@@ -261,10 +272,30 @@ STDMETHODIMP_(eSndError) cPs2SndMixer::Init(sSndSetup *, uint32 channels, sSndAt
 {
    if (mRunning)
       return kSndDeviceAlready;
+   // audsrv_init starts an EE thread at priority 96 that receives the IOP's
+   // "buffer has room" callbacks.  The game thread runs at 64 and is rarely
+   // idle, so that thread hardly ran: the IOP got ~20% of the data it needs
+   // and the SPU2 replayed stale buffers (distorted, "electronic" sound).
+   // Find the thread audsrv_init created and run it above the game.
+   ee_thread_status_t st;
    if (audsrv_init() != 0)
    {
       mprintf("audsrv: init failed (%s); audio is disabled\n", audsrv_get_error_string());
       return kSndCantCreateDevice;
+   }
+   for (int id = 1; id < 256; ++id)
+   {
+      std::memset(&st, 0, sizeof(st));
+      if (ReferThreadStatus(id, &st) < 0 || st.status == 0)
+         continue;
+      printf("[snd] thread %d status %d func %p prio %d/%d\n", id, st.status, st.func,
+             st.initial_priority, st.current_priority);   // TEMP
+      if (st.initial_priority == 96)
+      {
+         ChangeThreadPriority(id, kMixerThreadPriority - 1);
+         mprintf("audsrv: callback thread %d priority %d -> %d\n", id, st.current_priority,
+                 kMixerThreadPriority - 1);
+      }
    }
    struct audsrv_fmt_t format;
    format.freq = kOutputRate;
@@ -322,6 +353,7 @@ STDMETHODIMP_(eSndError) cPs2SndMixer::Init(sSndSetup *, uint32 channels, sSndAt
 int cPs2SndMixer::FillCallback(void *arg)
 {
    // Runs in interrupt context.
+   g_sndFills++;   // TEMP
    iSignalSema(static_cast<cPs2SndMixer *>(arg)->mSema);
    return 0;
 }
@@ -337,6 +369,8 @@ void cPs2SndMixer::ThreadLoop()
    while (mRunning)
    {
       WaitSema(mSema);
+      g_sndWakes++;   // TEMP
+      g_sndAvail = audsrv_available();
       while (mRunning && audsrv_available() >= kChunkBytes)
       {
          // Never spin on the lock at high priority: the holder is a lower
@@ -347,9 +381,22 @@ void cPs2SndMixer::ThreadLoop()
          mMutex.unlock();
          audsrv_play_audio(reinterpret_cast<const char *>(mOut), kChunkBytes);
       }
-      if (audsrv_queued() < kChunkBytes)
+      g_sndQueued = audsrv_queued();
+      if (g_sndQueued < kChunkBytes)
          ++mUnderruns;
    }
+}
+
+// TEMP diagnostics, printed once per second by Ps2SndReport (gs_backend.c).
+
+extern "C" void Ps2SndReport(void)
+{
+   printf("[snd] chunks=%u voices avg=%u max=%u peak=%u audible=%u silentGain=%u created=%u underruns=%u master=%d group0=%d queued=%d avail=%d fills=%u wakes=%u ",
+          g_sndChunks, g_sndChunks ? g_sndVoiceSum / g_sndChunks : 0, g_sndVoiceMax, g_sndPeak,
+          g_sndAudible, g_sndSilentGain, g_sndSamples, g_sndUnderruns, g_sndMaster, g_sndGroup0,
+          g_sndQueued, g_sndAvail, g_sndFills, g_sndWakes);
+   g_sndChunks = g_sndVoiceSum = g_sndVoiceMax = g_sndPeak = g_sndSilentGain = 0;
+   g_sndFills = g_sndWakes = 0;
 }
 
 void cPs2SndMixer::MixChunk()
@@ -363,11 +410,34 @@ void cPs2SndMixer::MixChunk()
             ++voices;
    }
    mMixedVoicesLastChunk = voices;
+   g_sndChunks++;
+   g_sndVoiceSum += voices;
+   if (voices > g_sndVoiceMax) g_sndVoiceMax = voices;
+   g_sndUnderruns = mUnderruns;
+   g_sndMaster = mMasterVolume;
+   g_sndGroup0 = mGroupVolumes[0];
+   {
+      unsigned n = 0;
+      for (cSndSample *sample = mpAudibleListHead; sample != NULL; sample = sample->Next())
+         ++n;
+      g_sndAudible = n;
+   }
    for (int i = 0; i < kChunkFrames * 2; ++i)
    {
       const int32 v = mAccum[i];
+      const unsigned a = (unsigned)(v < 0 ? -v : v);
+      if (a > g_sndPeak) g_sndPeak = a;
       mOut[i] = static_cast<short>(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
    }
+   if (g_ps2SndTone)
+      for (int i = 0; i < kChunkFrames; ++i)
+      {
+         // Triangle wave, 440 Hz (no libm in the mixer thread).
+         g_tonePhase += (unsigned)(440.0 * 65536.0 * 65536.0 / kOutputRate);
+         const int t = (int)(g_tonePhase >> 16);   // 0..65535
+         const int tri = t < 32768 ? t - 16384 : 49151 - t;   // -16384..16383
+         mOut[2 * i] = mOut[2 * i + 1] = (short)(tri / 2);
+      }
 }
 
 void cPs2SndMixer::Respatialize()
@@ -383,6 +453,7 @@ STDMETHODIMP_(ISndSample *) cPs2SndMixer::CreateRawSample(
    if (attribs != NULL && attribs->dataType != kSndDataPCM)
       return NULL;   // ADPCM is decoded by sndutil before it reaches the mixer
    cPs2SndSample *sample = new cPs2SndSample(this, flags);
+   g_sndSamples++;   // TEMP
    if (sample == NULL || !sample->Init(attribs, data, len, samples))
    {
       SafeRelease(sample);
@@ -709,6 +780,8 @@ bool cPs2SndSample::Mix(int32 *accum, int frames)
 {
    if (!mVoiceActive || mVoicePaused || mData == NULL)
       return false;
+   if (mGainL == 0 && mGainR == 0)
+      g_sndSilentGain++;   // TEMP
    if (mGainL == 0 && mGainR == 0 && !IS_STREAM && !IS_LOOP)
    {
       // Inaudible one-shot: advance time only.

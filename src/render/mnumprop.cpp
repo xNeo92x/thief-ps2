@@ -41,6 +41,7 @@
 #endif
 
 // Must be last header
+#include <ps2zone.h>   // TEMP
 #include <dbmem.h>
 
 static IIntProperty* modelnumberprop = NULL;
@@ -388,7 +389,9 @@ void ObjLoadModel(ObjID obj)
    Label* mname;
    if (Name->GetSimple(donor,&mname))
    {
+      PS2_ZONE_BEGIN(zl);   // TEMP
       int idx = objmodelLoadModel(mname->text);
+      PS2_ZONE_LAP(zl, "om:loadmodel");
       Assert_(modelnumberprop);
       // clear out old model number
       int oldidx = -1;
@@ -398,6 +401,7 @@ void ObjLoadModel(ObjID obj)
         if (old) modelnumberprop->Delete(obj);
         modelnumberprop->Set(donor,idx);
       }
+      PS2_ZONE_END(zl, "om:numset");
       // instantiate by hand.
       //      modelnumberprop->Set(obj,idx);
    }

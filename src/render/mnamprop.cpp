@@ -38,6 +38,7 @@
 
 #endif
 
+#include <ps2zone.h>   // TEMP
 #include <dbmem.h>
 
 static ILabelProperty* modelnameprop = NULL;
@@ -73,9 +74,12 @@ public:
 
    void RebuildConcrete(ObjID obj, BOOL fIsRelevant, uPropListenerValue val , ObjID donor)
    {
+      PS2_ZONE_BEGIN(zr);   // TEMP
       if (fIsRelevant)
          ObjLoadModel(donor);
+      PS2_ZONE_LAP(zr, "om:objload");
       cGenericLabelProperty::RebuildConcrete(obj,fIsRelevant,val,donor); 
+      PS2_ZONE_END(zr, "om:rebuild");
    }
 
 };
@@ -201,6 +205,8 @@ BOOL ObjGetModelName(ObjID obj, char *name)
 void ObjSetModelName(ObjID obj, const char *name)
 {
    Assert_(modelnameprop);
+   PS2_ZONE_BEGIN(zs);   // TEMP
    modelnameprop->Set(obj, (Label*)name);
+   PS2_ZONE_END(zs, "om:nameset");
 }
 

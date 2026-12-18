@@ -1062,6 +1062,41 @@ void portal_validate_lists(char *where)
 
 bool skip_clip;
 
+#ifdef DARK_PLATFORM_PS2
+// Cell points come from a bump pool instead of Malloc (~9 us per cell on the
+// PS2, ~45 cells per frame).  Every setup_cell is paired with a free_cell
+// within the frame, so the pool starts over once no cell holds points; when
+// it is full, cells fall back to Malloc.
+#define CELL_POINT_POOL (96 * 1024)
+static uchar cell_point_pool[CELL_POINT_POOL] __attribute__((aligned(16)));
+static int cell_point_used, cell_point_live;
+
+static r3s_point *alloc_cell_points(int n)
+{
+   int bytes = (n * (int)sizeof(r3s_point) + 15) & ~15;
+   if (cell_point_used + bytes <= CELL_POINT_POOL) {
+      r3s_point *p = (r3s_point *)(cell_point_pool + cell_point_used);
+      cell_point_used += bytes;
+      ++cell_point_live;
+      return p;
+   }
+   PS2_ZONE_COUNT("p:poolmiss", 1);   // TEMP
+   return Malloc(n * sizeof(r3s_point));
+}
+
+static void free_cell_points(r3s_point *p)
+{
+   if ((uchar *)p >= cell_point_pool && (uchar *)p < cell_point_pool + CELL_POINT_POOL) {
+      if (--cell_point_live == 0)
+         cell_point_used = 0;
+   } else
+      Free(p);
+}
+#else
+#define alloc_cell_points(n) ((r3s_point *)Malloc((n) * sizeof(r3s_point)))
+#define free_cell_points(p)  Free(p)
+#endif
+
 bool setup_cell(PortalCell *r)
 {  PROF
    int i;
@@ -1092,7 +1127,7 @@ bool setup_cell(PortalCell *r)
    r3d_ccodes_or = 0;
 
    PS2_ZONE_BEGIN(zs);
-   POINTS(r) = Malloc(r->num_vertices * sizeof(r3s_point));
+   POINTS(r) = alloc_cell_points(r->num_vertices);
    PS2_ZONE_LAP(zs, "p:cellmalloc");
    PS2_ZONE_COUNT("p:cellverts", r->num_vertices);   // TEMP
    r3_transform_block(r->num_vertices, POINTS(r), r->vpool);
@@ -1117,7 +1152,7 @@ void free_cell(PortalCell *r)
    if (CLIP_DATA(r))
       PortalClipFree(CLIP_DATA(r));
    if (POINTS(r))
-      Free(POINTS(r));
+      free_cell_points(POINTS(r));
 
    //free_render_data(r->render_data);
    r->render_data = 0;

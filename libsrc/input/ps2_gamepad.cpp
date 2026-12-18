@@ -5,6 +5,7 @@
 // toolchain or run on hardware.
 #if defined(_EE) || defined(DARK_PLATFORM_PS2)
 
+#include <cstdio>
 #include <cstring>
 #include <libpad.h>
 
@@ -67,6 +68,20 @@ int Ps2Init()
       g_open[port] = padPortOpen(port, 0, g_padArea[port]) != 0;
    return 1;
 }
+
+}   // namespace (TEMP: reopened below)
+
+// TEMP experiment (!padclose): close the pad ports to see whether padman's
+// IOP work slows the sound stream.
+extern "C" void Ps2PadCloseAll(void)
+{
+   for (int port = 0; port < kPorts; ++port)
+      if (g_open[port]) { padPortClose(port, 0); g_open[port] = false; }
+   std::printf("[cmd] pad ports closed\n");
+}
+
+namespace
+{
 
 void Ps2Term()
 {

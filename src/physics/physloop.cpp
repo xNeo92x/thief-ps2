@@ -52,6 +52,7 @@
 #include <tagfile.h>
 #include <vernum.h>
 #include <memall.h>
+#include <ps2zone.h>
 #include <dbmem.h>   // must be last header! 
 
 
@@ -212,12 +213,19 @@ static eLoopMessageResult LGAPI _LoopFunc(void *data, eLoopMessage msg, tLoopMes
          if (SimStateCheckFlags(kSimPhysics))
          {
             ZoneScopedN("Physics loop");
+            PS2_ZONE_BEGIN(zf);   // TEMP
             PlayerMotionUpdate((mxs_real)GetSimFrameTime());
+            PS2_ZONE_LAP(zf, "ph:player");
             PhysUpdate(GetSimFrameTime());
+            PS2_ZONE_LAP(zf, "ph:update");
             ParticlesUpdate(GetSimFrameTime());  
+            PS2_ZONE_LAP(zf, "ph:particles");
             UpdateMovingTerrain(GetSimFrameTime());
+            PS2_ZONE_LAP(zf, "ph:terrain");
             ParticleGroupUpdate();
+            PS2_ZONE_LAP(zf, "ph:pgroups");
             PhysNetFrame();
+            PS2_ZONE_END(zf, "ph:net");
          }
          break;
 

@@ -132,8 +132,6 @@ void InitIop()
    LOAD(bdm);
    LOAD(bdmfs_fatfs);
    LOAD(ata_bd);       // internal SATA/IDE (your SSD)
-   LOAD(usbd);
-   LOAD(usbmass_bd);   // USB fallback
 #undef LOAD
    const int fileXioResult = fileXioInit();
    Status("fileXioInit %s (%d)", fileXioResult >= 0 ? "ok" : "FAILED", fileXioResult);
@@ -184,6 +182,21 @@ bool TryCandidates(const std::vector<const char *> &candidates, bool report)
    return false;
 }
 
+// USB is loaded only when the internal drive holds no game data: a USB stick
+// being mounted by BDM while the game writes its first file to the SSD hung
+// the console once (2026-12-18, exFAT partition of a PSBBN drive).
+bool g_usbLoaded = false;
+
+void LoadUsb()
+{
+   if (g_usbLoaded) return;
+   g_usbLoaded = true;
+#define LOAD(name) LoadIrx(#name, name##_irx, size_##name##_irx)
+   LOAD(usbd);
+   LOAD(usbmass_bd);
+#undef LOAD
+}
+
 bool FindDataRoot(const char *requested, const char *executableDir)
 {
    // Storage that is ours: the requested path, the folder thief.elf was
@@ -199,6 +212,11 @@ bool FindDataRoot(const char *requested, const char *executableDir)
    primary.push_back("mass1:/THIEF");
    primary.push_back("mass2:/THIEF");
    primary.push_back("mass3:/THIEF");
+   // The internal drive first (ata_bd is up after InitIop's wait), then USB.
+   if (TryCandidates(primary, true))
+      return true;
+   Status("no game data on the internal drive, loading USB");
+   LoadUsb();
    const int attempts = 20;
    for (int attempt = 0; attempt < attempts; ++attempt)
    {
@@ -224,6 +242,12 @@ int main(int argc, char *argv[])
    Status("Thief PS2 boot (" __DATE__ " " __TIME__ ")");
    Status("argv[0] = %s", argc > 0 && argv[0] ? argv[0] : "(none)");
    g_launchedFromHost = argc > 0 && argv[0] && std::strncmp(argv[0], "host", 4) == 0;
+   // "iopreset": started by ps2link but reset the IOP as on a stand-alone
+   // boot (ps2link's network and host: are gone afterwards).  For tests
+   // that must rule out ps2link's IOP modules, such as sound.
+   for (int i = 1; i < argc; ++i)
+      if (argv[i] && std::strcmp(argv[i], "iopreset") == 0)
+         g_launchedFromHost = false;
    InitIop();
    Ps2UnalignedInstall();   // packed x86 structures (ps2_unaligned.c)
    Ps2StackPaint();         // TEMP diagnostics (ps2_watchdog.c)
@@ -245,6 +269,8 @@ int main(int argc, char *argv[])
    {
       if (std::strncmp(argv[i], "game_path=", 10) == 0)
          requested = argv[i] + 10;
+      else if (std::strcmp(argv[i], "iopreset") == 0)
+         continue;
       else
          arguments.push_back(argv[i]);
    }
@@ -277,9 +303,11 @@ int main(int argc, char *argv[])
       else
          scr_printf("could not open %s\n", g_stdoutLogPath);
    }
+   Status("chdir %s", g_ps2DataRoot);
    chdir(g_ps2DataRoot);
    setenv("DARK_CONTENT_MODE", "vanilla", 1);
 
+   Status("writing darkengine-diagnostics.log");
    PlatformDiagnosticsStartSession(arguments[0], (int)arguments.size(), arguments.data());
    Status("starting engine (screen switches to the game's video mode)");
    g_statusScreen = false;
