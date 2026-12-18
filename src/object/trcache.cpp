@@ -23,6 +23,7 @@
 #include <string.h>
 #include <mprintf.h>
 #include <config.h>
+#include <ps2zone.h>   // TEMP
 #include <dynarray.h>
 #include <hshpptem.h>
 
@@ -157,7 +158,10 @@ STDMETHODIMP_(BOOL) cDonorCache::GetDonor(ObjID obj, TraitID trait, ObjID* donor
       return FALSE; 
 
    if (OBJ_IS_CONCRETE(obj) && !(Params.flags & kDonorCachePermitConcrete))
+   {
+      PS2_ZONE_COUNT("tc:concrete", 1);   // TEMP
       return FALSE;
+   }
 
    sCacheKey key(obj,trait);
    cDonorCacheEntry* e = Table.Search(&key);
@@ -168,6 +172,7 @@ STDMETHODIMP_(BOOL) cDonorCache::GetDonor(ObjID obj, TraitID trait, ObjID* donor
       *thru = e->through;
       Assert_(trait < (TraitID)StatsByID.Size());  // Check for valid id
       StatsByID[trait].hits++;  // Add hit count to the particular ID
+      PS2_ZONE_COUNT("tc:hit", 1);   // TEMP
       Touch(e);
       return TRUE;
    }
@@ -176,6 +181,7 @@ STDMETHODIMP_(BOOL) cDonorCache::GetDonor(ObjID obj, TraitID trait, ObjID* donor
       trSpew(("Trait cached missed obj %d trait %d\n",obj,trait));
 	  Assert_(trait < (TraitID)StatsByID.Size());  // Check for valid id
       StatsByID[trait].misses++;
+      PS2_ZONE_COUNT("tc:miss", 1);   // TEMP
       return FALSE;
    }
 }

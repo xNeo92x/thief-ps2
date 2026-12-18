@@ -775,10 +775,14 @@ void check_for_object_hiding(void)
 
    for (i=0; i < n; ++i) {
       ObjID obj = obj_need_testing[i];
+      PS2_ZONE_BEGIN(zh);   // TEMP
       // check if the game really thinkgs it's visible
-      if (portal_object_visible(obj)) {
+      BOOL vis = portal_object_visible(obj);
+      PS2_ZONE_LAP(zh, "ph:objvis");
+      if (vis) {
          // check if it's visible in any of the cells
          portal_obj_bounds(obj, &mn, &mx, &center, &radius, mn2d, mx2d);
+         PS2_ZONE_LAP(zh, "ph:bounds");
 
          v = obj_fragment_list[obj];
          next = vis_objs[v].next_visobj;
@@ -797,6 +801,7 @@ CELL(v);
       }
 
       obj_hide[obj] = TRUE;
+      if (vis) PS2_ZONE_COUNT("ph:hidcell", 1); else PS2_ZONE_COUNT("ph:hidnotvis", 1);   // TEMP
 #ifdef STATS_ON
       ++stat_num_hidden_objects;
 #endif
@@ -1789,7 +1794,9 @@ void portal_render_scene(Position *pos, float zoom)
 
 
    PS2_ZONE_BEGIN(zSort);
+   PS2_ZONE_BEGIN(zs2);   // TEMP
    update_terrain_animation();
+   PS2_ZONE_LAP(zs2, "ps:terranim");
 
      // now traverse them in front-to-back order so we can determine
      // object rendering information for now we just draw each object
@@ -1797,6 +1804,7 @@ void portal_render_scene(Position *pos, float zoom)
 
    setup_bsp(0);
    sort_via_bsp(0, &(loc->vec), 0);
+   PS2_ZONE_LAP(zs2, "ps:bsp");
 
    for (i=0; i < r_sorted_count; ++i)
       wr_cell[active_regions[i]]->render_data->sorted_index = i;
@@ -1807,8 +1815,10 @@ void portal_render_scene(Position *pos, float zoom)
 
    init_process_objects();
 
+   PS2_ZONE_LAP(zs2, "ps:initobj");
    for (i=0; i < r_sorted_count; ++i)
       process_objects(wr_cell[active_regions[i]]);
+   PS2_ZONE_LAP(zs2, "ps:procobj");
 
    if (portal_allow_object_splitting) {
       check_for_object_splitting();
@@ -1842,6 +1852,7 @@ void portal_render_scene(Position *pos, float zoom)
    // opposite--this is a useful debugging tool to show you how much
    // stuff is being processed.
 
+   PS2_ZONE_END(zs2, "ps:hide");
    PS2_ZONE_END(zSort, "p:sort+objs");
    portal_mip_setup(zoom);
 

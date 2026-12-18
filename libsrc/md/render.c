@@ -571,6 +571,7 @@ void md_use_lgd3d()
 
 // Normal way to render a model.  Pass in pointer to the model and parms
 // list
+int g_ps2InMdRender;   // TEMP: lgd3d counts flushes during MD rendering
 void md_render_model(mds_model *m,mds_parm parms[])
 {
    void *buff;
@@ -587,7 +588,9 @@ void md_render_model(mds_model *m,mds_parm parms[])
    md_transform_only(m,parms);
    PS2_ZONE_LAP(z, "md:transform");
    // Now render the bastard
+   g_ps2InMdRender = 1;   // TEMP
    md_render_only(m,parms);
+   g_ps2InMdRender = 0;
    PS2_ZONE_END(z, "md:render");
    
    Free(buff);
@@ -821,6 +824,13 @@ void md_render_pgon(mds_pgon *p)
             vlist[i]->grp.v = mdd.uvs[p->verts[j]].v;
          }
          // Set the requested texture map and context
+         {  // TEMP: how often a model switches texture between polygons
+            static r3s_texture last_tex;
+            if (mdd_vtext_tab[p->data] != last_tex) {
+               PS2_ZONE_COUNT("md:texswitch", 1);
+               last_tex = mdd_vtext_tab[p->data];
+            }
+         }
          r3_set_texture(mdd_vtext_tab[p->data]);
          r3_set_polygon_context(flag | R3_PL_POLYGON | mdd_tmap_mode);
          PS2_ZONE_LAP(zp, "md:pgonprep");

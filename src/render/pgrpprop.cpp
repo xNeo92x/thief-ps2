@@ -59,6 +59,7 @@
 #include <mprintf.h>
 
 // Must be last header
+#include <ps2zone.h>   // TEMP
 #include <dbmem.h>
 
 static IParticleGroupProperty *particle_group_prop = NULL;
@@ -1140,14 +1141,19 @@ EXTERN void ParticleGroupUpdate(void)
    sPropertyObjIter iter;
    ObjID obj;
 
+   PS2_ZONE_BEGIN(zu);   // TEMP
    particle_group_prop->IterStart(&iter);
    while (particle_group_prop->IterNext(&iter, &obj)) {
+      PS2_ZONE_LAP(zu, "pu:iter+refs");
       if (OBJ_IS_CONCRETE(obj)) {
          
          ParticleGroup *pg = ObjGetParticleGroup(obj);
+         PS2_ZONE_LAP(zu, "pu:get");
 
          if (LAUNCHING(pg->anim_type) || pg->active) {
-            if (ParticleGroupSim(obj)) {
+            BOOL slay = ParticleGroupSim(obj);
+            PS2_ZONE_LAP(zu, "pu:sim");
+            if (slay) {
                deferredSlayList.Append(obj);
                continue;
             }
@@ -1210,6 +1216,7 @@ EXTERN void ParticleGroupUpdate(void)
    // we probably updated it, but unfortunately, if we did,
    // we'd get a modify message on the property, which would
    // make us think we'd editted it, because we're fools
+   PS2_ZONE_LAP(zu, "pu:iter+refs");
    particle_group_prop->IterStop(&iter);
 
    pObjSys->Lock();
@@ -1220,7 +1227,9 @@ EXTERN void ParticleGroupUpdate(void)
    deferredSlayList.SetSize(0);
 
    // umm, this is a hack
+   PS2_ZONE_LAP(zu, "pu:slay");
    UpdateBitmapAnimations(GetSimFrameTime());
+   PS2_ZONE_END(zu, "pu:bitmaps");
 
 #ifndef SHIP
    pgroup_show_counts();

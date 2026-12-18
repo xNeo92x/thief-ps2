@@ -807,6 +807,10 @@ static void flush_polys(void)
       else ModernSubmitIndexed(tri_index,tri_index_buffer,poly_vertex_buffer);
    }
    PS2_ZONE_END(zf, "l:flushpolys");
+   {  // TEMP: flushes while a MD model is drawn
+      extern int g_ps2InMdRender;
+      if (g_ps2InMdRender) PS2_ZONE_COUNT("l:flushmd", 1);
+   }
 
    num_polys = tri_index = num_poly_verts = 0;
 }

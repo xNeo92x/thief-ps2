@@ -45,6 +45,27 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## Late on 2026-12-18 (start room 32-36 fps in this view, measured on hardware)
+
+- MD models (torches, door): only ~1.6 texture switches and ~2 lgd3d
+  flushes per model, so grouping by texture would save little. The cost is
+  spread over r3d clipping, vertex conversion and the VU1 share per
+  polygon; only a direct MD -> VU1 path would help.
+- Property lookups cost ~15 us cold, ~2.7 us when repeated (EE 16 KB
+  I-cache / 8 KB D-cache misses), and the donor cache hits almost always
+  (~4950 hits, 27 misses/s). Fewer lookups per object is the lever.
+- Object visibility test (`check_for_object_hiding`, portal.c): ~16
+  objects per frame tested, ~2 hidden. Screen bounds now come from the
+  world bbox that `portal_obj_bounds` already fetched
+  (`WorldBoxScreenBounds`, rendobj.cpp; `!wbounds 0` = old path): bounds
+  45 -> 29 ms/s, `p:sort+objs` 72 -> 55 ms/s, same objects hidden.
+- Next measurement (built, not yet run): `pu:*` zones in
+  `ParticleGroupUpdate` (pgrpprop.cpp, ~0.8 ms per frame, every concrete
+  particle group in the level every frame).
+- A load hang once at the briefing ("Continue"): game thread waiting on a
+  semaphore, then no output at all (likely the IOP / SSD path); the next
+  try loaded normally.
+
 ## Where it stands (2026-12-18, evening)
 
 **2026-12-18 (all on hardware):** start room 39-40 fps (avgwork ~25 ms),
@@ -269,7 +290,7 @@ Lines are engine commands (`CommandExecute`) or `!wait ms`,
 (canvas -> `host:shot.ppm`), `!gsshot` (GS draw buffer ->
 `host:gsshot.ppm`, ~2 s), `!tgtshot`, `!hudcache 0|1`, `!ovscan 0|1`,
 `!vu0 0|1`, `!fan`, `!mtreuse`, `!ucab`, `!vuraw`, `!mousepoll`,
-`!modelkeep`, `!sndskip`, `!sndtone` (all 0|1), `!sleep ms`, `!spin ms`,
+`!modelkeep`, `!sndskip`, `!sndtone`, `!wbounds` (all 0|1), `!sleep ms`, `!spin ms`,
 `!padclose`, `!spinpause n`, `!rele 0|1` (see the file's header).
 Never write raw DMAC registers: D_CTRL 0 stops all DMA and hangs the PS2.
 `ps2client execee host:thief.elf iopreset` resets the IOP as a stand-alone

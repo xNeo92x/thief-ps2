@@ -875,7 +875,9 @@ void GetObjScreenBounds(ObjID obj, fix *mn, fix *mx, enum bounds bound)
    BOOL startObj;
    int saveflags;
 
+   PS2_ZONE_BEGIN(zb);   // TEMP
    boxType=ObjGetFavoriteBBox(obj,&bmin,&bmax);
+   PS2_ZONE_LAP(zb, "sb:favbbox");
    if(boxType==OBJ_BBOX_TYPE_NONE)
    {
       *mx=*mn=0;
@@ -900,7 +902,9 @@ void GetObjScreenBounds(ObjID obj, fix *mn, fix *mx, enum bounds bound)
    vec[0].z = vec[1].z = vec[2].z = vec[3].z = bmin.z;
    vec[4].z = vec[5].z = vec[6].z = vec[7].z = bmax.z;
 
+   PS2_ZONE_LAP(zb, "sb:start");
    r3_transform_block(8, box_pts, vec);
+   PS2_ZONE_LAP(zb, "sb:xform");
 
    mn[0] = mn[1] = 0x7fffffff;
    mx[0] = mx[1] = 0x80000000;
@@ -929,13 +933,69 @@ void GetObjScreenBounds(ObjID obj, fix *mn, fix *mx, enum bounds bound)
       }
    }
 
+   PS2_ZONE_LAP(zb, "sb:clip");
    r3_end_block();
 
    if(startObj)
       r3_end_object();
 
    r3_set_clip_flags(saveflags);
+   PS2_ZONE_END(zb, "sb:end");
 }
+
+#ifdef DARK_PLATFORM_PS2
+// PS2: screen octagon straight from the world bbox that portal_obj_bounds
+// already fetched.  Skips the favorite-bbox lookup, the position lookup and
+// the object frame (each property lookup costs ~15 us with cold caches).
+// For rotated objects the world bbox is a little larger, so objects are
+// hidden slightly less often; never wrongly.  `!wbounds 0` = old path.
+extern "C" int g_ps2WorldBounds;
+int g_ps2WorldBounds = 1;
+
+static void WorldBoxScreenBounds(const mxs_vector *bmin, const mxs_vector *bmax,
+                                 fix *mn, fix *mx)
+{
+   mxs_vector vec[8];
+   int i, j, n, saveflags;
+   r3s_phandle *vl;
+
+   r3_start_block();
+   r3_set_clipmode(R3_CLIP);
+   saveflags = r3d_state.cur_con->clip.clip_flags;
+   r3_set_clip_flags(0);
+
+   vec[0].x = vec[2].x = vec[4].x = vec[6].x = bmin->x;
+   vec[1].x = vec[3].x = vec[5].x = vec[7].x = bmax->x;
+   vec[0].y = vec[1].y = vec[4].y = vec[5].y = bmin->y;
+   vec[2].y = vec[3].y = vec[6].y = vec[7].y = bmax->y;
+   vec[0].z = vec[1].z = vec[2].z = vec[3].z = bmin->z;
+   vec[4].z = vec[5].z = vec[6].z = vec[7].z = bmax->z;
+
+   r3_transform_block(8, box_pts, vec);
+
+   mn[0] = mn[1] = mn[2] = mn[3] = 0x7fffffff;
+   mx[0] = mx[1] = mx[2] = mx[3] = 0x80000000;
+
+   for (i=0; i < 6; ++i) {
+      n = r3_clip_polygon(4, box_vlist[i], &vl);
+      for (j=0; j < n; ++j) {
+         grs_point *p = &vl[j]->grp;
+         fix xy = p->sx + p->sy, yx = p->sx - p->sy;
+         if (p->sx < mn[0]) mn[0] = p->sx;
+         if (p->sx > mx[0]) mx[0] = p->sx;
+         if (p->sy < mn[1]) mn[1] = p->sy;
+         if (p->sy > mx[1]) mx[1] = p->sy;
+         if (xy < mn[2]) mn[2] = xy;
+         if (xy > mx[2]) mx[2] = xy;
+         if (yx < mn[3]) mn[3] = yx;
+         if (yx > mx[3]) mx[3] = yx;
+      }
+   }
+
+   r3_end_block();
+   r3_set_clip_flags(saveflags);
+}
+#endif
 
 struct obj_bounds
 {
@@ -1000,7 +1060,14 @@ void portal_obj_bounds(ObjID obj, mxs_vector **mn, mxs_vector **mx,
             }
          }
 
-         ObjGetWorldBBox(obj, &o->bmin, &o->bmax);
+         PS2_ZONE_BEGIN(zp);   // TEMP
+         BOOL have = ObjGetWorldBBox(obj, &o->bmin, &o->bmax);
+         PS2_ZONE_END(zp, "sb:pgbbox");
+#ifdef DARK_PLATFORM_PS2
+         if (g_ps2WorldBounds && have)
+            WorldBoxScreenBounds(&o->bmin, &o->bmax, o->mn, o->mx);
+         else
+#endif
          GetObjScreenBounds(obj, o->mn, o->mx, BOUNDING_OCTAGON );
 
          // restore the size of the bounding box
@@ -1012,7 +1079,16 @@ void portal_obj_bounds(ObjID obj, mxs_vector **mn, mxs_vector **mx,
       }
       else //plain simple way
       {
-         ObjGetWorldBBox(obj, &o->bmin, &o->bmax);
+         PS2_ZONE_BEGIN(zw);   // TEMP
+         BOOL have = ObjGetWorldBBox(obj, &o->bmin, &o->bmax);
+         PS2_ZONE_END(zw, "sb:worldbbox");
+#ifdef DARK_PLATFORM_PS2
+         if (g_ps2WorldBounds && have) {
+            PS2_ZONE_BEGIN(zq);   // TEMP
+            WorldBoxScreenBounds(&o->bmin, &o->bmax, o->mn, o->mx);
+            PS2_ZONE_END(zq, "sb:wscreen");
+         } else
+#endif
          GetObjScreenBounds(obj, o->mn, o->mx, BOUNDING_OCTAGON );
       }
    }

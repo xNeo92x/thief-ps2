@@ -25,6 +25,7 @@
 //   !vuraw 0|1                      VU1 vertices prepared by the EE / raw
 //   !mousepoll 0|1                  game-mode mouse poll only on change / always
 //   !modelkeep 0|1                  keep the last unreferenced models loaded
+//   !wbounds 0|1                    object screen bounds from the world bbox
 //   !sndskip 0|1                    skip re-propagating sounds nothing moved for
 //   !sndtone 0|1                    replace the sound mix by a 440 Hz tone
 //   !sleep ms                       block the game thread (DelayThread)
@@ -59,6 +60,7 @@ extern "C" int g_ps2VuRaw;      // gs_backend.c
 extern "C" int g_ps2MousePollAlways;   // libsrc/ui/event.c
 extern "C" int g_ps2ModelKeep;   // src/render/objmodel.c
 extern int g_ps2SndSkip;   // src/sound/psndinst.cpp
+extern "C" int g_ps2WorldBounds;   // src/render/rendobj.cpp
 extern "C" int g_ps2SndTone;   // libsrc/sound/ps2_audsrv.cpp
 extern "C" int g_ps2SpinPause;   // gs_backend.c
 extern "C" void Ps2PadCloseAll(void);   // libsrc/input/ps2_gamepad.cpp
@@ -181,6 +183,9 @@ void RunLine(const std::string &s)
       unsigned ms = std::strtoul(p + 6, nullptr, 10);
       std::printf("[cmd] game thread sleeps %u ms\n", ms);
       for (; ms >= 100; ms -= 100) DelayThread(100 * 1000);
+   } else if (!std::strcmp(op, "wbounds")) {
+      g_ps2WorldBounds = std::atoi(p + 8);
+      std::printf("[cmd] world bounds %d\n", g_ps2WorldBounds);
    } else if (!std::strcmp(op, "sndskip")) {
       g_ps2SndSkip = std::atoi(p + 8);
       std::printf("[cmd] sound skip %d\n", g_ps2SndSkip);

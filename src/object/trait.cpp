@@ -18,6 +18,7 @@
 #include <relation.h>
 #include <linkman.h>
 #include <linkbase.h>
+#include <ps2zone.h>   // TEMP
 
 // Must be last header
 #include <dbmem.h>
@@ -539,8 +540,12 @@ STDMETHODIMP_(ObjID) cCachedTrait::GetDonor(ObjID obj)
    
    // Now check the first level
    ObjID donor;
+   PS2_ZONE_BEGIN(zt);   // TEMP
    if (get_cached_donor(obj,&donor))
+   {
+      PS2_ZONE_END(zt, "tc:firstlevel");
       return donor;
+   }
    
    // If that fails, do the search
    ObjID result = OBJ_NULL;
@@ -553,6 +558,7 @@ STDMETHODIMP_(ObjID) cCachedTrait::GetDonor(ObjID obj)
       result = (query->Done()) ? OBJ_NULL :query->Object();
    }
    SafeRelease(query);
+   PS2_ZONE_END(zt, "tc:search");
    return result;
 }
 

@@ -7,6 +7,7 @@
 #include <primfunc.h>
 #include <primcon_.h>
 #include <primtab_.h>
+#include <ps2zone.h>   // TEMP
 
 #define lgd3d_poly_setup_null lgd3d_poly_setup
 static poly_setup_func poly_lgd3d_setup_funcs[] =
@@ -54,11 +55,16 @@ static poly_setup_func poly_lgd3d_setup_funcs[] =
 
 static int lgd3d_convert(int n, r3s_phandle *vp)
 {
+   int r;
+   PS2_ZONE_BEGIN(zc);   // TEMP
    if (r3d_do_setup) {
       r3_2d_poly_setup_func(r3d_bm);
       r3d_do_setup = FALSE;
+      PS2_ZONE_LAP(zc, "r3:setup");
    }
-   return lgd3d_draw_poly_func(n, vp);
+   r = lgd3d_draw_poly_func(n, vp);
+   PS2_ZONE_END(zc, "r3:lgd3d");
+   return r;
 }
 
 static int lgd3d_line(r3s_phandle p0, r3s_phandle p1)
