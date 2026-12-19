@@ -1137,7 +1137,6 @@ static void do_quad_light(r3s_point *p, float r, grs_bitmap *bm,
    lgd3d_set_alpha_pal(hack_light_alpha_pal);
    lgd3d_set_texture(bm);
 
-   vl = PolyMalloc(4);
    x_right = x+r; x_left = x-r;
    u_left = 0; u_right = 1.0f;
    if (x_left < lgd3d_clip.left) {
@@ -1160,6 +1159,28 @@ static void do_quad_light(r3s_point *p, float r, grs_bitmap *bm,
    }
    u_left = u0 + u_left * du;  u_right = u0 + u_right * du;
    v_top  = v0 + v_top * dv;   v_bot   = v0 + v_bot * dv;
+#ifdef DARK_PLATFORM_PS2
+   {  // one GS sprite (gs_backend.c Ps2GsDrawSprite) instead of a quad
+      extern int Ps2GsDrawSprite(const void *a, const void *b, int fogLinear, float fogDist);
+      grs_bitmap *tb;
+      sLgd3dVertex q[2];
+      prim_setup();
+      tb = tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ? g_legacyBitmaps[tex_id] : NULL;
+      if (!lgd3d_punt_d3d && !lgd3d_punt_buffer && !ResMaterialGet(tb)) {
+         Flush();
+         q[0].sx = x_left; q[0].sy = y_top; q[0].tu = u_left; q[0].tv = v_top;
+         q[0].color = c; q[0].specular = fog_specular;
+         setz(&q[0], p->p.z, p->grp.w);
+         q[1] = q[0];
+         q[1].sx = x_right; q[1].sy = y_bot; q[1].tu = u_right; q[1].tv = v_bot;
+         if (Ps2GsDrawSprite(&q[0], &q[1], fog_linear_table, fog_linear_distance)) {
+            gr_set_fill_type(FILL_NORM);   // as the end of this function
+            return;
+         }
+      }
+   }
+#endif
+   vl = PolyMalloc(4);
 
    vl[0].tu = u_left;
    vl[0].tv = v_top;

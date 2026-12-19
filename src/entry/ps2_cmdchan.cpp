@@ -77,6 +77,8 @@ extern "C" int Ps2GsDumpTarget(const char *path, int slot);
 extern "C" int g_ps2HudCache;   // inv_rend.c
 extern "C" int g_ovScanCpu;     // gs_backend.c
 extern "C" int g_ps2Vu0Xform;   // r3d xfrmproj.c
+extern "C" int g_ps2Vu0Code;    // r3d xfrmproj.c
+extern "C" int g_ps2Sprites;    // gs_backend.c
 extern "C" int g_ps2WorldFan;   // gs_backend.c
 extern "C" int g_ps2MtReuse;    // gs_backend.c
 extern "C" int g_ps2VifUcab;    // gs_backend.c
@@ -243,6 +245,12 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "mlbuf")) {
       g_ps2MmLightBuf = std::atoi(p + 6);
       std::printf("[cmd] mesh light buffer %d\n", g_ps2MmLightBuf);
+   } else if (!std::strcmp(op, "vu0code")) {
+      g_ps2Vu0Code = std::atoi(p + 8);
+      std::printf("[cmd] clip codes in the VU0 loop %d\n", g_ps2Vu0Code);
+   } else if (!std::strcmp(op, "sprites")) {
+      g_ps2Sprites = std::atoi(p + 8);
+      std::printf("[cmd] particle sprites %d\n", g_ps2Sprites);
    } else if (!std::strcmp(op, "wr")) {
       g_ps2Wr = std::atoi(p + 3);
       std::printf("[cmd] baked world %d\n", g_ps2Wr);

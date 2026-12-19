@@ -45,6 +45,26 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## 2026-12-20 (measured on hardware)
+
+- **Particles as GS sprites** (`gs_backend.c` `Ps2GsDrawSprite`, called
+  from lgd3d's `do_quad_light`, `!sprites`, default 1): each disk particle
+  is one SPRITE (UV texel coordinates) instead of a quad of 4 lgd3d
+  vertices drawn as two triangles through VU1. Position, z, fog and colour
+  are converted as VU1 does; the state is Ps2GsDrawLgd3d's. Sprites with
+  the same state share one REGLIST packet (RGBAQ, UV, XYZF2, UV, XYZF2,
+  NOP: 3 qwords each), kept open while nothing else is written to the
+  stream. The early return must also reset lgd3d's fill type (the end of
+  `do_quad_light`), else HUD and creatures drew in blend mode. Torch
+  flames/smoke `pr:draw` ~90 -> ~36 ms/s, `p:post` ~293 -> ~250 ms/s
+  (~0.8 ms per frame), 50 -> 53 fps in that view.
+- **Clip codes inside the VU0 transform loop** (`xfrmproj.c`, `!vu0code`):
+  `r3_projectspace_code_points`' tests on the point just written instead of
+  a second pass. Image identical; only ~0.05 ms per frame (the second pass
+  was cheap).
+- Objects in the start room cost ~3 ms per frame (3 torches and a door at
+  ~0.45-0.5 ms each); a visible guard ~2.8 ms.
+
 ## 2026-12-19, late (start room 54-55 fps; measured on hardware)
 
 - **Baked world polygons** (`ptdrawhw.c` `ps2wr_*`, `!wr`, default 1): a

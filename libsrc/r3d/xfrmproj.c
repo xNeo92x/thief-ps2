@@ -17,6 +17,9 @@
 #include <matrix.h>
 #include <clip_.h>
 #include <stdint.h>
+#include <clipoff.h>
+#include <clipprim.h>
+#include <dev2d.h>
 
 extern void r3_projectspace_code_points(int, r3s_point *); // HACK HACK HACK
 
@@ -69,9 +72,19 @@ void r3_project_block_proj(int n, r3s_point *p_list)
 // and Q; nothing else on the EE uses VU0.  g_ps2Vu0Xform 0 (!vu0 0) selects
 // the FPU loop for comparison.
 int g_ps2Vu0Xform = 1;
+// Clip codes in the same loop (r3_projectspace_code_points' tests on the
+// values just written, still in the cache) instead of a second pass over
+// the points.  !vu0code 0: the separate pass.
+int g_ps2Vu0Code = 1;
+extern float r3d_fast_z;
 
-static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src)
+static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src, int code)
 {
+   const float near_limit = r3d_fast_z * 256, near_plane = r3d_near_plane;
+   const float xclip = r3d_glob.x_clip, yclip = r3d_glob.y_clip;
+   const fix cw = fix_make(r3d_state.cur_con->cnv->bm.w, 0);
+   const fix ch = fix_make(r3d_state.cur_con->cnv->bm.h, 0);
+   ulong c_or = 0;
    float m[4][4] __attribute__((aligned(16)));
    const mxs_trans *t = X2TRANS(&cx.o2c);
    const int stride = r3d_glob.cur_stride;
@@ -132,7 +145,27 @@ static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src)
          : "=&r"(t0), "=&r"(t1), "=&r"(t2)
          : "r"(s), "r"(d), "r"(xoff), "r"(yoff)
          : "memory");
+      if (code) {   // as r3_projectspace_code_points
+         r3s_point *p = (r3s_point *)d;
+         const float z = p->p.z;
+         int c;
+         if (z > near_limit) {
+            c = p->grp.sx < 0 ? R3C_OFF_LEFT : (p->grp.sx > cw ? R3C_OFF_RIGHT : 0);
+            if (p->grp.sy < 0) c |= R3C_OFF_TOP;
+            else if (p->grp.sy > ch) c |= R3C_OFF_BOTTOM;
+         } else {
+            const float iz = z * xclip, jz = z * yclip;
+            c = z < near_plane ? R3C_BEHIND : 0;
+            if (p->p.x < -iz) c |= R3C_OFF_LEFT;
+            if (p->p.x > iz) c |= R3C_OFF_RIGHT;
+            if (p->p.y < -jz) c |= R3C_OFF_TOP;
+            if (p->p.y > jz) c |= R3C_OFF_BOTTOM;
+         }
+         p->ccodes = c;
+         c_or |= c;
+      }
    }
+   r3d_ccodes_or |= c_or;
 }
 #endif
 
@@ -158,11 +191,16 @@ void r3_transform_block_proj(int n, r3s_point *dest, mxs_vector *src)
 
 #ifdef DARK_PLATFORM_PS2
    if (g_ps2Vu0Xform) {
+      const int code = r3d_clip_mode != R3_NO_CLIP;
       PS2_ZONE_BEGIN(zx);   // TEMP
-      transform_block_proj_vu0(n, dest, src);
+      transform_block_proj_vu0(n, dest, src, code && g_ps2Vu0Code);
       PS2_ZONE_LAP(zx, "x:vu0");
-      if (r3d_clip_mode != R3_NO_CLIP)
-         r3_projectspace_code_points(n, dest);
+      if (code) {
+         if (!g_ps2Vu0Code)
+            r3_projectspace_code_points(n, dest);
+         else if (r3d_num_planes)
+            r3_std_code_points(n, dest);
+      }
       PS2_ZONE_END(zx, "x:code");
       return;
    }
