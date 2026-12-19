@@ -882,6 +882,20 @@ int g_ps2UvInline = 1;   // !uvinline 0: matrix library calls per vertex
 extern int r3_code_polygon_fast(int n, r3s_phandle *src);
 extern int r3_ccodes_and;
 int g_ps2EarlyReject = 1;   // !earlyrej 0: clip tests after the UVs again
+extern int g_ps2WorldVu;    // gs_backend.c, !worldvu
+extern int lgd3d_ps2_world_fan(int n, r3s_point **ppl, const float *const *wp, const float *fc);
+
+// The u/v of a polygon whose mapping went to fc (see below) for the CPU
+// path: the same affine function VU1 evaluates.
+static void ps2_fill_uv(int n, r3s_phandle *vl, const float *const *wp, const float *fc)
+{
+   int i;
+   for (i = 0; i < n; ++i) {
+      const float dx = wp[i][0] - fc[0], dy = wp[i][1] - fc[1], dz = wp[i][2] - fc[2];
+      vl[i]->grp.u = dx*fc[4] + dy*fc[6] + dz*fc[8] + fc[10];
+      vl[i]->grp.v = dx*fc[5] + dy*fc[7] + dz*fc[9] + fc[11];
+   }
+}
 #endif
 
 void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo *render,
@@ -896,6 +910,14 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
    bool motion, post_clip_uv, zsky = FALSE;
    bool star_sky;
    bool early_accept = FALSE, portal_ok = FALSE;
+#ifdef DARK_PLATFORM_PS2
+   // VU1 computes the u/v (lgd3d_ps2_world_fan): fc holds the polygon's
+   // mapping (anchor; du/dx, dv/dx, du/dy, dv/dy, du/dz, dv/dz; u, v at the
+   // anchor; lightmap scale and offset), wpts the corners' world points.
+   bool vu_uv = FALSE;
+   float fc[16];
+   const float *wpts[MAX_VERT];
+#endif
 
    PS2_ZONE_BEGIN(zd);
    n = poly->num_vertices;
@@ -973,6 +995,33 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       v2 = mx_mag2_vec(p_vvec);
 
 #ifdef DARK_PLATFORM_PS2
+      if (g_ps2WorldVu && early_accept && lt && !star_sky &&
+          r3_get_space() == R3_PROJECT_SPACE) {
+         // u = u_base + dx.Ue, v = v_base + dx.Ve (dx = world - anchor),
+         // the loops' arithmetic below with the vectors combined.
+         float ue[3], ve[3];
+         if (uv == 0.0f) {
+            const float su = u_scale/u2, sv = v_scale/v2;
+            ue[0] = p_uvec->x*su; ue[1] = p_uvec->y*su; ue[2] = p_uvec->z*su;
+            ve[0] = p_vvec->x*sv; ve[1] = p_vvec->y*sv; ve[2] = p_vvec->z*sv;
+         } else {
+            const float denom = 1.0f/(u2*v2 - (uv*uv));
+            const float k_u2 = u2 * v_scale * denom, k_v2 = v2 * u_scale * denom;
+            const float uvu = u_scale * denom * uv, uvv = v_scale * denom * uv;
+            ue[0] = k_v2*p_uvec->x - uvu*p_vvec->x;
+            ue[1] = k_v2*p_uvec->y - uvu*p_vvec->y;
+            ue[2] = k_v2*p_uvec->z - uvu*p_vvec->z;
+            ve[0] = k_u2*p_vvec->x - uvv*p_uvec->x;
+            ve[1] = k_u2*p_vvec->y - uvv*p_uvec->y;
+            ve[2] = k_u2*p_vvec->z - uvv*p_uvec->z;
+         }
+         fc[0] = anchor->x; fc[1] = anchor->y; fc[2] = anchor->z; fc[3] = 0.0f;
+         fc[4] = ue[0]; fc[5] = ve[0]; fc[6] = ue[1]; fc[7] = ve[1];
+         fc[8] = ue[2]; fc[9] = ve[2]; fc[10] = u_base; fc[11] = v_base;
+         for (i=0; i < n; ++i)
+            wpts[i] = &cur_pool[r_vertex_list[voff + i]].x;
+         vu_uv = TRUE;   // vlist was filled by the early test
+      } else
       if (g_ps2UvInline) {
          // Same arithmetic as below, inline: the matrix library's vector
          // functions use unaligned-safe loads (MX_PS2_UNALIGNED), and the
@@ -1222,6 +1271,27 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
               / portal_worldrep_texture_scale;
       info.v0 = (hw.lm_v0 - lt->base_v) * two_to_n(-log_scale_v)
               / portal_worldrep_texture_scale;
+#ifdef DARK_PLATFORM_PS2
+      if (vu_uv) {
+         // lightmap u = (u + u0) * scale_u, as ptlgd3d_recalc_uv
+         fc[12] = info.scale_u; fc[13] = info.scale_v;
+         fc[14] = info.u0 * info.scale_u; fc[15] = info.v0 * info.scale_v;
+         lgd3d_set_texture_wrapping(1, FALSE);
+         lgd3d_set_texture_wrapping(0, TRUE);
+         lgd3d_set_texture_level(1);
+         lgd3d_set_texture(hw.lm);
+         lgd3d_set_texture_level(0);
+         lgd3d_set_texture(hw.tex);
+         PS2_ZONE_LAP(zd, "dr:wstate");   // TEMP
+         if (lgd3d_ps2_world_fan(n, final, wpts, fc)) {
+            r3d_do_setup = TRUE;
+            PS2_ZONE_LAP(zd, "dr:worldvu");   // TEMP
+            goto poly_done_multi;
+         }
+         ps2_fill_uv(n, final, wpts, fc);
+         vu_uv = FALSE;
+      }
+#endif
       {
          // On the stack for ordinary polygons (two temp_mallocs per world
          // polygon otherwise).
@@ -1258,6 +1328,12 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          r3d_do_setup = TRUE;
       }
    } else {
+#ifdef DARK_PLATFORM_PS2
+      if (vu_uv) {
+         ps2_fill_uv(n, final, wpts, fc);
+         vu_uv = FALSE;
+      }
+#endif
       if (poly->flags & PORTAL_SPLITS_OBJECT)
       {
          if (g_zbuffer)

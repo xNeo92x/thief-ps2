@@ -333,17 +333,39 @@ static BOOL FreeModel(int idx,BOOL drop);
 // the next switch back (~580 us per switch on the PS2).  The last few models
 // that reached 0 refs stay loaded; one is freed when it falls out of this
 // ring and still has 0 refs.  An entry is honoured only while its handle
-// still holds the same resource.
-// Off by default: with it on, torches were drawn wrong on hardware
-// (2026-12-18, cause unknown).  !modelkeep 1 turns it on.
-int g_ps2ModelKeep = 0;
+// still holds the same resource.  `!modelkeep 0` frees at once.
+// Models are freed from the ring only at the start of a model load
+// (ModelKeepTrim), never inside objmodelDecRef: ObjLoadModel looks up the
+// new model, then drops the old one's ref and only then adds the new ref,
+// so the new model may sit at 0 refs in the ring during that drop.  Freeing
+// it there left the object on a free slot that the next load filled with
+// another model (torches drawn as a different model, 2026-12-18).
+int g_ps2ModelKeep = 1;
 #define PS2_MODEL_KEEP 32
-static struct { int idx; IRes *res; } g_modelKeep[PS2_MODEL_KEEP];
-static int g_modelKeepNext;
+#define PS2_MODEL_KEEP_MAX 64
+static struct { int idx; IRes *res; } g_modelKeep[PS2_MODEL_KEEP_MAX];
+static int g_modelKeepHead, g_modelKeepCount;
 
 static void ModelKeepClear(void)
 {
    memset(g_modelKeep, 0, sizeof(g_modelKeep));
+   g_modelKeepHead = g_modelKeepCount = 0;
+}
+
+// Free the oldest entries beyond PS2_MODEL_KEEP (all with `!modelkeep 0`)
+// that still hold their model at 0 refs.
+static void ModelKeepTrim(void)
+{
+   while (g_modelKeepCount > (g_ps2ModelKeep ? PS2_MODEL_KEEP : 0))
+   {
+      int old = g_modelKeep[g_modelKeepHead].idx;
+      IRes *oldRes = g_modelKeep[g_modelKeepHead].res;
+      g_modelKeepHead = (g_modelKeepHead + 1) % PS2_MODEL_KEEP_MAX;
+      --g_modelKeepCount;
+      if (oldRes && g_aModelHandles[old].used && g_aModelHandles[old].mhandle == oldRes
+          && g_aModelHandles[old].refs == 0)
+         FreeModel(old,FALSE);
+   }
 }
 #endif
 
@@ -363,16 +385,22 @@ void objmodelDecRef(int idx)
    if (g_aModelHandles[idx].refs==0)
    {
 #ifdef DARK_PLATFORM_PS2
-      if (g_ps2ModelKeep && g_aModelHandles[idx].mhandle != NULL)
+      if (g_ps2ModelKeep && g_aModelHandles[idx].mhandle != NULL
+          && g_modelKeepCount < PS2_MODEL_KEEP_MAX)
       {
-         int old = g_modelKeep[g_modelKeepNext].idx;
-         IRes *oldRes = g_modelKeep[g_modelKeepNext].res;
-         if (oldRes && g_aModelHandles[old].used && g_aModelHandles[old].mhandle == oldRes
-             && g_aModelHandles[old].refs == 0)
-            FreeModel(old,FALSE);
-         g_modelKeep[g_modelKeepNext].idx = idx;
-         g_modelKeep[g_modelKeepNext].res = g_aModelHandles[idx].mhandle;
-         g_modelKeepNext = (g_modelKeepNext + 1) % PS2_MODEL_KEEP;
+         const int at = (g_modelKeepHead + g_modelKeepCount) % PS2_MODEL_KEEP_MAX;
+         int k;
+         // An older entry of the same model would free it while this newer
+         // one still keeps it: clear it (the trim skips cleared entries).
+         for (k = 0; k < g_modelKeepCount; ++k)
+         {
+            const int e = (g_modelKeepHead + k) % PS2_MODEL_KEEP_MAX;
+            if (g_modelKeep[e].idx == idx)
+               g_modelKeep[e].res = NULL;
+         }
+         g_modelKeep[at].idx = idx;
+         g_modelKeep[at].res = g_aModelHandles[idx].mhandle;
+         ++g_modelKeepCount;
          return;
       }
 #endif
@@ -1108,6 +1136,10 @@ found_model_type:
 int objmodelLoadModel(char *objName)
 {
    int idx;
+
+#ifdef DARK_PLATFORM_PS2
+   ModelKeepTrim();
+#endif
 
    // Have we already handled this model?
    idx = objmodelGetIdx(objName);

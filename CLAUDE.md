@@ -45,7 +45,30 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## 2026-12-19, later (MD models on VU1, ~1%)
+## 2026-12-19, evening (model keeping fixed, world u/v on VU1, ~1% each)
+
+- **`!modelkeep` fixed and on:** torch tweqs switch models ~24 times a
+  second. `ObjLoadModel` looks up the new model, then drops the old one's
+  ref, then adds the new ref; the keep ring freed its oldest entry inside
+  that drop, which could be the new model (still at 0 refs), so the object
+  pointed at a free slot that the next load filled with another model.
+  Ring entries are now freed only at the start of `objmodelLoadModel`
+  (`ModelKeepTrim`), and an older entry of the same model is cleared on
+  insert. Model loads gone; Engine Features 33 -> 25 ms/s.
+- **World polygon u/v on VU1** (`!worldvu`): new VU1 entry
+  `PS2Vu1Lgd3d_World`; for lightmapped polygons that need no clipping,
+  `ptdrawhw.c` sends the texture mapping per polygon (7 qw) and per corner
+  the world and projection-space point; VU1 computes both passes' u/v and
+  the screen position (`vu_w_*`, `Ps2GsDrawWorldFan`, pass selection shared
+  with the MT path in `mt_get_passes`). Image identical; ~8-10 ms/s
+  (`pd:surf` 32.6 -> 31.7 us). Clipped polygons (~32%) keep the CPU path,
+  and ~70% of the VU polygons open a new batch (texture change or a CPU
+  polygon in between).
+- **A visible guard costs ~3.2 ms per frame** (start room, it walks past
+  every ~33 s): per-vertex lighting ~0.8 ms (~250 vertices, ~3.3 us each),
+  per-segment overhead ~0.5 ms (~26 segments), weighted vertices ~0.3 ms,
+  drawing ~0.7 ms, object light setup ~0.4 ms. Next target.
+
 
 - **MD model polygons projected on VU1** (`!mdvu`, default 1): new VU1
   entry `PS2Vu1Lgd3d_Model` (`vu1_lgd3d.vsm`) gets per corner the r3

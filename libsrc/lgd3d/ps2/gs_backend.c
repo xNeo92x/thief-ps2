@@ -343,6 +343,7 @@ extern uint32_t PS2Vu1Lgd3d_CodeStart[], PS2Vu1Lgd3d_CodeEnd[], PS2Vu1Lgd3d_Init
 extern uint32_t PS2Vu1Lgd3d_Raw[];
 extern uint32_t PS2Vu1Lgd3d_Fans[];
 extern uint32_t PS2Vu1Lgd3d_Model[];
+extern uint32_t PS2Vu1Lgd3d_World[];
 #define VU_OUT_QW 286                   // each output buffer (vu1_lgd3d.vsm)
 
 static struct {
@@ -362,10 +363,12 @@ static struct {
    int rawAddr;          // MSCAL address of the raw-vertex entry
    int fansAddr;         // MSCAL address of the multi-fan entry
    int modelAddr;        // MSCAL address of the model entry
+   int worldAddr;        // MSCAL address of the world entry
 } V;
 
 static void vu_fan_close(void);
 static void vu_md_close(void);
+static void vu_w_close(void);
 
 // 1: vu_draw copies lgd3d vertices as they are and VU1 computes fog, q and
 // the texture rebase (PS2Vu1Lgd3d_Raw); 0: the EE prepares them (entry 0).
@@ -569,6 +572,7 @@ static void vs_init(void)
    V.rawAddr = (int)(PS2Vu1Lgd3d_Raw - PS2Vu1Lgd3d_CodeStart) / 2;
    V.fansAddr = (int)(PS2Vu1Lgd3d_Fans - PS2Vu1Lgd3d_CodeStart) / 2;
    V.modelAddr = (int)(PS2Vu1Lgd3d_Model - PS2Vu1Lgd3d_CodeStart) / 2;
+   V.worldAddr = (int)(PS2Vu1Lgd3d_World - PS2Vu1Lgd3d_CodeStart) / 2;
    printf("[vu1] pools %p-%p %p-%p code %d dwords init @%d raw @%d\n", q->pool[0], q->pool_max[0],
           q->pool[1], q->pool_max[1], codeDw, initAddr, V.rawAddr);
    *VIF1_FBRST = 1;      // reset VIF1
@@ -1630,6 +1634,7 @@ static void vu_fan_close_why(const char *why)
 static void vu_fan_close(void)
 {
    vu_md_close();
+   vu_w_close();
    if (!F.open) return;
    F.open = 0;
    *F.unpack = VIF_UNPACK_V4_32(5 + F.c1 + F.c2 + 4 * F.n, 0, 1);
@@ -2047,12 +2052,207 @@ static sMtc *mt_cache_find(sGsTex *base, sGsTex *lm)
    return NULL;
 }
 
+// The passes of a lightmapped draw with the lightmap alpha trick (pass A:
+// lightmap level -> destination alpha, pass B: base times destination
+// alpha), from the cache or built and cached.  0: the surface needs the
+// fallback passes (non-grey lightmap, blended, textures not resident).
+static int mt_get_passes(sGsTex *base, sGsTex *lm, const sVuPass **pa, const sVuPass **pb)
+{
+   sMtc *e = NULL;
+   int i;
+   if (g_ps2MtReuse && G.lightmapAlphaTrick && (e = mt_cache_find(base, lm)) != NULL) {
+      *pa = &e->a; *pb = &e->b;
+      return 1;
+   }
+   if (!(G.lightmapAlphaTrick && G.st.blend == kRenderBackendBlendOpaque &&
+         ensure_luma(lm) && make_pair_resident(lm, 1, base, 0)))
+      return 0;
+   // replace this pair's old entry, else the next one round robin
+   for (i = 0; i < MTC_ENTRIES && !e; ++i)
+      if (g_mtcKey[i].base == base && g_mtcKey[i].lm == lm) e = &g_mtcs[i];
+   if (!e) { e = &g_mtcs[g_mtcNext]; g_mtcNext = (g_mtcNext + 1) % MTC_ENTRIES; }
+   g_mtcKey[e - g_mtcs].base = base; g_mtcKey[e - g_mtcs].lm = lm;
+   vu_pass(&e->a, 'A', lm, 1, TFX_DECAL, 1, 32, 1, 0, 0);
+   vu_pass(&e->b, 'B', base, 0, TFX_MODULATE, 0, 24, 1, 1, G.st.fog);
+   e->base = base; e->lm = lm; e->batch = G.batch;
+   e->fbp = G.fbp; e->fbw = G.fbw; e->st = G.st;
+   e->valid = 1;
+   *pa = &e->a; *pb = &e->b;
+   return 1;
+}
+
+// World polygons with lightmap, texture coordinates on VU1
+// (PS2Vu1Lgd3d_World; ptdrawhw.c -> lgd3d_ps2_world_fan).  The CPU writes
+// per corner the world and the r3 projection-space point and per polygon
+// its texture mapping (7 qwords); VU1 computes both passes' u/v and the
+// screen position.  Polygons with the same textures and state share a
+// batch, as vu_fan_* does for lgd3d vertices.  `!worldvu 0` = the CPU path.
+int g_ps2WorldVu = 1;
+#define W_MAX_CORNERS 36   // one fan always fits the output: 34 + 2 (1 + 108) + 2
+static struct {
+   int open;
+   uint32_t *unpack, *hdr;
+   int n, fans, c1, c2;
+   sGsTex *base, *lm;
+   int fogLinear;
+   float fogDist;
+   int fbp, fbw;
+   float proj[8];
+   uint32_t color;
+   sState st;
+} W;
+
+static void vu_w_close(void)
+{
+   if (!W.open) return;
+   W.open = 0;
+   *W.unpack = VIF_UNPACK_V4_32(5 + W.c1 + W.c2 + 4 + 7 * W.fans + 2 * W.n, 0, 1);
+   W.hdr[2] = (uint32_t)W.fans;
+   vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(V.worldAddr));
+   V.vuBusy = 1;
+   ++V.batches; V.verts += 2 * W.n;
+   PS2_ZONE_COUNT("gs:wbatch", 1);   // TEMP
+}
+
+static inline int vu_w_room(int k)
+{
+   const int n = W.n + k, f = W.fans + 1;
+   return 5 + W.c1 + W.c2 + 4 + 7 * f + 2 * n <= VU_BUF_QW &&
+          W.c1 + W.c2 + 2 * (f + 3 * n) + 2 <= VU_OUT_QW;
+}
+
+static void vu_w_open(const sVuPass *pa, const sVuPass *pb, int fogLinear, float fogDist,
+                      const float *proj, uint32_t color, sGsTex *base, sGsTex *lm)
+{
+   const float invDist = fogLinear && fogDist > 0.0f ? 1.0f / fogDist : 0.0f;
+   const int c1 = pa->nregs ? pa->nregs + 1 : 0, c2 = pb->nregs ? pb->nregs + 1 : 0;
+   uint32_t *w;
+   float *f;
+   uint64_t *q;
+   int k;
+   vu_fan_close();
+   if (!V.constValid || V.cSx != G.sx || V.cSy != G.sy) {
+      vs_ensure(4);
+      vs_write_consts();
+   }
+   vs_ensure(VU_BUF_QW + 3);
+   vs_close_direct();
+   vs_open_seg();
+   vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, 0);
+   W.unpack = V.p - 1;
+   w = W.hdr = V.p;
+   w[0] = (uint32_t)c1; w[1] = 2; w[2] = 0; w[3] = (uint32_t)c2;
+   w = vu_copy_block(w + 4, pa);
+   w = vu_tag(w, pa, 0, 0, 1);              // templates: NLOOP set per fan by VU1
+   w = vu_copy_block(w, pb);
+   w = vu_tag(w, pb, 0, 0, 1);
+   f = (float *)w;
+   f[0] = invDist; f[1] = G.st.fog ? 1.0f : 0.0f;
+   f[2] = pa->rebase ? 1.0f : 0.0f; f[3] = pb->rebase ? 1.0f : 0.0f;
+   q = (uint64_t *)(w + 4);                 // end tag: PACKED, one NOP register, EOP
+   q[0] = GIF_TAG(1, 1, 0, 0, GSKIT_GIF_FLG_PACKED, 1);
+   q[1] = 0xF;
+   f = (float *)(w + 8);                    // K, C, S, colour
+   f[0] = proj[0]; f[1] = proj[1]; f[2] = proj[2]; f[3] = 0.0f;
+   f[4] = proj[4]; f[5] = proj[5]; f[6] = proj[6]; f[7] = 0.0f;
+   f[8] = proj[7]; f[9] = 0.0f; f[10] = proj[3]; f[11] = 0.0f;
+   w[20] = G.vertLut[(color >> 16) & 255]; w[21] = G.vertLut[(color >> 8) & 255];
+   w[22] = G.vertLut[color & 255]; w[23] = G.alphaLut[color >> 24];
+   V.p = w + 24;
+   W.open = 1;
+   W.n = W.fans = 0;
+   W.c1 = c1; W.c2 = c2;
+   W.base = base; W.lm = lm;
+   W.fogLinear = fogLinear; W.fogDist = fogDist;
+   W.fbp = G.fbp; W.fbw = G.fbw;
+   for (k = 0; k < 8; ++k) W.proj[k] = proj[k];
+   W.color = color;
+   W.st = G.st;
+}
+
+// fc: anchor x, y, z, -, M0 u, v, M1 u, v, M2 u, v, B u, v, LS u, v, LO u, v
+static void vu_w_add(int n, const float *const *wp, const float *const *pp, const float *fc)
+{
+   uint32_t t[8] __attribute__((aligned(16)));
+   uint32_t *w = V.p;
+   const uint32_t *c = (const uint32_t *)fc;
+   int i;
+   {
+      uint32_t h[28] __attribute__((aligned(16)));
+      h[0] = c[0]; h[1] = c[1]; h[2] = c[2]; h[3] = (uint32_t)n;
+      h[4] = c[4]; h[5] = c[5]; h[6] = 0; h[7] = 0;
+      h[8] = c[6]; h[9] = c[7]; h[10] = 0; h[11] = 0;
+      h[12] = c[8]; h[13] = c[9]; h[14] = 0; h[15] = 0;
+      h[16] = c[10]; h[17] = c[11]; h[18] = 0; h[19] = 0;
+      h[20] = c[12]; h[21] = c[13]; h[22] = 0; h[23] = 0;
+      h[24] = c[14]; h[25] = c[15]; h[26] = 0; h[27] = 0;
+      for (i = 0; i < 28; i += 4) {
+         uint64_t r0;
+         __asm__ volatile("lq %0, 0(%1)\n sq %0, 0(%2)\n"
+                          : "=&r"(r0) : "r"(h + i), "r"(w + i) : "memory");
+      }
+      w += 28;
+   }
+   t[3] = t[7] = 0;
+   for (i = 0; i < n; ++i, w += 8) {
+      const uint32_t *a = (const uint32_t *)wp[i], *b = (const uint32_t *)pp[i];
+      uint64_t r0, r1;
+      t[0] = a[0]; t[1] = a[1]; t[2] = a[2];
+      t[4] = b[0]; t[5] = b[1]; t[6] = b[2];
+      __asm__ volatile("lq %0, 0(%2)\n lq %1, 16(%2)\n sq %0, 0(%3)\n sq %1, 16(%3)\n"
+                       : "=&r"(r0), "=&r"(r1) : "r"(t), "r"(w) : "memory");
+   }
+   V.p = w;
+   W.n += n;
+   ++W.fans;
+}
+
+static inline int w_proj_same(const float *a, const float *b)
+{
+   const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+   return !((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
+            (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7]));
+}
+
+// Returns 0 when the polygon must take the CPU path (the caller then
+// computes its u/v).  lgd3d's state (both textures, fog) must be applied
+// and its own buffer empty.
+int Ps2GsDrawWorldFan(int n, const float *const *wp, const float *const *pp, const float *fc,
+                      const float *proj, uint32_t color, int fogLinear, float fogDist)
+{
+   sGsTex *base = G.st.tex[0], *lm = G.st.tex[1];
+   const sVuPass *pa, *pb;
+   uint32_t t0, t1;
+   if (!g_ps2WorldVu || !g_ps2VuRaw || !V.on || !G.open || n < 3 || n > W_MAX_CORNERS ||
+       !base || !lm)
+      return 0;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   if (W.open && W.base == base && W.lm == lm && W.fogLinear == fogLinear &&
+       W.fogDist == fogDist && W.fbp == G.fbp && W.fbw == G.fbw && W.color == color &&
+       V.cSx == G.sx && V.cSy == G.sy &&
+       !base->dirty && !lm->dirty && !lm->lumaDirty &&
+       (base->psm != GS_PSM_T8 || !base->clutDirty) &&
+       vu_w_room(n) && w_proj_same(W.proj, proj) && st_same(&W.st, &G.st)) {
+      vu_w_add(n, wp, pp, fc);
+      PS2_ZONE_COUNT("gs:wadd", 1);   // TEMP
+   } else {
+      if (!mt_get_passes(base, lm, &pa, &pb)) return 0;
+      vu_w_open(pa, pb, fogLinear, fogDist, proj, color, base, lm);
+      vu_w_add(n, wp, pp, fc);
+      ++G.statDraws;
+   }
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   g_drawCycles += t1 - t0;
+   ++g_drawCalls;
+   return 1;
+}
+
 int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int count,
                      int fogLinear, float fogDist, int fan)
 {
    sGsTex *base = G.st.tex[0], *lm = G.st.tex[1];
    sVuPass a, b;
-   sMtc *hit;
+   const sVuPass *pa, *pb;
    int batch;
    const uint8_t *vb = (const uint8_t *)vertices;
    uint32_t t0, t1;
@@ -2085,39 +2285,13 @@ int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int co
       else PS2_ZONE_COUNT("fb:other", 1);
    }
    g_fanWhy = NULL;
-   if (g_ps2MtReuse && G.lightmapAlphaTrick && (hit = mt_cache_find(base, lm)) != NULL) {
-      PS2_ZONE_LAP(zm, "gs:mthit");
-      if (batch) {
-         vu_fan_open(&hit->a, &hit->b, fogLinear, fogDist, base, lm);
-         vu_fan_add(vb, count);
-      } else
-      vu_draw(vb, 40, indices, count, &hit->a, &hit->b, fogLinear, fogDist, fan);
-      PS2_ZONE_LAP(zm, "gs:mtdraw");
-   } else if (G.lightmapAlphaTrick && G.st.blend == kRenderBackendBlendOpaque &&
-       ensure_luma(lm) && make_pair_resident(lm, 1, base, 0)) {
-      // Pass A: lightmap level -> destination alpha. Pass B: base texture
-      // times destination alpha.
-      PS2_ZONE_LAP(zm, "gs:mtres");
-      vu_pass(&a, 'A', lm, 1, TFX_DECAL, 1, 32, 1, 0, 0);
-      vu_pass(&b, 'B', base, 0, TFX_MODULATE, 0, 24, 1, 1, G.st.fog);
+   if (mt_get_passes(base, lm, &pa, &pb)) {
       PS2_ZONE_LAP(zm, "gs:mtpass");
-      {
-         // replace this pair's old entry, else the next one round robin
-         sMtc *e = NULL;
-         int i;
-         for (i = 0; i < MTC_ENTRIES && !e; ++i)
-            if (g_mtcKey[i].base == base && g_mtcKey[i].lm == lm) e = &g_mtcs[i];
-         if (!e) { e = &g_mtcs[g_mtcNext]; g_mtcNext = (g_mtcNext + 1) % MTC_ENTRIES; }
-         g_mtcKey[e - g_mtcs].base = base; g_mtcKey[e - g_mtcs].lm = lm;
-         e->base = base; e->lm = lm; e->batch = G.batch;
-         e->fbp = G.fbp; e->fbw = G.fbw; e->st = G.st;
-         e->a = a; e->b = b; e->valid = 1;
-      }
       if (batch) {
-         vu_fan_open(&a, &b, fogLinear, fogDist, base, lm);
+         vu_fan_open(pa, pb, fogLinear, fogDist, base, lm);
          vu_fan_add(vb, count);
       } else
-      vu_draw(vb, 40, indices, count, &a, &b, fogLinear, fogDist, fan);
+      vu_draw(vb, 40, indices, count, pa, pb, fogLinear, fogDist, fan);
       PS2_ZONE_LAP(zm, "gs:mtdraw");
    } else {
       // Fallback (non-grey lightmap or blended surface): base, then a

@@ -1454,19 +1454,59 @@ static int ps2_md_proj_ok;
 static float ps2_md_proj[8];
 #define PS2_MD_VU_MAX 16
 
+// setxyz's arithmetic as VU1 constants (vu1_lgd3d.vsm, model entry):
+// kx, ky, kz, kw, cx, cy, cz; [7] (fog level) is set per draw.  0 with
+// lgd3d's linear z.
+static int ps2_calc_proj(float *proj, long xoff, long yoff)
+{
+   if (zlinear)
+      return 0;
+   proj[0] = proj[1] = 1.0f / 65536.0f;
+   if (lgd3d_z_normal) {
+      proj[2] = (float)inv_z_far; proj[3] = 0.0f; proj[6] = 0.0f;
+   } else {
+      proj[2] = 0.0f; proj[3] = -(float)z2; proj[6] = (float)z1;
+   }
+   proj[4] = (float)(xoff + 0x8000) / 65536.0f + x_offset;
+   proj[5] = (float)(yoff + 0x8000) / 65536.0f + y_offset;
+   return 1;
+}
+
 void lgd3d_ps2_md_proj(int ok, long xoff, long yoff)
 {
-   ps2_md_proj_ok = ok && !zlinear;
-   if (!ps2_md_proj_ok)
-      return;
-   ps2_md_proj[0] = ps2_md_proj[1] = 1.0f / 65536.0f;
-   if (lgd3d_z_normal) {
-      ps2_md_proj[2] = (float)inv_z_far; ps2_md_proj[3] = 0.0f; ps2_md_proj[6] = 0.0f;
-   } else {
-      ps2_md_proj[2] = 0.0f; ps2_md_proj[3] = -(float)z2; ps2_md_proj[6] = (float)z1;
-   }
-   ps2_md_proj[4] = (float)(xoff + 0x8000) / 65536.0f + x_offset;
-   ps2_md_proj[5] = (float)(yoff + 0x8000) / 65536.0f + y_offset;
+   ps2_md_proj_ok = ok && ps2_calc_proj(ps2_md_proj, xoff, yoff);
+}
+
+// A lightmapped world polygon whose u/v VU1 computes (ptdrawhw.c,
+// gs_backend.c Ps2GsDrawWorldFan): lgd3d_TrifanMTD's state setup, then the
+// corners' r3 points (ppl), world points (wp) and the polygon's texture
+// mapping (fc).  Returns 0 when it cannot (the caller computes the u/v and
+// takes lgd3d_TrifanMTD).  r3 must be in projection space.
+extern int g_ps2WorldVu;
+extern int Ps2GsDrawWorldFan(int n, const float *const *wp, const float *const *pp,
+                             const float *fc, const float *proj, uint32 color,
+                             int fogLinear, float fogDist);
+extern fix r3d_x_off, r3d_y_off;   // r3d/space.c
+
+int lgd3d_ps2_world_fan(int n, r3s_point **ppl, const float *const *wp, const float *fc)
+{
+   const float *pp[64];
+   float proj[8];
+   int i;
+   if (!g_ps2WorldVu || lgd3d_punt_d3d || lgd3d_punt_buffer || n > 64)
+      return 0;
+   prim_setup();
+   modern_setup_second_texture();
+   if (ResMaterialGet(tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ? g_legacyBitmaps[tex_id] : NULL))
+      return 0;
+   if (!ps2_calc_proj(proj, r3d_x_off, r3d_y_off))
+      return 0;
+   proj[7] = (float)(fog_specular >> 24);
+   Flush();
+   for (i = 0; i < n; ++i)
+      pp[i] = &ppl[i]->p.x;
+   return Ps2GsDrawWorldFan(n, wp, pp, fc, proj, (lgd3d_alpha << 24) | 0xffffff,
+                            fog_linear_table, fog_linear_distance);
 }
 
 // The colours lgd3d_ps2_md_poly computes below, for the VU1 path.
