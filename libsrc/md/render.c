@@ -43,6 +43,8 @@ extern int g_r3Ps2Lgd3d;   // r3d/primfunc.c
 extern int lgd3d_ps2_md_poly(int n, r3s_point **ppl, grs_bitmap *bm,
                              const float *uv, const float *lit, int rgb);
 extern void lgd3d_ps2_md_begin(void);
+extern void lgd3d_ps2_md_proj(int ok, long xoff, long yoff);
+extern fix r3d_x_off, r3d_y_off;   // r3d/space.c
 extern void r3_ps2_force_setup(void);
 static int g_mdDirectUsed;
 #define MD_DIRECT_MAX 16
@@ -1067,6 +1069,7 @@ void md_render_only(mds_model *m,mds_parm pm[])
    r3_start_block();
 #ifdef DARK_PLATFORM_PS2
    lgd3d_ps2_md_begin();
+   lgd3d_ps2_md_proj(r3_get_space() == R3_PROJECT_SPACE, r3d_x_off, r3d_y_off);
    g_mdDirectUsed = 0;
 #endif
    

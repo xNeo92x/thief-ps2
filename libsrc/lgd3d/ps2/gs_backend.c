@@ -116,6 +116,16 @@ typedef struct sState
    sGsTex *tex[2];
 } sState;
 
+// newlib's memcmp compares byte by byte (~400 cycles for an sState); the
+// batch checks run per polygon.
+static inline int st_same(const sState *a, const sState *b)
+{
+   const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+   unsigned i, d = 0;
+   for (i = 0; i < sizeof(sState) / 4; ++i) d |= x[i] ^ y[i];
+   return !d;
+}
+
 static struct
 {
    GSGLOBAL *gs;
@@ -332,6 +342,7 @@ static void queue_reserve(int bytes)
 extern uint32_t PS2Vu1Lgd3d_CodeStart[], PS2Vu1Lgd3d_CodeEnd[], PS2Vu1Lgd3d_Init[];
 extern uint32_t PS2Vu1Lgd3d_Raw[];
 extern uint32_t PS2Vu1Lgd3d_Fans[];
+extern uint32_t PS2Vu1Lgd3d_Model[];
 #define VU_OUT_QW 286                   // each output buffer (vu1_lgd3d.vsm)
 
 static struct {
@@ -350,9 +361,11 @@ static struct {
    uint32_t batches, verts;   // TEMP statistics
    int rawAddr;          // MSCAL address of the raw-vertex entry
    int fansAddr;         // MSCAL address of the multi-fan entry
+   int modelAddr;        // MSCAL address of the model entry
 } V;
 
 static void vu_fan_close(void);
+static void vu_md_close(void);
 
 // 1: vu_draw copies lgd3d vertices as they are and VU1 computes fog, q and
 // the texture rebase (PS2Vu1Lgd3d_Raw); 0: the EE prepares them (entry 0).
@@ -555,6 +568,7 @@ static void vs_init(void)
    V.end[1] = (uint32_t *)((uint32_t)q->pool_max[1] & 0x0FFFFFFFu);
    V.rawAddr = (int)(PS2Vu1Lgd3d_Raw - PS2Vu1Lgd3d_CodeStart) / 2;
    V.fansAddr = (int)(PS2Vu1Lgd3d_Fans - PS2Vu1Lgd3d_CodeStart) / 2;
+   V.modelAddr = (int)(PS2Vu1Lgd3d_Model - PS2Vu1Lgd3d_CodeStart) / 2;
    printf("[vu1] pools %p-%p %p-%p code %d dwords init @%d raw @%d\n", q->pool[0], q->pool_max[0],
           q->pool[1], q->pool_max[1], codeDw, initAddr, V.rawAddr);
    *VIF1_FBRST = 1;      // reset VIF1
@@ -1615,6 +1629,7 @@ static void vu_fan_close_why(const char *why)
 }
 static void vu_fan_close(void)
 {
+   vu_md_close();
    if (!F.open) return;
    F.open = 0;
    *F.unpack = VIF_UNPACK_V4_32(5 + F.c1 + F.c2 + 4 * F.n, 0, 1);
@@ -1722,6 +1737,239 @@ static void vu_fan_add(const uint8_t *vb, int n)
    ++F.fans;
 }
 
+// MD model polygons (legacy_primitives.c lgd3d_ps2_md_poly, `!mdvu 0` =
+// the lgd3d polygon buffer).  The corners go to VU1 as r3 projection-space
+// points, u/v and colour, and PS2Vu1Lgd3d_Model projects them (lgd3d's
+// setxyz) and draws each polygon as a fan; consecutive polygons with the
+// same texture and state share one batch.  Before, each corner was
+// converted to screen coordinates by the CPU, written into lgd3d's buffer
+// and copied again into the chain at the flush.
+int g_ps2MdVu = 1;
+#define MD_BATCH 56   // corners per batch: 5 + 17 + 7 + 3 * 56 < VU_BUF_QW
+static struct {
+   int open;
+   uint32_t *unpack, *hdr;
+   int n, fans, c1;
+   sGsTex *base;
+   int luma;
+   int fogLinear;
+   float fogDist;
+   int fbp, fbw;
+   float proj[8];
+   sState st;
+} M;
+
+static void vu_md_close(void)
+{
+   if (!M.open) return;
+   M.open = 0;
+   *M.unpack = VIF_UNPACK_V4_32(5 + M.c1 + 7 + 3 * M.n, 0, 1);
+   M.hdr[2] = (uint32_t)M.n;
+   vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(V.modelAddr));
+   V.vuBusy = 1;
+   ++V.batches; V.verts += M.n;
+   PS2_ZONE_COUNT("gs:mdbatch", 1);   // TEMP
+}
+
+static inline int vu_md_room(int k)
+{
+   const int n = M.n + k;
+   return n <= MD_BATCH && 5 + M.c1 + 7 + 3 * n <= VU_BUF_QW &&
+          M.c1 + M.fans + 1 + 3 * n + 2 <= VU_OUT_QW;
+}
+
+// proj: kx, ky, kz, kw, cx, cy, cz, fog level (see vu1_lgd3d.vsm).
+static void vu_md_open(const sVuPass *p, int fogLinear, float fogDist, const float *proj,
+                       sGsTex *base, int luma)
+{
+   const float invDist = fogLinear && fogDist > 0.0f ? 1.0f / fogDist : 0.0f;
+   const int c1 = p->nregs ? p->nregs + 1 : 0;
+   uint32_t *w;
+   float *f;
+   uint64_t *q;
+   vu_fan_close();
+   if (!V.constValid || V.cSx != G.sx || V.cSy != G.sy) {
+      vs_ensure(4);
+      vs_write_consts();
+   }
+   vs_ensure(5 + c1 + 7 + 3 * MD_BATCH + 3);
+   vs_close_direct();
+   vs_open_seg();
+   vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, 0);
+   M.unpack = V.p - 1;
+   w = M.hdr = V.p;
+   w[0] = (uint32_t)c1; w[1] = 1; w[2] = 0; w[3] = 0;
+   w = vu_copy_block(w + 4, p);
+   w = vu_tag(w, p, 0, 0, 1);               // template: NLOOP set per fan by VU1
+   w[0] = w[1] = w[2] = w[3] = 0;           // no second pass
+   w += 4;
+   f = (float *)w;
+   f[0] = invDist; f[1] = G.st.fog ? 1.0f : 0.0f; f[2] = p->rebase ? 1.0f : 0.0f; f[3] = 0.0f;
+   q = (uint64_t *)(w + 4);                 // end tag: PACKED, one NOP register, EOP
+   q[0] = GIF_TAG(1, 1, 0, 0, GSKIT_GIF_FLG_PACKED, 1);
+   q[1] = 0xF;
+   f = (float *)(w + 8);                    // matrix (identity), K, C, S
+   f[0] = 1.0f; f[1] = 0.0f; f[2] = 0.0f; f[3] = 0.0f;
+   f[4] = 0.0f; f[5] = 1.0f; f[6] = 0.0f; f[7] = 0.0f;
+   f[8] = 0.0f; f[9] = 0.0f; f[10] = 1.0f; f[11] = 0.0f;
+   f[12] = 0.0f; f[13] = 0.0f; f[14] = 0.0f; f[15] = 0.0f;
+   f[16] = proj[0]; f[17] = proj[1]; f[18] = proj[2]; f[19] = 0.0f;
+   f[20] = proj[4]; f[21] = proj[5]; f[22] = proj[6]; f[23] = 0.0f;
+   f[24] = proj[7]; f[25] = 0.0f; f[26] = proj[3]; f[27] = 0.0f;
+   V.p = w + 8 + 28;
+   M.open = 1;
+   M.n = M.fans = 0;
+   M.c1 = c1;
+   M.base = base; M.luma = luma;
+   M.fogLinear = fogLinear; M.fogDist = fogDist;
+   M.fbp = G.fbp; M.fbw = G.fbw;
+   { int k; for (k = 0; k < 8; ++k) M.proj[k] = proj[k]; }
+   M.st = G.st;
+}
+
+// One polygon of n corners: pts[i] -> x, y, z (r3 projection space), uv
+// (2 floats per corner, NULL = untextured), col lgd3d ARGB colours.
+static void vu_md_add(int n, const float *const *pts, const float *uv, const uint32_t *col)
+{
+   const uint8_t *vlut = G.vertLut, *alut = G.alphaLut;
+   uint32_t vt[12] __attribute__((aligned(16)));
+   uint32_t *w = V.p;
+   uint32_t prevColor = 0;
+   int i, haveColor = 0;
+   vt[6] = vt[7] = 0;
+   if (!uv) vt[4] = vt[5] = 0;
+   for (i = 0; i < n; ++i, w += 12) {
+      const uint32_t *pw = (const uint32_t *)pts[i];
+      vt[0] = pw[0]; vt[1] = pw[1]; vt[2] = pw[2];
+      vt[3] = i ? 0u : (uint32_t)n;   // fan size on the fan's first corner
+      if (uv) {
+         const uint32_t *u = (const uint32_t *)(uv + 2 * i);
+         vt[4] = u[0]; vt[5] = u[1];
+      }
+      if (!haveColor || col[i] != prevColor) {
+         const uint32_t c = col[i];
+         prevColor = c; haveColor = 1;
+         vt[8] = vlut[(c >> 16) & 255]; vt[9] = vlut[(c >> 8) & 255];
+         vt[10] = vlut[c & 255]; vt[11] = alut[c >> 24];
+      }
+      {
+         uint64_t r0, r1, r2;
+         __asm__ volatile(
+            "lq %0, 0(%3)\n lq %1, 16(%3)\n lq %2, 32(%3)\n"
+            "sq %0, 0(%4)\n sq %1, 16(%4)\n sq %2, 32(%4)\n"
+            : "=&r"(r0), "=&r"(r1), "=&r"(r2)
+            : "r"(vt), "r"(w) : "memory");
+      }
+   }
+   V.p = w;
+   M.n += n;
+   ++M.fans;
+}
+
+// Returns 0 when the path is off or cannot take the polygon (the caller
+// then uses the lgd3d buffer).  The lgd3d state (texture, blend, fog) must
+// already be applied and lgd3d's own buffer empty.
+static inline int md_proj_same(const float *a, const float *b)
+{
+   const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+   return !((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
+            (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7]));
+}
+
+// Passes of recent model textures (as g_mtcs for world polygons): valid
+// while the texture stays resident and unchanged in the same queue batch
+// and the render state is the same.
+#define MDC_ENTRIES 4
+typedef struct {
+   sGsTex *base;
+   uint32_t batch;
+   int fbp, fbw;
+   sState st;
+   sVuPass p;
+   int valid;
+} sMdc;
+static sMdc g_mdcs[MDC_ENTRIES];
+static int g_mdcNext;
+
+static const sVuPass *md_pass(sGsTex *base, int *lumaOut)
+{
+   static sVuPass tmp;
+   int i, luma = 0;
+   sMdc *e;
+   *lumaOut = 0;
+   for (i = 0; i < MDC_ENTRIES; ++i) {
+      e = &g_mdcs[i];
+      if (e->valid && e->base == base && e->batch == G.batch && e->fbp == G.fbp &&
+          e->fbw == G.fbw && st_same(&e->st, &G.st) &&
+          (!base || (base->lastBatch == G.batch && base->vramPage >= 0 && !base->dirty &&
+                     (base->psm != GS_PSM_T8 ||
+                      (base->clutSlot >= 0 && G.clutOwner[base->clutSlot] == base &&
+                       !base->clutDirty)))))
+         return &e->p;
+   }
+   if (base) {
+      luma = G.st.blend == kRenderBackendBlendMultiply && ensure_luma(base);
+      if (!make_resident(base, luma)) return NULL;
+      vu_pass(&tmp, 0, base, luma, TFX_MODULATE, 0, 24, 1,
+              G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
+   } else {
+      vu_pass(&tmp, 0, NULL, 0, TFX_MODULATE, 0, 24, 0,
+              G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
+   }
+   *lumaOut = luma;
+   if (luma) return &tmp;   // the luma CLUT state is not part of the key
+   e = &g_mdcs[g_mdcNext];
+   g_mdcNext = (g_mdcNext + 1) % MDC_ENTRIES;
+   e->base = base; e->batch = G.batch; e->fbp = G.fbp; e->fbw = G.fbw;
+   e->st = G.st; e->p = tmp; e->valid = 1;
+   return &e->p;
+}
+
+static unsigned g_mdc[6];   // TEMP
+int Ps2GsDrawMdPoly(int n, const float *const *pts, const float *uv, const uint32_t *col,
+                    const float *proj, int fogLinear, float fogDist)
+{
+   sGsTex *base;
+   int luma = 0;
+   uint32_t t0, t1;
+   if (!g_ps2MdVu || !g_ps2VuRaw || !V.on || !G.open || n < 3 || n > MD_BATCH) return 0;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   base = G.st.tex[0];
+   if (M.open && M.base == base && !M.luma && M.fogLinear == fogLinear &&
+       M.fogDist == fogDist && M.fbp == G.fbp && M.fbw == G.fbw &&
+       V.cSx == G.sx && V.cSy == G.sy && vu_md_room(n) &&
+       (!base || (!base->dirty && (base->psm != GS_PSM_T8 || !base->clutDirty))) &&
+       md_proj_same(M.proj, proj) && st_same(&M.st, &G.st)) {
+      unsigned a0, a1;
+      __asm__ volatile("mfc0 %0, $9" : "=r"(a0));
+      vu_md_add(n, pts, uv, col);
+      __asm__ volatile("mfc0 %0, $9" : "=r"(a1));
+      g_mdc[0] += a0 - t0; g_mdc[1] += a1 - a0; ++g_mdc[4];
+      PS2_ZONE_COUNT("gs:mdadd", 1);   // TEMP
+   } else {
+      unsigned o0, o1, o2;
+      __asm__ volatile("mfc0 %0, $9" : "=r"(o0));
+      const sVuPass *pp = md_pass(base, &luma);
+      if (!pp) return 1;
+      __asm__ volatile("mfc0 %0, $9" : "=r"(o1));
+      vu_md_open(pp, fogLinear, fogDist, proj, base, luma);
+      __asm__ volatile("mfc0 %0, $9" : "=r"(o2));
+      vu_md_add(n, pts, uv, col);
+      g_mdc[2] += o1 - o0; g_mdc[3] += o2 - o1; ++g_mdc[5];
+      ++G.statDraws;
+   }
+   if (g_mdc[4] + g_mdc[5] >= 4000) {   // TEMP
+      printf("[mdvu] add: check %u write %u (x%u); open: pass %u open %u (x%u)\n",
+             g_mdc[0] / (g_mdc[4] ? g_mdc[4] : 1), g_mdc[1] / (g_mdc[4] ? g_mdc[4] : 1), g_mdc[4],
+             g_mdc[2] / (g_mdc[5] ? g_mdc[5] : 1), g_mdc[3] / (g_mdc[5] ? g_mdc[5] : 1), g_mdc[5]);
+      memset(g_mdc, 0, sizeof(g_mdc));
+   }
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   g_drawCycles += t1 - t0;
+   ++g_drawCalls;
+   return 1;
+}
+
 // Single texture (models, HUD, sprites): lgd3d vertices, 32 bytes each.
 int Ps2GsDrawLgd3d(const void *vertices, const unsigned short *indices, int count,
                    int fogLinear, float fogDist)
@@ -1787,7 +2035,7 @@ static int mt_cache_hit(const sMtc *e, sGsTex *base, sGsTex *lm)
           (base->psm != GS_PSM_T8 ||
            (base->clutSlot >= 0 && G.clutOwner[base->clutSlot] == base && !base->clutDirty)) &&
           e->fbp == G.fbp && e->fbw == G.fbw &&
-          !memcmp(&e->st, &G.st, sizeof(G.st));
+          st_same(&e->st, &G.st);
 }
 
 static sMtc *mt_cache_find(sGsTex *base, sGsTex *lm)
@@ -1818,7 +2066,7 @@ int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int co
        V.cSx == G.sx && V.cSy == G.sy &&
        !base->dirty && !lm->dirty && !lm->lumaDirty &&
        (base->psm != GS_PSM_T8 || !base->clutDirty) &&
-       vu_fan_room(count) && !memcmp(&F.st, &G.st, sizeof(G.st))) {
+       vu_fan_room(count) && st_same(&F.st, &G.st)) {
       PS2_ZONE_LAP(zm, "gs:fanhit");
       vu_fan_add(vb, count);
       g_fanWhy = NULL;
@@ -1832,7 +2080,7 @@ int Ps2GsDrawLgd3dMT(const void *vertices, const unsigned short *indices, int co
       if (!F.open) PS2_ZONE_COUNT(g_fanWhy ? g_fanWhy : "fb:notopen", 1);
       else if (F.base != base) PS2_ZONE_COUNT("fb:base", 1);
       else if (F.lm != lm) PS2_ZONE_COUNT("fb:lm", 1);
-      else if (memcmp(&F.st, &G.st, sizeof(G.st))) PS2_ZONE_COUNT("fb:state", 1);
+      else if (!st_same(&F.st, &G.st)) PS2_ZONE_COUNT("fb:state", 1);
       else if (!vu_fan_room(count)) PS2_ZONE_COUNT("fb:room", 1);
       else PS2_ZONE_COUNT("fb:other", 1);
    }

@@ -1434,12 +1434,88 @@ static int lgd3d_rgblit_trifan(int n, r3s_point **ppl)
 // Returns 0 when it cannot draw (the caller takes the r3 path).
 static grs_bitmap *ps2_md_bm;
 static int ps2_md_id = TDRV_ID_INVALID;
+static int ps2_md_mat;   // ps2_md_bm has a material (VU1 path skipped)
 
 // Start of a model: forget the texture remembered from the last one.
 void lgd3d_ps2_md_begin(void)
 {
    ps2_md_bm = NULL;
    ps2_md_id = TDRV_ID_INVALID;
+}
+
+// VU1 model path (gs_backend.c Ps2GsDrawMdPoly, `!mdvu`): the polygon's
+// r3 points are projected by VU1 with setxyz's arithmetic, set up here per
+// model: ok = r3 is in projection space; xoff, yoff = r3's screen offsets
+// (fix).  Only without lgd3d's linear z (2d mode).
+extern int g_ps2MdVu;
+extern int Ps2GsDrawMdPoly(int n, const float *const *pts, const float *uv, const uint32 *col,
+                           const float *proj, int fogLinear, float fogDist);
+static int ps2_md_proj_ok;
+static float ps2_md_proj[8];
+#define PS2_MD_VU_MAX 16
+
+void lgd3d_ps2_md_proj(int ok, long xoff, long yoff)
+{
+   ps2_md_proj_ok = ok && !zlinear;
+   if (!ps2_md_proj_ok)
+      return;
+   ps2_md_proj[0] = ps2_md_proj[1] = 1.0f / 65536.0f;
+   if (lgd3d_z_normal) {
+      ps2_md_proj[2] = (float)inv_z_far; ps2_md_proj[3] = 0.0f; ps2_md_proj[6] = 0.0f;
+   } else {
+      ps2_md_proj[2] = 0.0f; ps2_md_proj[3] = -(float)z2; ps2_md_proj[6] = (float)z1;
+   }
+   ps2_md_proj[4] = (float)(xoff + 0x8000) / 65536.0f + x_offset;
+   ps2_md_proj[5] = (float)(yoff + 0x8000) / 65536.0f + y_offset;
+}
+
+// The colours lgd3d_ps2_md_poly computes below, for the VU1 path.
+static void ps2_md_colors(int n, r3s_point **ppl, grs_bitmap *bm, const float *lit, int rgb,
+                          uint32 *col)
+{
+   int j;
+   if (bm) {
+      uint32 c0 = (lgd3d_alpha << 24) + 0xffffff;
+      if (lit && rgb) {
+         for (j = 0; j < n; ++j, lit += 3) {
+            int r, g, b;
+            r = (int)(255*lit[0]); if (r>255) r = 255; else if (r<0) r = 0;
+            g = (int)(255*lit[1]); if (g>255) g = 255; else if (g<0) g = 0;
+            b = (int)(255*lit[2]); if (b>255) b = 255; else if (b<0) b = 0;
+            col[j] = PackColor(r, g, b, get_vertex_alpha((g2s_point *)&ppl[j]->grp));
+         }
+      } else if (lit) {
+         for (j = 0; j < n; ++j, ++lit) {
+            float i = *lit;
+            if (i>1.0) i = 1.0;
+            make_scolor(&col[j], c0, i);
+         }
+      } else {
+         for (j = 0; j < n; ++j)
+            col[j] = c0;
+      }
+   } else {
+      uint32 c0 = get_color();
+      if (lit && rgb) {
+         int rc = (c0 >> 16) & 255, gc = (c0 >> 8) & 255, bc = c0 & 255;
+         for (j = 0; j < n; ++j, lit += 3) {
+            int r, g, b;
+            r = (int)(rc*lit[0]); if (r>255) r = 255;
+            g = (int)(gc*lit[1]); if (g>255) g = 255;
+            b = (int)(bc*lit[2]); if (b>255) b = 255;
+            col[j] = PackColor(r, g, b, get_vertex_alpha((g2s_point *)&ppl[j]->grp));
+         }
+      } else if (lit) {
+         for (j = 0; j < n; ++j, ++lit) {
+            float i = *lit;
+            if (i>1.0) i = 1.0;
+            make_scolor(&col[j], c0, i);
+         }
+      } else {
+         for (j = 0; j < n; ++j)
+            col[j] = c0;
+      }
+   }
 }
 
 int lgd3d_ps2_md_poly(int n, r3s_point **ppl, grs_bitmap *bm,
@@ -1461,10 +1537,40 @@ int lgd3d_ps2_md_poly(int n, r3s_point **ppl, grs_bitmap *bm,
          g_tmgr->set_texture(bm);
          ps2_md_bm = bm;
          ps2_md_id = next_id;
+         ps2_md_mat = ResMaterialGet(bm) != NULL;
       }
    } else {
       SetPoly();
       ps2_md_bm = NULL;
+   }
+
+   if (g_ps2MdVu && ps2_md_proj_ok && n <= PS2_MD_VU_MAX && (!bm || !ps2_md_mat)) {
+      uint32 col[PS2_MD_VU_MAX];
+      const float *pts[PS2_MD_VU_MAX];
+      static unsigned vc[5], vcalls;   // TEMP
+      unsigned t0, t1, t2, t3, t4;
+      int ok;
+      __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+      for (j = 0; j < n; ++j)
+         pts[j] = &ppl[j]->p.x;
+      ps2_md_colors(n, ppl, bm, lit, rgb, col);
+      __asm__ volatile("mfc0 %0, $9" : "=r"(t2));
+      prim_setup();           // binds the texture (flushes lgd3d on a change)
+      Flush();                // keep the order of lgd3d's pending polygons
+      ps2_md_proj[7] = (float)(fog_specular >> 24);
+      __asm__ volatile("mfc0 %0, $9" : "=r"(t3));
+      ok = Ps2GsDrawMdPoly(n, pts, bm ? uv : NULL, col, ps2_md_proj,
+                           fog_linear_table, fog_linear_distance);
+      __asm__ volatile("mfc0 %0, $9" : "=r"(t4));
+      t0 = c0_;
+      vc[0] += t1 - t0; vc[1] += t2 - t1; vc[2] += t3 - t2; vc[3] += t4 - t3; vc[4] += n;
+      if (++vcalls == 4000) {
+         printf("[mdvu] per poly cycles: tex %u colors %u setup %u draw %u; %u verts/poly x100\n",
+                vc[0] / vcalls, vc[1] / vcalls, vc[2] / vcalls, vc[3] / vcalls, vc[4] * 100 / vcalls);
+         vc[0] = vc[1] = vc[2] = vc[3] = vc[4] = vcalls = 0;
+      }
+      if (ok)
+         return 1;
    }
 
    __asm__ volatile("mfc0 %0, $9" : "=r"(c1_));

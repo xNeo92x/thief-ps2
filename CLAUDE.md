@@ -45,7 +45,24 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## 2026-12-19 (start room 40-42 fps in the same view, ~2 ms per frame less)
+## 2026-12-19, later (MD models on VU1, ~1%)
+
+- **MD model polygons projected on VU1** (`!mdvu`, default 1): new VU1
+  entry `PS2Vu1Lgd3d_Model` (`vu1_lgd3d.vsm`) gets per corner the r3
+  projection-space point, u/v and colour (3 qw) and does lgd3d's `setxyz`
+  (x/y offset, z normal or z1/z2) itself; polygons with the same texture and
+  state share one fan batch (`vu_md_*` in `gs_backend.c`, called from
+  `lgd3d_ps2_md_poly`). Clipped polygons and blended materials keep the old
+  path; subobjects (doors) are unchanged because r3 still transforms the
+  points. Image identical (`!gsshot`), but only ~5-10 ms/s gained:
+  ~1800 cycles per polygon remain, mostly memory stalls (colours ~380,
+  batch check ~320, a new batch ~2000 every ~7 polygons).
+- newlib's `memcmp` compares byte by byte (~400 cycles for an `sState`);
+  the batch checks now use `st_same` (word compare), also for world fans.
+- Model GS passes are cached for 4 textures (`md_pass`).
+- A bigger gain would need whole models on VU1 (points once, index lists,
+  backface on VU1), at most ~0.5 ms per frame; not planned for now.
+
 
 All on hardware, each with a `!` toggle (default on unless noted), images
 compared with `!gsshot` (only the torch flames differ).

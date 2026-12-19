@@ -64,6 +64,20 @@
 ; (int). Per fan and pass the program writes the tag with NLOOP = count,
 ; rebases from the fan's first vertex, and after the last pass writes the
 ; end tag and a dummy qword. More registers: VF13 tag template, VF14 end tag.
+;
+; Model (PS2Vu1Lgd3d_Model): MD model polygons as fans, one pass
+; (gs_backend.c vu_md_*). VU1 projects the corners itself. Layout as for
+; the fan entry with c2 = 0; after the end tag follow 7 qwords: a matrix
+; (x, y, z column vectors and the translation; identity for now), K =
+; (kx, ky, kz, 0), C = (cx, cy, cz, 0) and S = (fog level, 0, kw, 0); then
+; 3 qwords per corner: (x, y, z of the r3 projection-space point, fan size
+; int on the fan's first corner), (u, v, -, -) and R, G, B, A (GS-scaled
+; ints). Per corner: p = M * point, w = 1/p.z, x = p.x w kx + cx,
+; y = p.y w ky + cy, z = p.z kz + w kw + cz (lgd3d's setxyz: kx = 2^-16,
+; cx = (r3 x_off + 0.5) / 2^16 + lgd3d x offset; kz = 1/zfar with
+; lgd3d_z_normal, else kw = -z2 and cz = z1), then as the raw entry with
+; q = w. More registers: VF20-VF23 matrix, VF24 K, VF25 C, VF07 S, VF09
+; temporary.
 
 		.vu
 		.align 4
@@ -72,6 +86,7 @@
 		.global	PS2Vu1Lgd3d_Init
 		.global	PS2Vu1Lgd3d_Raw
 		.global	PS2Vu1Lgd3d_Fans
+		.global	PS2Vu1Lgd3d_Model
 PS2Vu1Lgd3d_CodeStart:
 		NOP						xtop		VI01
 		NOP						lq.xyzw		VF10,0(VI00)
@@ -460,6 +475,113 @@ fkeep2:
 		NOP						ibne		VI09,VI00,floop2
 		NOP						NOP
 fend:
+		NOP						lq.xyzw		VF14,-1(VI08)
+		NOP						NOP
+		NOP						sq.xyzw		VF14,0(VI04)
+		NOP						sq.xyzw		VF00,1(VI04)
+		NOP						xgkick		VI05
+		NOP[E]						NOP
+		NOP						NOP
+PS2Vu1Lgd3d_Model:
+		NOP						xtop		VI01
+		NOP						lq.xyzw		VF10,0(VI00)
+		NOP						lq.xyzw		VF11,1(VI00)
+		NOP						lq.xyzw		VF17,2(VI00)
+		NOP						ilw.x		VI10,0(VI01)
+		NOP						ilw.z		VI12,0(VI01)
+		NOP						iaddiu		VI06,VI00,1122
+		NOP						isub		VI05,VI06,VI05
+		NOP						iaddiu		VI04,VI05,0
+		NOP						iaddiu		VI02,VI01,1
+		NOP						iadd		VI08,VI01,VI10
+		NOP						iaddiu		VI08,VI08,5
+		NOP						NOP
+		NOP						lq.xyzw		VF16,-2(VI08)
+		NOP						lq.xyzw		VF20,0(VI08)
+		NOP						lq.xyzw		VF21,1(VI08)
+		NOP						lq.xyzw		VF22,2(VI08)
+		NOP						lq.xyzw		VF23,3(VI08)
+		NOP						lq.xyzw		VF24,4(VI08)
+		NOP						lq.xyzw		VF25,5(VI08)
+		NOP						lq.xyzw		VF07,6(VI08)
+		NOP						iaddiu		VI07,VI08,7
+		NOP						iaddiu		VI11,VI10,0
+		NOP						NOP
+		NOP						ibeq		VI11,VI00,mcopydone
+		NOP						NOP
+mcopy:
+		NOP						lq.xyzw		VF01,0(VI02)
+		NOP						iaddiu		VI02,VI02,1
+		NOP						iaddi		VI11,VI11,-1
+		NOP						sq.xyzw		VF01,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						ibne		VI11,VI00,mcopy
+		NOP						NOP
+mcopydone:
+		NOP						lq.xyzw		VF13,0(VI02)
+		NOP						iaddiu		VI09,VI12,0
+		NOP						iaddiu		VI14,VI00,0
+		NOP						NOP
+		NOP						ibeq		VI09,VI00,mend
+		NOP						NOP
+mloop:
+		NOP						lq.xyzw		VF01,0(VI07)
+		NOP						lq.xyzw		VF03,1(VI07)
+		NOP						lq.xyzw		VF04,2(VI07)
+		NOP						ibne		VI14,VI00,mkeep
+		NOP						NOP
+		NOP						ilw.w		VI15,0(VI07)
+		ftoi0.xy	VF12,VF03				NOP
+		itof0.xy	VF12,VF12				NOP
+		mulz.xy		VF12,VF12,VF16z			NOP
+		NOP						sq.xyzw		VF13,0(VI04)
+		NOP						isw.x		VI15,0(VI04)
+		NOP						iaddiu		VI04,VI04,1
+		NOP						iaddiu		VI14,VI15,0
+mkeep:
+		mulax.xyz	ACC,VF20,VF01x			NOP
+		madday.xyz	ACC,VF21,VF01y			NOP
+		maddaz.xyz	ACC,VF22,VF01z			NOP
+		maddw.xyz	VF02,VF23,VF00w			NOP
+		NOP						div		Q,VF00w,VF02z
+		NOP						waitq
+		mulq.w		VF02,VF00,Q				NOP
+		mulq.xy		VF02,VF02,Q				NOP
+		mul.xyz		VF02,VF02,VF24			NOP
+		mulw.z		VF09,VF07,VF02w			NOP
+		add.xyz		VF02,VF02,VF25			NOP
+		add.z		VF02,VF02,VF09			NOP
+		maxw.w		VF02,VF02,VF17w			NOP
+		sub.xy		VF03,VF03,VF12			NOP
+		NOP						div		Q,VF00w,VF02w
+		mulw.xy		VF05,VF03,VF02w			NOP
+		addw.z		VF05,VF00,VF02w			NOP
+		NOP						waitq
+		mulq.x		VF08,VF16,Q			NOP
+		sub.x		VF08,VF17,VF08			NOP
+		maxx.x		VF08,VF08,VF00x			NOP
+		minix.x		VF08,VF08,VF17x			NOP
+		mulx.x		VF08,VF08,VF07x			NOP
+		addy.x		VF08,VF08,VF17y			NOP
+		miniz.x		VF08,VF08,VF17z			NOP
+		muly.x		VF08,VF08,VF16y			NOP
+		addx.w		VF02,VF11,VF08x			NOP
+		maxx.z		VF02,VF02,VF00x			NOP
+		miniw.z		VF02,VF02,VF00w			NOP
+		mul.xyzw	VF06,VF02,VF10			NOP
+		add.xyzw	VF06,VF06,VF11			NOP
+		ftoi4.xyzw	VF06,VF06			NOP
+		NOP						sq.xyzw		VF05,0(VI04)
+		NOP						sq.xyzw		VF04,1(VI04)
+		NOP						sq.xyzw		VF06,2(VI04)
+		NOP						iaddi		VI14,VI14,-1
+		NOP						iaddiu		VI07,VI07,3
+		NOP						iaddiu		VI04,VI04,3
+		NOP						iaddi		VI09,VI09,-1
+		NOP						NOP
+		NOP						ibne		VI09,VI00,mloop
+		NOP						NOP
+mend:
 		NOP						lq.xyzw		VF14,-1(VI08)
 		NOP						NOP
 		NOP						sq.xyzw		VF14,0(VI04)

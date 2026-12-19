@@ -36,6 +36,7 @@
 //   !objhide 0|1                    object screen-octagon hiding test
 //   !ovskip 0|1                     scan an empty HUD canvas every 4th frame
 //   !earlyrej 0|1                   world polygon clip tests before the UVs
+//   !mdvu 0|1                       MD model polygons projected and batched on VU1
 //   !mtbatch 0|1                    world polygons batched per texture pair on VU1
 //   !propframe 0|1                  flush the render property cache every frame
 //   !propcache 0|1                  cache ObjHasRefs/ObjRenderType per frame
@@ -88,6 +89,7 @@ extern "C" int g_ps2MlVertexMajor;   // src/render/mlight.c
 extern "C" int g_ps2ObjHide;   // src/portal/portal.c
 extern "C" int g_ps2OvSkip;   // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2EarlyReject;   // src/portal/ptdrawhw.c
+extern "C" int g_ps2MdVu;          // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2MtBatch;   // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2PropFrame;   // src/render/rendprop.cpp
 extern "C" void Ps2LgdSetSpr(int on);   // libsrc/lgd3d/legacy_primitives.c
@@ -222,6 +224,9 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "mtbatch")) {
       g_ps2MtBatch = std::atoi(p + 8);
       std::printf("[cmd] world polygon batching %d\n", g_ps2MtBatch);
+   } else if (!std::strcmp(op, "mdvu")) {
+      g_ps2MdVu = std::atoi(p + 5);
+      std::printf("[cmd] MD models on VU1 %d\n", g_ps2MdVu);
    } else if (!std::strcmp(op, "earlyrej")) {
       g_ps2EarlyReject = std::atoi(p + 9);
       std::printf("[cmd] early polygon reject %d\n", g_ps2EarlyReject);
