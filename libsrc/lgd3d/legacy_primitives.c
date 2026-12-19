@@ -1583,18 +1583,24 @@ int lgd3d_ps2_md_list_colors(int nl, const float *lit, int rgb, uint32 *qw)
 // then the VU1 batch.  0: draw the group's polygons the usual way.
 int lgd3d_ps2_md_list_tex(grs_bitmap *bm)
 {
+   int r;
+   PS2_ZONE_BEGIN(zt);   // TEMP
    if (bm != ps2_md_bm || next_id != ps2_md_id || next_id < 0) {
       g_tmgr->set_texture(bm);
       ps2_md_bm = bm;
       ps2_md_id = next_id;
       ps2_md_mat = ResMaterialGet(bm) != NULL;
    }
+   PS2_ZONE_LAP(zt, "mt:settex");
    if (ps2_md_mat || lgd3d_blend || lgd3d_alpha != 255)
       return 0;
    prim_setup();
    Flush();
+   PS2_ZONE_LAP(zt, "mt:prim");
    ps2_md_proj[7] = (float)(fog_specular >> 24);
-   return Ps2GsMdListBegin(ps2_md_proj, fog_linear_table, fog_linear_distance);
+   r = Ps2GsMdListBegin(ps2_md_proj, fog_linear_table, fog_linear_distance);
+   PS2_ZONE_END(zt, "mt:begin");
+   return r;
 }
 
 // A model's group of untextured polygons in the current r3 colour: the
@@ -1626,6 +1632,7 @@ int lgd3d_ps2_md_list_solid(int nl, const float *lit, int rgb, uint32 *qw)
    }
    argb[nl] = c0;
    Ps2GsMdColorQw(nl + 1, argb, qw);
+   PS2_ZONE_COUNT("mt:solid", 1);   // TEMP
    prim_setup();
    Flush();
    ps2_md_proj[7] = (float)(fog_specular >> 24);

@@ -64,6 +64,26 @@ Last Windows build: it links with 0 errors.
   ~70 -> ~32 ms/s, `o:draw` ~160 -> ~126 ms/s; 50-51 -> 51-52 fps.
 - Left per torch: `md:transform` ~135 us (points, lights, normals),
   `md:render` ~125 us, object setup/light ~140 us.
+- Measured after it (per frame in the start room): 4 flame/smoke particle
+  groups of ~30 particles ~0.7 ms (~57 us transform/animation, ~105 us
+  drawing each: ~2 us building the lgd3d quad, ~2 us flushing it as two
+  indexed triangles); light setup ~55-75 us per object (`ObjGetRadius`
+  ~18 us, light loop ~26 us); a torch's solid colour group ~35 us (colours
+  for all ~70 light values), its texture group ~7 us. Setting the particle
+  texture/alpha palette once per group instead of per particle saved
+  nothing (tried and removed). A GS sprite per particle would cut the
+  drawing to ~0.3 us each (~0.4 ms per frame).
+- Portal traversal (`p:traverse` ~2.6 ms per frame, ~45 cells, ~360
+  portals, ~970 cell vertices): portal extents ~0.65 ms (`pc:r3clip`
+  ~2.4 us per portal, octagon ~1.4 us), cell vertex transform ~0.65 ms
+  (VU0 ~0.45 us + clip codes ~0.35 us per vertex), `examine` ~0.3 ms.
+  Skipping r3's frustum clipping for portals in front and inside the
+  guard band (octagon from the unclipped corners) saved only ~0.08 ms:
+  the fast path still cost ~3.3 us per portal, so the time is the loads
+  of scattered cell data (points, planes, portal records), not the
+  clipping (tried and removed). ~60 us per cell for ~22 vertices and ~8
+  portals means memory and I-cache misses dominate; only a compact,
+  contiguous per-cell record and one tight traversal loop would cut it.
 
 
 A PS2-own world draw instead of the engine's per-polygon one. Each part has

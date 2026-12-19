@@ -9,6 +9,7 @@
  */
 
 
+#include <ps2zone.h>   // TEMP
 #include <lg.h>
 #include <xfrmtab.h>
 #include <_xfrm.h>
@@ -139,9 +140,12 @@ void r3_transform_block_proj(int n, r3s_point *dest, mxs_vector *src)
 
 #ifdef DARK_PLATFORM_PS2
    if (g_ps2Vu0Xform) {
+      PS2_ZONE_BEGIN(zx);   // TEMP
       transform_block_proj_vu0(n, dest, src);
+      PS2_ZONE_LAP(zx, "x:vu0");
       if (r3d_clip_mode != R3_NO_CLIP)
          r3_projectspace_code_points(n, dest);
+      PS2_ZONE_END(zx, "x:code");
       return;
    }
 #endif

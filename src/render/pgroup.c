@@ -7,6 +7,7 @@
 
 #include <stdlib.h>
 #include <math.h>
+#include <ps2zone.h>   // TEMP
 
 #include <lg.h>
 #include <r3d.h>
@@ -360,14 +361,21 @@ void ParticleGroupRender(ObjID obj)
 #endif
 
    pg->seen = TRUE;
+   {
+   PS2_ZONE_BEGIN(zp);   // TEMP
+   PS2_ZONE_COUNT("pr:parts", pg->pl.n);
    ParticleGroupRenderStart(pg);
+   PS2_ZONE_LAP(zp, "pr:xform");
    if (pg->zsort) {
       // by default we don't build a list, so we have to do something special
       ParticleGroupRenderAllSorted(pg);
    } else {
       ParticleGroupRenderList(pg, NULL);
    }
+   PS2_ZONE_LAP(zp, "pr:draw");
    ParticleGroupRenderEnd(pg);
+   PS2_ZONE_END(zp, "pr:end");
+   }
 }
 
 // render a group sorted around an object

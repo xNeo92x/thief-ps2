@@ -283,7 +283,11 @@ void explore_portals(PortalCell *r)
          fprintf(trav_file, "  Consider portal %d:", r->num_portal_polys-n+1);
 #endif
       PS2_ZONE_COUNT("p:portals", 1);   // TEMP
-      if (check_surface_visible(r, p, v)) {   // if we can see through portal
+      PS2_ZONE_BEGIN(zv);   // TEMP
+      {
+      const int vis = check_surface_visible(r, p, v);
+      PS2_ZONE_END(zv, "p:vis");
+      if (vis) {   // if we can see through portal
          ClipData *portal_extent;             // get 2d extents of portal
          PS2_ZONE_BEGIN(zc);
          portal_extent = PortalGetClipInfo(r, p, v, clip);
@@ -314,6 +318,7 @@ void explore_portals(PortalCell *r)
          if (trav_file)
             fprintf(trav_file, "  backfaced\n");
 #endif
+      }
       }
       v += p->num_vertices;
       ++p;

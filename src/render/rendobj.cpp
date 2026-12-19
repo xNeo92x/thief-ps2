@@ -1489,13 +1489,18 @@ static BOOL render_md(int idx, ObjID obj, int fragment, int color, uchar *clut)
 
    md_set_render_light(obj_lighting_on);
 
+   PS2_ZONE_BEGIN(zr);   // TEMP
    if ((m=(mds_model *)objmodelGetModel(idx))!=NULL)
    {
       mds_parm *parms=NULL;         // this should all be in a function call!
+      PS2_ZONE_LAP(zr, "rm:get");
       if (m->parms)
          parms=getRendParms(obj,m);
+      PS2_ZONE_LAP(zr, "rm:parms");
       md_mat_colors_set(m);
+      PS2_ZONE_LAP(zr, "rm:mats");
       objmodelSetupMdTextures(obj,m,idx);
+      PS2_ZONE_LAP(zr, "rm:tex");
 
       if (clut) start_md_clut(clut, obj);
 
@@ -1509,6 +1514,7 @@ static BOOL render_md(int idx, ObjID obj, int fragment, int color, uchar *clut)
 
       if( bZBias )
           lgd3d_push_zbias_i( nZBias );
+      PS2_ZONE_LAP(zr, "rm:props");
 
     //  bBumpIt = ObjGetBumpProp( obj );
 
@@ -1528,6 +1534,7 @@ static BOOL render_md(int idx, ObjID obj, int fragment, int color, uchar *clut)
           }
       }
 
+      PS2_ZONE_LAP(zr, "rm:model");
       if( bZBias )
           lgd3d_pop_zbias();
 

@@ -720,8 +720,10 @@ void md_transform_only(mds_model *m,mds_parm p[])
    TEST_VERSION("md_transform_only",m);
 
    // Per object lighting setup
+   PS2_ZONE_BEGIN(zs);   // TEMP
    if (mdd_light_setup_cback)
       mdd_light_setup_cback(&m->bmin,&m->bmax);
+   PS2_ZONE_END(zs, "md:lsetup");   // TEMP
 
    md_set_globals(m);
    mdd_parms=p;
@@ -1246,7 +1248,9 @@ static int md_ps2_list_draw(mds_model *m)
       PS2_ZONE_COUNT("ml:rstate", 1);   // TEMP
       return 0;
    }
+   PS2_ZONE_BEGIN(zl);   // TEMP
    b = mdb_get(m);
+   PS2_ZONE_LAP(zl, "ml:get");
    if (!b->ok || (b->hasTrans && mdd.use_alpha)) {
       PS2_ZONE_COUNT(!b->ok ? "ml:rbake" : "ml:rtrans", 1);   // TEMP
       return 0;
@@ -1264,12 +1268,13 @@ static int md_ps2_list_draw(mds_model *m)
          }
       }
    }
+   PS2_ZONE_LAP(zl, "ml:points");
    nl = (m->norm_off - m->light_off) / sizeof(mds_light);
    if (!lgd3d_ps2_md_list_colors(nl, mdd.buff_lights, mdd_rgb_lighting, g_mdColQw)) {
       PS2_ZONE_COUNT("ml:rcolor", 1);   // TEMP
       return 0;
    }
-   PS2_ZONE_COUNT("ml:draw", 1);   // TEMP
+   PS2_ZONE_LAP(zl, "ml:colors");
    w = b->words;
    groups = (int)w[0];
    w += 1;
@@ -1286,10 +1291,12 @@ static int md_ps2_list_draw(mds_model *m)
          col = g_mdSolidQw;
       } else
          ok = lgd3d_ps2_md_list_tex(mdd_vtext_tab[key]);
+      PS2_ZONE_LAP(zl, "ml:group");
       for (i = 0; i < polys; ++i) {
          const int n = (int)(q[0] & 0xffff);
-         float d;
-         memcpy(&d, &q[1], 4);
+         // d from the model itself: a scaled copy (rendobj.cpp render_md)
+         // may sit at the address of an earlier frame's copy
+         const float d = ((mds_pgon *)(mdd.pgons + q[2]))->d;
          if (mdd.buff_norms[q[0] >> 16] + d > 0.0f) {
             if (ok)
                Ps2GsMdListPoly(n, q + 3, (const uchar *)mdd.buff_points, mdd_index_table, col);
@@ -1299,6 +1306,7 @@ static int md_ps2_list_draw(mds_model *m)
          q += 3 + 3 * n;
       }
       w += 3 + len;
+      PS2_ZONE_LAP(zl, "ml:polys");
    }
    g_mdDirectUsed = 1;
    return 1;

@@ -1773,16 +1773,21 @@ ClipData *PortalGetClipInfo(PortalCell *cell, PortalPolygonCore *poly,
    if (n > MAX_VERT)
       Error(1, "PortalGetClipInfo: Portal has too many vertices.\n");
 
+   ClipData *cd;
+   PS2_ZONE_BEGIN(zp);   // TEMP
    for (i=0; i < n; ++i)
       port_vr[i] = &cur_ph[*vlist++];
 
    n = r3_clip_polygon(n, port_vr, &port_p);
+   PS2_ZONE_LAP(zp, "pc:r3clip");
    if (n <= 2)
       return NULL;
 
    port_n = n;
 
-   return PortalClipFromPolygon(n, port_p, clip);
+   cd = PortalClipFromPolygon(n, port_p, clip);
+   PS2_ZONE_END(zp, "pc:oct");
+   return cd;
 }
 
 mxs_real compute_portal_z(void)

@@ -457,6 +457,7 @@ static void setup_location_lighting(Location *loc, mxs_vector *newlight, int *sh
 
    // @QUESTION: hmmmm. why is this always 2.0?
 got_lights:
+   PS2_ZONE_COUNT("ol:lights", n);   // TEMP
    if (n==32)
       Warning(("Hey, 32 lights at %g %g %g\n",loc->vec.x,loc->vec.y,loc->vec.z));
 #ifdef DARK_PLATFORM_PS2
@@ -474,6 +475,7 @@ void setup_object_lighting(ObjID o, mxs_vector *newlight, float bright)
 {
    sExtraLightProp *extra_light;
    const sMissionRenderParams *parms;
+   PS2_ZONE_BEGIN(zo);   // TEMP
    Location *loc= &ObjPosGet(o)->loc;
 #ifdef DBG_ON
    mld_multi_unlit=(ObjRenderType(o)==kRenderUnlit)||g_bAllObjsUnlit;
@@ -490,6 +492,7 @@ void setup_object_lighting(ObjID o, mxs_vector *newlight, float bright)
    if (parms->use_sun)
       mx_copy_vec(&light_data[SUNLIGHT_INDEX].bright, &parms->sun_scaled_rgb);
 
+   PS2_ZONE_LAP(zo, "ol:start");
    if (ObjExtraLightGet(o, &extra_light)) {
 #ifdef RGB_LIGHTING
       int i;
@@ -515,8 +518,16 @@ void setup_object_lighting(ObjID o, mxs_vector *newlight, float bright)
 #endif // ~SHIP
    }
 
-   if (!mld_multi_unlit && CellFromLoc(loc) != CELL_INVALID)
-      setup_location_lighting(loc,newlight,(int *)objGetShadows(o),ObjGetRadius(o));
+   PS2_ZONE_LAP(zo, "ol:extra");
+   if (!mld_multi_unlit && CellFromLoc(loc) != CELL_INVALID) {
+      int *sh = (int *)objGetShadows(o);
+      float rad;
+      PS2_ZONE_LAP(zo, "ol:shadows");
+      rad = ObjGetRadius(o);
+      PS2_ZONE_LAP(zo, "ol:radius");
+      setup_location_lighting(loc,newlight,sh,rad);
+      PS2_ZONE_END(zo, "ol:loclight");
+   }
 }
 
 // apply light index i to an obj at location loc
