@@ -880,10 +880,13 @@ int g_ps2UvInline = 1;   // !uvinline 0: matrix library calls per vertex
 
 #ifdef DARK_PLATFORM_PS2
 extern int r3_code_polygon_fast(int n, r3s_phandle *src);
-extern int r3_ccodes_and;
+extern int r3_ccodes_and, r3_ccodes_or;
 int g_ps2EarlyReject = 1;   // !earlyrej 0: clip tests after the UVs again
 extern int g_ps2WorldVu;    // gs_backend.c, !worldvu
 extern int lgd3d_ps2_world_fan(int n, r3s_point **ppl, const float *const *wp, const float *fc);
+extern int lgd3d_ps2_world_list_begin(void);
+extern int lgd3d_ps2_world_list_fan(int n, r3s_point **ppl, const float *const *wp,
+                                    const float *fc, int texChanged);
 
 // The u/v of a polygon whose mapping went to fc (see below) for the CPU
 // path: the same affine function VU1 evaluates.
@@ -895,6 +898,155 @@ static void ps2_fill_uv(int n, r3s_phandle *vl, const float *const *wp, const fl
       vl[i]->grp.u = dx*fc[4] + dy*fc[6] + dz*fc[8] + fc[10];
       vl[i]->grp.v = dx*fc[5] + dy*fc[7] + dz*fc[9] + fc[11];
    }
+}
+
+// Guard band: every corner within 4 screen half-widths/heights of the
+// centre (and in front, checked by the caller), so the GS coordinates
+// (12.4 fixed point around 2048) cannot overflow.  !guard 0: r3 clips.
+int g_ps2GuardBand = 1;
+static int ps2_in_guard(int n, r3s_phandle *vl)
+{
+   const float gx = 4.0f * r3d_glob.x_clip, gy = 4.0f * r3d_glob.y_clip;
+   int i;
+   for (i = 0; i < n; ++i) {
+      const float z = vl[i]->p.z, x = vl[i]->p.x, y = vl[i]->p.y;
+      if (x > gx * z || x < -gx * z || y > gy * z || y < -gy * z) return 0;
+   }
+   return 1;
+}
+
+// ---- Deferred world polygons -------------------------------------------
+// The hardware path never clips polygons to portals: the image comes from
+// drawing cells back to front, and every world polygon writes its z (the
+// scene starts with a cleared z buffer).  Lightmapped polygons that need no
+// clipping are collected here instead of drawn, and drawn at the end of the
+// cell loop (or earlier, see below) sorted by lightmap page and texture,
+// with the z test on.  Polygons still drawn immediately (clipped ones,
+// water, ...) write correct z without testing it, so for any two surfaces
+// the nearer one wins either way: the same image, with far fewer texture
+// switches and VU1 batches.  Anything drawn with a z that is not its own
+// (the z-buffered star sky) flushes the list first, so painter's order
+// holds there.  The cell points stay valid until free_cell, after the
+// flush.  !wdefer 0: draw immediately as before.
+int g_ps2WorldDefer = 1;
+#define WD_MAX     1024
+#define WD_PTRS    8192
+#define WD_GROUPS  256
+typedef struct {
+   float fc[16];
+   int off;            // corners in g_wdPP / g_wdWP
+   short n, next;      // next polygon of the same group, -1 = last
+} sWdPoly;
+// Polygons with the same fog, lightmap page and texture, in one list
+typedef struct {
+   r3s_texture tex, lm;
+   int fog;
+   short head, tail;
+} sWdGroup;
+static sWdPoly g_wd[WD_MAX];
+static sWdGroup g_wdGroup[WD_GROUPS];
+static unsigned char g_wdOrder[WD_GROUPS];
+static r3s_point *g_wdPP[WD_PTRS];
+static const float *g_wdWP[WD_PTRS];
+static int g_wdN, g_wdPtrs, g_wdGroups, g_wdLast = -1;
+
+static int wd_group_compare(const void *a, const void *b)
+{
+   const sWdGroup *x = &g_wdGroup[*(const unsigned char *)a];
+   const sWdGroup *y = &g_wdGroup[*(const unsigned char *)b];
+   if (x->fog != y->fog) return x->fog - y->fog;
+   if (x->lm != y->lm) return (char *)x->lm < (char *)y->lm ? -1 : 1;
+   return (char *)x->tex < (char *)y->tex ? -1 : (x->tex != y->tex);
+}
+
+void ps2_world_flush(void)
+{
+   r3s_texture lm = NULL;
+   int g, fog = -1;
+   const int fog_was = lgd3d_is_fog_on(), z_was = lgd3d_is_zcompare_on();
+   PS2_ZONE_BEGIN(zf);   // TEMP
+   if (!g_wdN) return;
+   PS2_ZONE_COUNT("wd:polys", g_wdN);   // TEMP
+   PS2_ZONE_COUNT("wd:groups", g_wdGroups);   // TEMP
+   for (g = 0; g < g_wdGroups; ++g) g_wdOrder[g] = (unsigned char)g;
+   qsort(g_wdOrder, g_wdGroups, sizeof(g_wdOrder[0]), wd_group_compare);
+   PS2_ZONE_LAP(zf, "wd:sort");   // TEMP
+   lgd3d_set_zcompare(TRUE);
+   lgd3d_set_texture_wrapping(1, FALSE);
+   lgd3d_set_texture_wrapping(0, TRUE);
+   lgd3d_ps2_world_list_begin();
+   for (g = 0; g < g_wdGroups; ++g) {
+    const sWdGroup *gr = &g_wdGroup[g_wdOrder[g]];
+    int i, first = 1;
+    if (gr->fog != fog) { fog = gr->fog; lgd3d_set_fog_enable(fog); }
+    if (gr->lm != lm) {
+       lm = gr->lm;
+       lgd3d_set_texture_level(1);
+       lgd3d_set_texture(lm);
+       lgd3d_set_texture_level(0);
+    }
+    lgd3d_set_texture(gr->tex);
+    for (i = gr->head; i >= 0; i = g_wd[i].next, first = 0) {
+      sWdPoly *w = &g_wd[i];
+      r3s_point **pp = &g_wdPP[w->off];
+      const float *const *wp = &g_wdWP[w->off];
+      if (!lgd3d_ps2_world_list_fan(w->n, pp, wp, w->fc, first)) {
+         // the CPU path, as draw_surface_multitexture's
+         LGD3D_tex_coord uv2[64], *puv2[64];
+         int k;
+         ps2_fill_uv(w->n, pp, wp, w->fc);
+         for (k = 0; k < w->n; ++k) {
+            uv2[k].u = pp[k]->grp.u * w->fc[12] + w->fc[14];
+            uv2[k].v = pp[k]->grp.v * w->fc[13] + w->fc[15];
+            puv2[k] = &uv2[k];
+         }
+         lgd3d_TrifanMTD(w->n, pp, puv2);
+         first = 1;   // lgd3d state may have changed
+      }
+    }
+   }
+   r3d_do_setup = TRUE;
+   g_wdN = g_wdPtrs = g_wdGroups = 0;
+   g_wdLast = -1;
+   lgd3d_set_zcompare(z_was);
+   if (fog != fog_was) lgd3d_set_fog_enable(fog_was);
+   PS2_ZONE_END(zf, "wd:flush");   // TEMP
+}
+
+// Returns 0 when the polygon must be drawn now (list off or too large).
+static int ps2_world_defer(int n, r3s_phandle *pp, const float *const *wp, const float *fc,
+                           r3s_texture tex, r3s_texture lm)
+{
+   sWdPoly *w;
+   sWdGroup *gr;
+   int i, g;
+   const int fog = !!lgd3d_is_fog_on();
+   if (!g_ps2WorldDefer || n > 36) return 0;
+   if (g_wdN == WD_MAX || g_wdPtrs + n > WD_PTRS) ps2_world_flush();
+   g = g_wdLast;
+   if (g < 0 || g_wdGroup[g].tex != tex || g_wdGroup[g].lm != lm || g_wdGroup[g].fog != fog) {
+      for (g = 0; g < g_wdGroups; ++g)
+         if (g_wdGroup[g].tex == tex && g_wdGroup[g].lm == lm && g_wdGroup[g].fog == fog) break;
+      if (g == g_wdGroups) {
+         if (g == WD_GROUPS) { ps2_world_flush(); g = 0; }
+         gr = &g_wdGroup[g];
+         gr->tex = tex; gr->lm = lm; gr->fog = fog; gr->head = gr->tail = -1;
+         g_wdGroups = g + 1;
+      }
+      g_wdLast = g;
+   }
+   gr = &g_wdGroup[g];
+   w = &g_wd[g_wdN];
+   w->n = (short)n;
+   w->next = -1;
+   if (gr->tail >= 0) g_wd[gr->tail].next = (short)g_wdN; else gr->head = (short)g_wdN;
+   gr->tail = (short)g_wdN;
+   ++g_wdN;
+   w->off = g_wdPtrs;
+   for (i = 0; i < 16; ++i) w->fc[i] = fc[i];
+   for (i = 0; i < n; ++i) { g_wdPP[g_wdPtrs + i] = pp[i]; g_wdWP[g_wdPtrs + i] = wp[i]; }
+   g_wdPtrs += n;
+   return 1;
 }
 #endif
 
@@ -914,7 +1066,7 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
    // VU1 computes the u/v (lgd3d_ps2_world_fan): fc holds the polygon's
    // mapping (anchor; du/dx, dv/dx, du/dy, dv/dy, du/dz, dv/dz; u, v at the
    // anchor; lightmap scale and offset), wpts the corners' world points.
-   bool vu_uv = FALSE;
+   bool vu_uv = FALSE, guard = FALSE;
    float fc[16];
    const float *wpts[MAX_VERT];
 #endif
@@ -958,6 +1110,15 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          PS2_ZONE_LAP(zd, "dr:earlyr3");   // TEMP
          END_PROF;
          return;
+      } else if (g_ps2GuardBand && g_ps2WorldDefer && g_ps2WorldVu && n <= 36 &&
+                 !(r3_ccodes_or & R3C_BEHIND) && lt && !(poly->flags & RENDER_DOESNT_LIGHT) &&
+                 r3_get_space() == R3_PROJECT_SPACE && ps2_in_guard(n, vlist)) {
+         // Off the screen edge but in front of the camera and within the
+         // GS coordinate range: the GS scissor clips it, the CPU need not.
+         // Only for polygons that will be deferred (lightmapped); the
+         // others take r3's clipper as before.
+         early_accept = guard = TRUE;
+         PS2_ZONE_COUNT("dr:guard", 1);   // TEMP
       }
       if (early_accept && portal_clip_poly) {
          if (portclip_clip_polygon(n, vlist, NULL, clip) == 0) {
@@ -1138,6 +1299,9 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
 
    PS2_ZONE_LAP(zd, "dr:clip");
    if (!hw.tex) {
+#ifdef DARK_PLATFORM_PS2
+      ps2_world_flush();
+#endif
       draw_background_hack(n, final);
       END_PROF;
       return;  // an invisible portal, or background hack
@@ -1191,6 +1355,9 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       hw.lm = NULL;
       switch (ptsky_type) {
       case PTSKY_SPAN:
+#ifdef DARK_PLATFORM_PS2
+         ps2_world_flush();
+#endif
          portal_sky_spans += ptsky_calc_spans(n, final);
          break;
       case PTSKY_ZBUFFER:
@@ -1276,6 +1443,10 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          // lightmap u = (u + u0) * scale_u, as ptlgd3d_recalc_uv
          fc[12] = info.scale_u; fc[13] = info.scale_v;
          fc[14] = info.u0 * info.scale_u; fc[15] = info.v0 * info.scale_v;
+         if (ps2_world_defer(n, final, wpts, fc, hw.tex, hw.lm)) {
+            PS2_ZONE_LAP(zd, "dr:defer");   // TEMP
+            goto poly_done_multi;
+         }
          lgd3d_set_texture_wrapping(1, FALSE);
          lgd3d_set_texture_wrapping(0, TRUE);
          lgd3d_set_texture_level(1);
@@ -1290,6 +1461,11 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          }
          ps2_fill_uv(n, final, wpts, fc);
          vu_uv = FALSE;
+         if (guard) {   // could not defer: clip as before
+            r3_set_clip_flags(R3_CLIP_UV);
+            n = r3_clip_polygon(n, final, &final);
+            if (n <= 2) goto poly_done_multi;
+         }
       }
 #endif
       {
@@ -1333,6 +1509,10 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          ps2_fill_uv(n, final, wpts, fc);
          vu_uv = FALSE;
       }
+      if (guard) {   // not lightmapped after all (flat lit): clip as before
+         n = r3_clip_polygon(n, final, &final);
+         if (n <= 2) goto poly_done_multi;
+      }
 #endif
       if (poly->flags & PORTAL_SPLITS_OBJECT)
       {
@@ -1346,6 +1526,9 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          if (zsky) {
             int i;
             // render it real far away, so stars will render in front
+#ifdef DARK_PLATFORM_PS2
+            ps2_world_flush();
+#endif
 
             float *zw_save;
             zw_save = (float *)temp_malloc(2*n*sizeof(float));

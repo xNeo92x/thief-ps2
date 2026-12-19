@@ -118,9 +118,10 @@ typedef struct sState
 
 // newlib's memcmp compares byte by byte (~400 cycles for an sState); the
 // batch checks run per polygon.
+typedef uint32_t __attribute__((may_alias)) u32_alias;   // word access to structs
 static inline int st_same(const sState *a, const sState *b)
 {
-   const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+   const u32_alias *x = (const u32_alias *)a, *y = (const u32_alias *)b;
    unsigned i, d = 0;
    for (i = 0; i < sizeof(sState) / 4; ++i) d |= x[i] ^ y[i];
    return !d;
@@ -1876,7 +1877,7 @@ static void vu_md_add(int n, const float *const *pts, const float *uv, const uin
 // already be applied and lgd3d's own buffer empty.
 static inline int md_proj_same(const float *a, const float *b)
 {
-   const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+   const u32_alias *x = (const u32_alias *)a, *y = (const u32_alias *)b;
    return !((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
             (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7]));
 }
@@ -2209,7 +2210,7 @@ static void vu_w_add(int n, const float *const *wp, const float *const *pp, cons
 
 static inline int w_proj_same(const float *a, const float *b)
 {
-   const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+   const u32_alias *x = (const u32_alias *)a, *y = (const u32_alias *)b;
    return !((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
             (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7]));
 }
@@ -3074,6 +3075,8 @@ static void build_blit_packet(void)
    G.lastTex0[0] = G.lastTex0[1] = 0;   // the blit changes TEX0
 }
 
+int g_ps2AsyncMs = 15;   // present_frame: async above this much frame work
+
 static void present_frame(void)
 {
    static uint32_t lastPresent;
@@ -3087,8 +3090,11 @@ static void present_frame(void)
    ++P.presents;
    // Async only pays off for slow frames (the mission): the next frame's
    // first GS flush must wait for the blit, so a frame that ends before the
-   // next vblank (menus, ~11 ms) would drop from 60 to 30 fps.
-   if (!G.displayDirect && G.asyncBlit && work > 22u * 294912u) {
+   // next vblank (menus, ~11 ms) would drop from 60 to 30 fps.  A frame
+   // that cannot make the next vblank anyway (over ~15 ms) goes async:
+   // with the old 22 ms limit, frames of 16-22 ms waited for a vsync and
+   // ran at 30 fps.  !asyncms n sets the limit.
+   if (!G.displayDirect && G.asyncBlit && work > (uint32_t)g_ps2AsyncMs * 294912u) {
       // Start the frame's stream without waiting for it; the vblank handler
       // starts the blit once VIF1 is idle (the frame is complete).
       flush_queue_async();

@@ -205,6 +205,9 @@ extern void duv_set_size(int x, int y);
 extern void portal_preload_lightmaps(int cell);
 extern void draw_region(int);
 extern void draw_region_lgd3d(int);
+#ifdef DARK_PLATFORM_PS2
+extern void ps2_world_flush(void);
+#endif
 extern void draw_region_lightmap_only(int);
 extern int  pick_region(PortalCell *, int x, int y);
 extern bool portal_raycast_light(PortalCell *, Location *loc, uchar perm);
@@ -1896,6 +1899,9 @@ void portal_render_scene(Position *pos, float zoom)
             // render textures only if we're zbuffering to avoid state changes
             draw_region_lgd3d(active_regions[i]);
          }
+#ifdef DARK_PLATFORM_PS2
+         ps2_world_flush();   // deferred world polygons (ptdrawhw.c)
+#endif
          // now render lightmaps if we're z buffering
          if (g_zbuffer && !portal_multitexture && (!punt_hardware_lighting)) {
             lgd3d_set_zcompare(TRUE);

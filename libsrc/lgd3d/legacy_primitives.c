@@ -1509,6 +1509,41 @@ int lgd3d_ps2_world_fan(int n, r3s_point **ppl, const float *const *wp, const fl
                             fog_linear_table, fog_linear_distance);
 }
 
+// The deferred world list (ptdrawhw.c ps2_world_flush): the projection once
+// per list, the texture state only after a texture change.
+static float ps2_wl_proj[8];
+static int ps2_wl_ok, ps2_wl_mat;
+
+int lgd3d_ps2_world_list_begin(void)
+{
+   ps2_wl_ok = g_ps2WorldVu && !lgd3d_punt_d3d && !lgd3d_punt_buffer &&
+               ps2_calc_proj(ps2_wl_proj, r3d_x_off, r3d_y_off);
+   return ps2_wl_ok;
+}
+
+int lgd3d_ps2_world_list_fan(int n, r3s_point **ppl, const float *const *wp, const float *fc,
+                             int texChanged)
+{
+   const float *pp[64];
+   int i;
+   if (!ps2_wl_ok || n > 64)
+      return 0;
+   if (texChanged) {
+      prim_setup();
+      modern_setup_second_texture();
+      ps2_wl_mat = ResMaterialGet(tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ?
+                                  g_legacyBitmaps[tex_id] : NULL) != NULL;
+      Flush();
+   }
+   if (ps2_wl_mat)
+      return 0;
+   ps2_wl_proj[7] = (float)(fog_specular >> 24);
+   for (i = 0; i < n; ++i)
+      pp[i] = &ppl[i]->p.x;
+   return Ps2GsDrawWorldFan(n, wp, pp, fc, ps2_wl_proj, (lgd3d_alpha << 24) | 0xffffff,
+                            fog_linear_table, fog_linear_distance);
+}
+
 // The colours lgd3d_ps2_md_poly computes below, for the VU1 path.
 static void ps2_md_colors(int n, r3s_point **ppl, grs_bitmap *bm, const float *lit, int rgb,
                           uint32 *col)

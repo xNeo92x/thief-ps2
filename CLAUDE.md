@@ -45,7 +45,39 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## 2026-12-19, evening (model keeping fixed, world u/v on VU1, ~1% each)
+## 2026-12-19, night (start room 50-51 fps, was 40-42; measured on hardware)
+
+A PS2-own world draw instead of the engine's per-polygon one. Each part has
+a `!` toggle; images compared with `!gsshot` (1-2 edge pixels differ).
+- **Facts it rests on:** in hardware mode the engine never clips world
+  polygons to portals (`portclip_clip_polygon(..., NULL, ...)` is only a
+  trivial reject); the image comes from drawing cells back to front, every
+  world polygon writing z without testing it. `RenderBackendBeginScene`
+  clears colour and z. Lightmaps are preloaded (`portal_preload_lightmaps`,
+  `porthw_end_frame`) before the cell loop and do not change during it.
+  Objects are queued and drawn in `p:post` with the z test.
+- **Deferred world polygons** (`ptdrawhw.c`, `!wdefer`): lightmapped
+  polygons on the VU path are collected in groups of the same fog,
+  lightmap page and texture (`ps2_world_defer`) and drawn after the cell
+  loop with the z test (`ps2_world_flush`, `lgd3d_ps2_world_list_*`:
+  projection once per list, texture state once per group). Immediately
+  drawn polygons still write their true z, so the nearer surface wins
+  either way. The z-buffered star sky (fake far z), sky spans and the
+  background hack flush the list first. VU1 batches 2130 -> ~1000/s.
+- **Guard band** (`!guard`): lightmapped polygons that cross the screen
+  edge but lie in front of the camera and within 4 half-widths/heights of
+  the centre are deferred unclipped; the GS scissor clips them (12.4 GS
+  coordinates cannot overflow there). If such a polygon is not deferred
+  after all, r3 clips it as before. r3 clipping: ~1500 -> ~0 polygons/s.
+- `p:draw` ~289 -> ~150-200 ms/s (~7.2 -> ~4 ms per frame).
+- **Async present limit** (`gs_backend.c` `present_frame`, `!asyncms`,
+  default 15): frames under 22 ms waited for a vsync and ran at 30 fps
+  once the work fell to ~21 ms. Now frames over 15 ms present async;
+  menus (~11 ms) keep the vsync wait. 40 -> 51 fps together with the above.
+- Next: cache each polygon's static texture mapping (`dr:uv`), cheaper
+  per-polygon visibility/mip/lightmap lookups; guard on lightmapless
+  polygons.
+
 
 - **`!modelkeep` fixed and on:** torch tweqs switch models ~24 times a
   second. `ObjLoadModel` looks up the new model, then drops the old one's
@@ -77,6 +109,18 @@ Last Windows build: it links with 0 errors.
   space lights ~5, clamp ~5), weighted vertices ~20 us per weighted chunk,
   joint ~6 us, object push ~6 us. Mesh drawing (`mm:render`) is ~4 us per
   triangle through r3d, about what the MD VU1 path costs, so not moved.
+- **Tried and removed:** a bigger lightmap pass cache (8 -> 32 entries:
+  entries then go stale with the queue batch, no gain) and switching the
+  base texture inside an open world VU1 batch (worked, image identical,
+  ~2100 -> ~1400 batches/s, but no time saved). The world path costs
+  ~24 us per VU polygon in many small steps of ~1-3 us each, nearly all
+  data cache misses on scattered structures (W, G, textures, cache
+  entries, lgd3d/tmgr state). Patching this path further gives ~1% per
+  step; a world renderer built for the PS2 (baked per-polygon records,
+  REF tags, transform on VU1) is the lever.
+- `st_same`/`*_proj_same` read structs and float arrays through
+  `uint32_t *`; with strict aliasing GCC may drop a preceding store (a
+  modified copy compared as unchanged). They now use a `may_alias` type.
 
 
 - **MD model polygons projected on VU1** (`!mdvu`, default 1): new VU1
