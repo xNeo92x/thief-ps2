@@ -136,6 +136,20 @@ static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src)
 }
 #endif
 
+#ifdef DARK_PLATFORM_PS2
+// The current object-to-camera transform as 3 columns and the translation
+// (the VU0 loop's matrix; ptdrawhw.c hands it to VU1 for baked polygons).
+void r3_ps2_get_o2c(float *m)
+{
+   const mxs_trans *t = X2TRANS(&cx.o2c);
+   int i;
+   for (i = 0; i < 3; ++i) {
+      m[3 * i] = t->mat.vec[i].x; m[3 * i + 1] = t->mat.vec[i].y; m[3 * i + 2] = t->mat.vec[i].z;
+   }
+   m[9] = t->vec.x; m[10] = t->vec.y; m[11] = t->vec.z;
+}
+#endif
+
 void r3_transform_block_proj(int n, r3s_point *dest, mxs_vector *src)
 {
    uchar *cur, *last;

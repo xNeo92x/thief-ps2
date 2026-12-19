@@ -487,6 +487,37 @@ int compute_mip3(PortalPolygonRenderInfo *render, PortalPlane *p)
    }
 }
 
+// compute_mip with the polygon's centre, texture size and plane normal
+// given directly (ptdrawhw.c baked polygons): the same arithmetic.
+int compute_mip_core(const mxs_vector *center, mxs_real texture_mag, const mxs_vector *normal)
+{
+   pt_mipreal sz,dist,k;
+   mxs_vector eye;
+
+   mx_sub_vec(&eye, &portal_camera_loc, (mxs_vector *)center);
+   dist = mx_mag_vec(&eye);
+
+   k = mx_dot_vec(&eye, (mxs_vector *)normal);  // k/dist == foreshortening amount
+
+   // estimate distance to nearest point
+   dist = dist - texture_mag*2*(1-k/dist);
+   if (dist <= 0) return 0;
+
+   k /= dist;
+   if (k > 1.0) k = 1.0;
+
+   sz = premul * texture_mag / dist;
+
+   if (k < dot_clamp) k = dot_clamp;
+   sz *= k;
+
+   if (sz >= 1.0) return 0;
+   if (sz >= 0.5) return 1;
+   if (sz >= 0.25) return 2;
+   if (sz >= 0.125) return 3;
+   return 4;
+}
+
 int compute_mip(PortalPolygonRenderInfo *render, PortalPlane *p)
 {
    pt_mipreal sz,dist,k;
@@ -1115,6 +1146,9 @@ extern void draw_surface_texture_only(
 
 BOOL portal_multitexture = FALSE;
 extern bool punt_hardware_lighting;
+#ifdef DARK_PLATFORM_PS2
+extern int ps2wr_draw_cell(PortalCell *r, int cell);   // ptdrawhw.c
+#endif
 
 void draw_region_lgd3d(int cell)
 {  PROF
@@ -1184,6 +1218,10 @@ void draw_region_lgd3d(int cell)
          lgd3d_set_fog_enable(!!(CELL_FLAGS(r) & CELL_FOG));
       if (portal_multitexture)
       { // we're doing single pass, multi-texturing!
+#ifdef DARK_PLATFORM_PS2
+         if (ps2wr_draw_cell(r, cell))
+            n = 0;   // drawn from the baked polygons
+#endif
          while (n--)
          {
             PS2_ZONE_BEGIN(zv);   // TEMP

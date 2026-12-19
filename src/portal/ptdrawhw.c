@@ -887,6 +887,10 @@ extern int lgd3d_ps2_world_fan(int n, r3s_point **ppl, const float *const *wp, c
 extern int lgd3d_ps2_world_list_begin(void);
 extern int lgd3d_ps2_world_list_fan(int n, r3s_point **ppl, const float *const *wp,
                                     const float *fc, int texChanged);
+extern int lgd3d_ps2_world_list_static(int n, const void *blk, const float *lslo,
+                                       const float *cam, int texChanged);
+extern int lgd3d_ps2_world_list_flat(int n, const void *blk, int level, const float *cam,
+                                     int texChanged);
 
 // The u/v of a polygon whose mapping went to fc (see below) for the CPU
 // path: the same affine function VU1 evaluates.
@@ -933,10 +937,16 @@ int g_ps2WorldDefer = 1;
 #define WD_PTRS    8192
 #define WD_GROUPS  256
 typedef struct {
-   float fc[16];
+   float fc[16];       // baked polygons: only 12-15 (lightmap) are set
    int off;            // corners in g_wdPP / g_wdWP
    short n, next;      // next polygon of the same group, -1 = last
+   const void *blk;    // baked polygon (ps2wr_*), NULL = fc and corners
+   short cell, pidx;   // baked: cell and render polygon, for the CPU path
+   short voff;         // baked: the polygon's first vertex in the cell's list
+   short flat;         // baked: flat-lit grey level, -1 = lightmapped
 } sWdPoly;
+static float g_wrCam[12];   // object-to-camera transform for baked polygons
+static void wr_calc_fc(int cell, PortalCell *r, int i, int voff, r3s_texture tex0, float *fc);
 // Polygons with the same fog, lightmap page and texture, in one list
 typedef struct {
    r3s_texture tex, lm;
@@ -978,6 +988,7 @@ void ps2_world_flush(void)
    for (g = 0; g < g_wdGroups; ++g) {
     const sWdGroup *gr = &g_wdGroup[g_wdOrder[g]];
     int i, first = 1;
+    PS2_ZONE_BEGIN(zg);   // TEMP
     if (gr->fog != fog) { fog = gr->fog; lgd3d_set_fog_enable(fog); }
     if (gr->lm != lm) {
        lm = gr->lm;
@@ -986,10 +997,39 @@ void ps2_world_flush(void)
        lgd3d_set_texture_level(0);
     }
     lgd3d_set_texture(gr->tex);
+    PS2_ZONE_LAP(zg, "wf:settex");   // TEMP
     for (i = gr->head; i >= 0; i = g_wd[i].next, first = 0) {
       sWdPoly *w = &g_wd[i];
       r3s_point **pp = &g_wdPP[w->off];
       const float *const *wp = &g_wdWP[w->off];
+      r3s_point *bpp[36];
+      const float *bwp[36];
+      if (w->blk) {
+         PortalCell *c = WR_CELL(w->cell);
+         int k;
+         PS2_ZONE_BEGIN(zs);   // TEMP
+         const int ok = w->flat >= 0 ?
+            lgd3d_ps2_world_list_flat(w->n, w->blk, w->flat, g_wrCam, first) :
+            lgd3d_ps2_world_list_static(w->n, w->blk, &w->fc[12], g_wrCam, first);
+         if (first) PS2_ZONE_END(zs, "wf:static1"); else PS2_ZONE_END(zs, "wf:staticN");   // TEMP
+         if (ok)
+            continue;
+         // the CPU path: mapping and corners from the cell (valid until
+         // the cell is freed, after the flush)
+         wr_calc_fc(w->cell, c, w->pidx, w->voff, NULL, w->fc);
+         for (k = 0; k < w->n; ++k) {
+            const int vi = c->vertex_list[w->voff + k];
+            bpp[k] = &POINTS(c)[vi];
+            bwp[k] = &c->vpool[vi].x;
+         }
+         pp = bpp; wp = bwp;
+         first = 1;
+         if (w->flat >= 0) {   // as draw_surface_multitexture's flat-lit draw
+            ps2_fill_uv(w->n, pp, wp, w->fc);
+            draw_flat_lit(gr->tex, w->n, pp, w->flat);
+            continue;
+         }
+      }
       if (!lgd3d_ps2_world_list_fan(w->n, pp, wp, w->fc, first)) {
          // the CPU path, as draw_surface_multitexture's
          LGD3D_tex_coord uv2[64], *puv2[64];
@@ -1004,6 +1044,7 @@ void ps2_world_flush(void)
          first = 1;   // lgd3d state may have changed
       }
     }
+    PS2_ZONE_END(zg, "wf:polys");   // TEMP
    }
    r3d_do_setup = TRUE;
    g_wdN = g_wdPtrs = g_wdGroups = 0;
@@ -1043,6 +1084,8 @@ static int ps2_world_defer(int n, r3s_phandle *pp, const float *const *wp, const
    gr->tail = (short)g_wdN;
    ++g_wdN;
    w->off = g_wdPtrs;
+   w->blk = NULL;
+   w->flat = -1;
    for (i = 0; i < 16; ++i) w->fc[i] = fc[i];
    for (i = 0; i < n; ++i) { g_wdPP[g_wdPtrs + i] = pp[i]; g_wdWP[g_wdPtrs + i] = wp[i]; }
    g_wdPtrs += n;
@@ -1968,3 +2011,449 @@ void do_poly_linear(r3s_texture tex, int n, r3s_phandle *vpl, fix u_offset, fix 
    }
 }
 
+#ifdef DARK_PLATFORM_PS2
+// ---- Baked world polygons (`!wr`, default 1) ----------------------------
+// The engine draws a world polygon by walking scattered data every frame
+// (cell points, render info, planes, lightmap records): ~20 us, nearly all
+// cache misses.  Here each lightmapped polygon of a cell is baked once, when
+// the cell is first drawn, into
+//  - a 64-byte record the CPU reads per frame (plane, bounding sphere, mip
+//    data, lightmap base, texture id), and
+//  - a block VU1 reads by DMA (REF tag) without the CPU touching it again:
+//    anchor (w = corners), texture mapping M0-M2, B, the world corners.
+// Per frame a polygon costs the back-face test, a sphere test against the
+// view cone, the guard band and the cell's clip rectangle, the mip level
+// (compute_mip_core, same arithmetic), the lightmap lookup and 5 qwords in
+// the stream; VU1 transforms the corners with the camera matrix (the VU0
+// cell transform's arithmetic), so the image is the same.  Polygons whose
+// sphere is not clearly in front and inside the guard band, or that are
+// flat-lit, moving, sky, or have changed texture, take the engine's path.
+// A sphere test is coarser than the engine's octagon test, so a few more
+// polygons are drawn; they lie behind nearer, z-written surfaces.
+// Records and blocks live in two rings; a cell whose memory is reused is
+// baked again on its next draw.
+int g_ps2Wr = 1;
+extern BOOL g_lgd3d;
+extern int check_surface_visible(PortalCell *cell, PortalPolygonCore *poly, int voff);
+extern void r3_ps2_get_o2c(float *m);
+extern void FlushCache(int op);   // kernel.h
+extern void Ps2GsSyncStream(void);
+extern unsigned Ps2GsFrameNo(void);
+extern int compute_mip_core(const mxs_vector *center, mxs_real texture_mag,
+                            const mxs_vector *normal);
+extern void PortalClipGetRect(ClipData *c, fix *l, fix *t, fix *r, fix *b);
+extern mxs_vector portal_camera_loc;
+extern int portal_flat_lightmaps;
+extern unsigned short *portal_flatlm[];
+
+typedef struct {
+   mxs_vector normal; float d;       // plane
+   float sc[3], sr;                  // bounding sphere
+   mxs_vector center; float mag;     // mip data (render info)
+   const void *blk;                  // baked block (7 + ... qwords, uncached)
+   short base_u, base_v;             // lightmap base
+   ushort tid; uchar n, ok;          // texture id at bake, corners, eligible
+   uchar wlog, hlog;                 // base texture size at bake
+   uchar flatok, flatlvl;            // may be flat-lit (portal_flatlm), its level
+} sWrRec;                            // 64 bytes
+
+#define WR_REC_N   3072
+#define WR_BLK_QW  24576             // 384 KB
+#define WR_FIFO    1024
+typedef struct {
+   PortalCell *r;                    // key
+   void *poly_list;
+   int rec;                          // first record, -1 = not baked
+   int blk, blkq;                    // block qwords
+   int nrec;
+   unsigned frame;                   // last frame drawn from it
+} sWrCell;
+static sWrRec g_wrRec[WR_REC_N] __attribute__((aligned(64)));
+static float g_wrBlk[WR_BLK_QW * 4] __attribute__((aligned(64)));
+static sWrCell *g_wrCells;
+static int g_wrNumCells;
+static int g_wrRecHead, g_wrBlkHead;
+typedef struct { int cell, rec, nrec, blk, blkq; } sWrFifo;
+static sWrFifo g_wrFifo[WR_FIFO];
+static int g_wrFifoFront, g_wrFifoCount;
+static int g_wrInit;
+static float g_wrRow[3], g_wrNear, g_wrXc, g_wrYc;
+static fix g_wrClip[4];
+
+static void wr_reset(void)
+{
+   int i;
+   Ps2GsSyncStream();
+   if (!g_wrInit) {
+      FlushCache(0);   // the block ring is written uncached only
+      g_wrInit = 1;
+   }
+   if (g_wrNumCells != wr_num_cells) {
+      if (g_wrCells) Free(g_wrCells);
+      g_wrCells = (sWrCell *)Malloc(wr_num_cells * sizeof(sWrCell));
+      g_wrNumCells = g_wrCells ? wr_num_cells : 0;
+   }
+   for (i = 0; i < g_wrNumCells; ++i) { g_wrCells[i].r = NULL; g_wrCells[i].rec = -1; }
+   g_wrRecHead = g_wrBlkHead = g_wrFifoFront = g_wrFifoCount = 0;
+}
+
+// The world was freed (wrloop.cpp): forget every baked cell.
+void ps2wr_world_freed(void)
+{
+   if (g_wrCells) wr_reset();
+}
+
+static mxs_real wr_base_u(int cell, PortalPolygonRenderInfo *render, int i)
+{
+   if (portal_wrext_u_base[cell]) return portal_wrext_u_base[cell][i];
+   return render->u_base / 4096.0f;
+}
+static mxs_real wr_base_v(int cell, PortalPolygonRenderInfo *render, int i)
+{
+   if (portal_wrext_v_base[cell]) return portal_wrext_v_base[cell][i];
+   return render->v_base / 4096.0f;
+}
+
+// The texture mapping of render polygon i (fc 0-11), as draw_surface_
+// multitexture computes it for the VU path.  voff < 0: computed here.
+static void wr_calc_fc(int cell, PortalCell *r, int i, int voff, r3s_texture tex0, float *fc)
+{
+   PortalPolygonRenderInfo *render = &r->render_list[i];
+   mxs_real uv, u_scale, v_scale, u_base, v_base, u2, v2;
+   mxs_vector *p_uvec = &render->tex_u, *p_vvec = &render->tex_v, *anchor;
+   float ue[3], ve[3];
+   if (!tex0) tex0 = portal_get_texture(render->texture_id);
+   if (voff < 0) {
+      int k;
+      voff = 0;
+      for (k = 0; k < i; ++k) voff += r->poly_list[k].num_vertices;
+   }
+   u_scale = two_to_n(6 - tex0->wlog);
+   v_scale = two_to_n(6 - tex0->hlog);
+   u_scale /= portal_worldrep_texture_scale;
+   v_scale /= portal_worldrep_texture_scale;
+   anchor = &r->vpool[r->vertex_list[voff + render->texture_anchor]];
+   uv = mx_dot_vec(p_uvec, p_vvec);
+   u_base = wr_base_u(cell, render, i) * u_scale;
+   v_base = wr_base_v(cell, render, i) * v_scale;
+   u2 = mx_mag2_vec(p_uvec);
+   v2 = mx_mag2_vec(p_vvec);
+   if (uv == 0.0f) {
+      const float su = u_scale/u2, sv = v_scale/v2;
+      ue[0] = p_uvec->x*su; ue[1] = p_uvec->y*su; ue[2] = p_uvec->z*su;
+      ve[0] = p_vvec->x*sv; ve[1] = p_vvec->y*sv; ve[2] = p_vvec->z*sv;
+   } else {
+      const float denom = 1.0f/(u2*v2 - (uv*uv));
+      const float k_u2 = u2 * v_scale * denom, k_v2 = v2 * u_scale * denom;
+      const float uvu = u_scale * denom * uv, uvv = v_scale * denom * uv;
+      ue[0] = k_v2*p_uvec->x - uvu*p_vvec->x;
+      ue[1] = k_v2*p_uvec->y - uvu*p_vvec->y;
+      ue[2] = k_v2*p_uvec->z - uvu*p_vvec->z;
+      ve[0] = k_u2*p_vvec->x - uvv*p_uvec->x;
+      ve[1] = k_u2*p_vvec->y - uvv*p_uvec->y;
+      ve[2] = k_u2*p_vvec->z - uvv*p_uvec->z;
+   }
+   fc[0] = anchor->x; fc[1] = anchor->y; fc[2] = anchor->z; fc[3] = 0.0f;
+   fc[4] = ue[0]; fc[5] = ve[0]; fc[6] = ue[1]; fc[7] = ve[1];
+   fc[8] = ue[2]; fc[9] = ve[2]; fc[10] = u_base; fc[11] = v_base;
+}
+
+// Make room in both rings: drop the oldest cells whose memory the new
+// ranges (and a skipped ring tail) cover.  0: a cell drawn this frame is in
+// the way (its blocks are still to be read by this frame's stream).
+static int wr_make_room(int rec0, int nrec, int blk0, int nblk, int recWrap, int blkWrap)
+{
+   const unsigned frame = Ps2GsFrameNo();
+   while (g_wrFifoCount) {
+      const sWrFifo *f = &g_wrFifo[g_wrFifoFront];
+      sWrCell *e = &g_wrCells[f->cell];
+      const int live = e->rec == f->rec && e->r;   // not baked again since
+      const int hit = (f->rec < rec0 + nrec && f->rec + f->nrec > rec0) ||
+                      (f->blk < blk0 + nblk && f->blk + f->blkq > blk0) ||
+                      (recWrap && f->rec >= g_wrRecHead) || (blkWrap && f->blk >= g_wrBlkHead);
+      if (!hit) break;
+      if (live) {
+         if (e->frame == frame) return 0;
+         if (e->frame + 1 == frame) Ps2GsSyncStream();
+         e->rec = -1; e->r = NULL;
+      }
+      g_wrFifoFront = (g_wrFifoFront + 1) % WR_FIFO; --g_wrFifoCount;
+   }
+   return 1;
+}
+
+static sWrCell *wr_bake(PortalCell *r, int cell)
+{
+   const int np = r->num_render_polys;
+   sWrCell *e = &g_wrCells[cell];
+   int i, voff, nblk = 0, rec0, blk0, recWrap = 0, blkWrap = 0;
+   PortalPolygonCore *poly = r->poly_list;
+   uint32_t *bq;
+   if (np <= 0 || np > WR_REC_N / 4) return NULL;
+   if (g_wrFifoCount == WR_FIFO) {   // drop the oldest entry
+      const sWrFifo *f = &g_wrFifo[g_wrFifoFront];
+      sWrCell *o = &g_wrCells[f->cell];
+      if (o->rec == f->rec && o->r) {
+         if (o->frame == Ps2GsFrameNo()) return NULL;
+         if (o->frame + 1 == Ps2GsFrameNo()) Ps2GsSyncStream();
+         o->rec = -1; o->r = NULL;
+      }
+      g_wrFifoFront = (g_wrFifoFront + 1) % WR_FIFO; --g_wrFifoCount;
+   }
+   for (i = 0; i < np; ++i) nblk += 5 + poly[i].num_vertices;
+   if (nblk > WR_BLK_QW / 4) return NULL;
+   rec0 = g_wrRecHead; blk0 = g_wrBlkHead;
+   if (rec0 + np > WR_REC_N) { rec0 = 0; recWrap = 1; }
+   if (blk0 + nblk > WR_BLK_QW) { blk0 = 0; blkWrap = 1; }
+   if (!wr_make_room(rec0, np, blk0, nblk, recWrap, blkWrap)) return NULL;
+   g_wrRecHead = rec0 + np; g_wrBlkHead = blk0 + nblk;
+
+   bq = (uint32_t *)(((uint32_t)&g_wrBlk[blk0 * 4] & 0x0FFFFFFFu) | 0x30000000u);
+   voff = 0;
+   for (i = 0; i < np; ++i, voff += poly[i - 1].num_vertices) {
+      sWrRec *q = &g_wrRec[rec0 + i];
+      PortalPolygonCore *p = &poly[i];
+      PortalPolygonRenderInfo *render = &r->render_list[i];
+      PortalLightMap *lt = r->light_list ? &r->light_list[i] : NULL;
+      PortalPlane *pl = &r->plane_list[p->planeid];
+      const int n = p->num_vertices;
+      r3s_texture tex;
+      const uchar *vl = r->vertex_list + voff;
+      int k;
+      float cx = 0, cy = 0, cz = 0, rr = 0;
+      q->normal = pl->normal; q->d = pl->plane_constant;
+      q->center = render->center; q->mag = render->texture_mag;
+      q->tid = render->texture_id; q->n = (uchar)n;
+      q->blk = (const void *)((uint32_t)bq & 0x0FFFFFFFu);
+      q->ok = 0;
+      tex = portal_get_texture(render->texture_id);
+      for (k = 0; k < n; ++k) {
+         const mxs_vector *v = &r->vpool[vl[k]];
+         cx += v->x; cy += v->y; cz += v->z;
+      }
+      cx /= n; cy /= n; cz /= n;
+      for (k = 0; k < n; ++k) {
+         const mxs_vector *v = &r->vpool[vl[k]];
+         const float dx = v->x - cx, dy = v->y - cy, dz = v->z - cz;
+         const float d2 = dx*dx + dy*dy + dz*dz;
+         if (d2 > rr) rr = d2;
+      }
+      q->sc[0] = cx; q->sc[1] = cy; q->sc[2] = cz;
+      q->sr = sqrtf(rr) * 1.001f + 0.01f;
+      if (!lt) PS2_ZONE_COUNT("wb:nolt", 1);   // TEMP
+      else if (p->flags & RENDER_DOESNT_LIGHT) PS2_ZONE_COUNT("wb:selflit", 1);
+      else if (!((p->flags & PORTAL_SPLITS_OBJECT) == 0 && portal_flatlm[cell] &&
+                 (portal_flatlm[cell][i] & PTFLATLM_FLAT) && lt->anim_light_bitmask == 0)) {}
+      else PS2_ZONE_COUNT("wb:flat", 1);
+      q->flatok = 0;
+      if (lt && tex && !(p->flags & RENDER_DOESNT_LIGHT) && !p->motion_index &&
+          n >= 3 && n <= 32 && !is_new_sky_surface(render->texture_id) &&
+          !portal_is_star_sky_texture(render->texture_id)) {
+         float fc[12];
+         wr_calc_fc(cell, r, i, voff, tex, fc);
+         q->ok = 1;
+         if (!(p->flags & PORTAL_SPLITS_OBJECT) && portal_flatlm[cell] &&
+             (portal_flatlm[cell][i] & PTFLATLM_FLAT) && lt->anim_light_bitmask == 0) {
+            q->flatok = 1;
+            q->flatlvl = (uchar)(portal_flatlm[cell][i] & 0xff);
+         }
+         q->wlog = tex->wlog; q->hlog = tex->hlog;
+         q->base_u = lt->base_u; q->base_v = lt->base_v;
+         {
+            const uint32_t *c = (const uint32_t *)fc;
+            bq[0] = c[0]; bq[1] = c[1]; bq[2] = c[2]; bq[3] = (uint32_t)n;
+            bq[4] = c[4]; bq[5] = c[5]; bq[6] = 0; bq[7] = 0;
+            bq[8] = c[6]; bq[9] = c[7]; bq[10] = 0; bq[11] = 0;
+            bq[12] = c[8]; bq[13] = c[9]; bq[14] = 0; bq[15] = 0;
+            bq[16] = c[10]; bq[17] = c[11]; bq[18] = 0; bq[19] = 0;
+         }
+         for (k = 0; k < n; ++k) {
+            const uint32_t *v = (const uint32_t *)&r->vpool[vl[k]];
+            uint32_t *o = bq + 20 + 4 * k;
+            o[0] = v[0]; o[1] = v[1]; o[2] = v[2]; o[3] = 0;
+         }
+      }
+      bq += 4 * (5 + n);
+   }
+   e->r = r; e->poly_list = r->poly_list;
+   e->rec = rec0; e->nrec = np; e->blk = blk0; e->blkq = nblk;
+   {
+      sWrFifo *f = &g_wrFifo[(g_wrFifoFront + g_wrFifoCount) % WR_FIFO];
+      f->cell = cell; f->rec = rec0; f->nrec = np; f->blk = blk0; f->blkq = nblk;
+      ++g_wrFifoCount;
+   }
+   PS2_ZONE_COUNT("wr:baked", np);   // TEMP
+   return e;
+}
+
+static void wr_frame_setup(void)
+{
+   int k;
+   r3_ps2_get_o2c(g_wrCam);   // per cell: cheap, and always the current one
+   for (k = 0; k < 3; ++k)
+      g_wrRow[k] = sqrtf(g_wrCam[k] * g_wrCam[k] + g_wrCam[3 + k] * g_wrCam[3 + k] +
+                         g_wrCam[6 + k] * g_wrCam[6 + k]);
+   g_wrNear = r3_get_near_plane();
+   g_wrXc = r3d_glob.x_clip; g_wrYc = r3d_glob.y_clip;
+}
+
+// Draw cell r's render polygons (draw_region_lgd3d's multitexture loop).
+// 0: not handled here, the caller runs the engine's loop.
+int ps2wr_draw_cell(PortalCell *r, int cell)
+{
+   const int np = r->num_render_polys;
+   PortalPolygonCore *poly = r->poly_list;
+   PortalPolygonRenderInfo *render = r->render_list;
+   PortalLightMap *light = r->light_list;
+   sWrCell *e;
+   const sWrRec *q;
+   ClipData *clip = CLIP_DATA(r);
+   float xoff, yoff, cl, ct, cr, cb;
+   int i, voff = 0;
+   PS2_ZONE_BEGIN(zw);   // TEMP
+   if (!g_ps2Wr || !g_ps2WorldVu || !g_ps2WorldDefer || !g_lgd3d ||
+       r3_get_space() != R3_PROJECT_SPACE || cell < 0)
+      return 0;
+   if (g_wrNumCells != wr_num_cells || !g_wrCells) wr_reset();
+   if (!g_wrCells || cell >= g_wrNumCells) return 0;
+   e = &g_wrCells[cell];
+   if (e->rec < 0 || e->r != r || e->poly_list != r->poly_list || e->nrec != np)
+      if (!(e = wr_bake(r, cell))) return 0;
+   wr_frame_setup();
+   e->frame = Ps2GsFrameNo();
+   q = &g_wrRec[e->rec];
+   xoff = (float)r3d_glob.x_off; yoff = (float)r3d_glob.y_off;
+   {
+      fix l, t, rr, b;
+      PortalClipGetRect(clip, &l, &t, &rr, &b);
+      cl = (float)l; ct = (float)t; cr = (float)rr; cb = (float)b;
+   }
+   PS2_ZONE_LAP(zw, "wr:setup");   // TEMP
+   for (i = 0; i < np; ++i, ++q, voff += poly->num_vertices, ++poly, ++render, ++light) {
+      hw_render_info hw;
+      float x, y, z, rx, ry, rz, z0, z1, lslo[4];
+      int desired_mip, flat;
+      if (!q->ok || portal_sky_spans > 0 || portal_clip_num) {
+         PS2_ZONE_COUNT(!q->ok ? "we:notok" : "we:sky", 1);   // TEMP
+         goto engine;
+      }
+      PS2_ZONE_LAP(zw, "wr:pre");   // TEMP
+      if (!(mx_dot_vec(&portal_camera_loc, (mxs_vector *)&q->normal) + q->d > 0)) {
+         PS2_ZONE_LAP(zw, "wr:back");   // TEMP
+         continue;   // as check_surface_visible
+      }
+      x = g_wrCam[0]*q->sc[0] + g_wrCam[3]*q->sc[1] + g_wrCam[6]*q->sc[2] + g_wrCam[9];
+      y = g_wrCam[1]*q->sc[0] + g_wrCam[4]*q->sc[1] + g_wrCam[7]*q->sc[2] + g_wrCam[10];
+      z = g_wrCam[2]*q->sc[0] + g_wrCam[5]*q->sc[1] + g_wrCam[8]*q->sc[2] + g_wrCam[11];
+      rx = q->sr * g_wrRow[0]; ry = q->sr * g_wrRow[1]; rz = q->sr * g_wrRow[2];
+      z0 = z - rz; z1 = z + rz;
+      if (z1 < g_wrNear) continue;                    // all behind
+      if (z0 < g_wrNear) { PS2_ZONE_COUNT("we:near", 1); goto engine_vis; }   // may cross the near plane
+      if (x - rx > g_wrXc * z1 || x + rx < -g_wrXc * z1 ||
+          y - ry > g_wrYc * z1 || y + ry < -g_wrYc * z1)
+         continue;                                    // off one side
+      if ((x < 0 ? -x : x) + rx > 4.0f * g_wrXc * z0 ||
+          (y < 0 ? -y : y) + ry > 4.0f * g_wrYc * z0)
+         { PS2_ZONE_COUNT("we:guard", 1); goto engine_vis; }   // beyond the guard band
+      if (portal_clip_poly) {
+         const float x0 = x - rx, x1 = x + rx, y0 = y - ry, y1 = y + ry;
+         const float sx0 = x0 / (x0 < 0 ? z0 : z1) + xoff, sx1 = x1 / (x1 > 0 ? z0 : z1) + xoff;
+         const float sy0 = y0 / (y0 < 0 ? z0 : z1) + yoff, sy1 = y1 / (y1 > 0 ? z0 : z1) + yoff;
+         if (sx1 < cl || sx0 > cr || sy1 < ct || sy0 > cb)
+            continue;                                 // outside the cell's region
+      }
+      PS2_ZONE_LAP(zw, "wr:sphere");   // TEMP
+      if (render->texture_id != q->tid) { PS2_ZONE_COUNT("we:tid", 1); goto engine_vis; }
+      hw.tex = portal_get_texture(q->tid);
+      if (!hw.tex || hw.tex->wlog != q->wlog || hw.tex->hlog != q->hlog) goto engine_vis;
+      desired_mip = compute_mip_core(&q->center, q->mag, &q->normal);
+      hw.mip_level = 0;
+      while (desired_mip > 0) {
+         if (hw.tex[1].w == 0) break;
+         ++hw.mip_level; --desired_mip; ++hw.tex;
+      }
+      PS2_ZONE_LAP(zw, "wr:texmip");   // TEMP
+      hw.lm = NULL;
+      flat = -1;
+      if (q->flatok && portal_flat_lightmaps && portal_current_flatlm &&
+          light->dynamic_light == NULL) {   // as portal_flatlm_level
+         flat = q->flatlvl;
+         ++portal_flatlm_stats.frame_flat_draws;
+         goto defer;
+      }
+      porthw_get_cached_lightmap(&hw, render, NULL);
+      if (!hw.lm) { PS2_ZONE_COUNT("we:nolm", 1); goto engine_vis; }
+      ++portal_flatlm_stats.frame_lightmap_draws;
+      {
+         const int pix_per_lm = 4 - hw.mip_level;
+         const int log_scale_u = hw.tex->wlog - pix_per_lm;
+         const int log_scale_v = hw.tex->hlog - pix_per_lm;
+         scale_info info;
+#ifdef RGB_LIGHTING
+         info.scale_u = two_to_n(log_scale_u - (hw.lm->wlog - 2));
+#else
+         info.scale_u = two_to_n(log_scale_u - hw.lm->wlog);
+#endif
+         info.scale_v = two_to_n(log_scale_v - hw.lm->hlog);
+         info.scale_u *= portal_worldrep_texture_scale;
+         info.scale_v *= portal_worldrep_texture_scale;
+         info.u0 = (hw.lm_u0 - q->base_u) * two_to_n(-log_scale_u)
+                 / portal_worldrep_texture_scale;
+         info.v0 = (hw.lm_v0 - q->base_v) * two_to_n(-log_scale_v)
+                 / portal_worldrep_texture_scale;
+         lslo[0] = info.scale_u; lslo[1] = info.scale_v;
+         lslo[2] = info.u0 * info.scale_u; lslo[3] = info.v0 * info.scale_v;
+      }
+      PS2_ZONE_LAP(zw, "wr:lm");   // TEMP
+defer:
+      {
+         // into the deferred list (ps2_world_defer, a baked entry)
+         const int n = q->n, fog = !!lgd3d_is_fog_on();
+         sWdPoly *w;
+         sWdGroup *gr;
+         int g, k;
+         if (g_wdN == WD_MAX || g_wdPtrs + n > WD_PTRS) ps2_world_flush();
+         g = g_wdLast;
+         if (g < 0 || g_wdGroup[g].tex != hw.tex || g_wdGroup[g].lm != hw.lm ||
+             g_wdGroup[g].fog != fog) {
+            for (g = 0; g < g_wdGroups; ++g)
+               if (g_wdGroup[g].tex == hw.tex && g_wdGroup[g].lm == hw.lm &&
+                   g_wdGroup[g].fog == fog) break;
+            if (g == g_wdGroups) {
+               if (g == WD_GROUPS) { ps2_world_flush(); g = 0; }
+               gr = &g_wdGroup[g];
+               gr->tex = hw.tex; gr->lm = hw.lm; gr->fog = fog; gr->head = gr->tail = -1;
+               g_wdGroups = g + 1;
+            }
+            g_wdLast = g;
+         }
+         gr = &g_wdGroup[g];
+         w = &g_wd[g_wdN];
+         w->n = (short)n;
+         w->next = -1;
+         if (gr->tail >= 0) g_wd[gr->tail].next = (short)g_wdN; else gr->head = (short)g_wdN;
+         gr->tail = (short)g_wdN;
+         ++g_wdN;
+         w->off = g_wdPtrs;
+         w->blk = q->blk;
+         w->cell = (short)cell; w->pidx = (short)i;
+         w->fc[12] = lslo[0]; w->fc[13] = lslo[1]; w->fc[14] = lslo[2]; w->fc[15] = lslo[3];
+         w->voff = (short)voff;
+         w->flat = (short)flat;
+         (void)k;
+      }
+      PS2_ZONE_LAP(zw, "wr:defer");   // TEMP
+      continue;
+engine_vis:
+      draw_surface_multitexture(poly, render, light, voff, clip);
+      PS2_ZONE_LAP(zw, "wr:engine");   // TEMP
+      continue;
+engine:
+      if (check_surface_visible(r, poly, voff))
+         draw_surface_multitexture(poly, render, light, voff, clip);
+      PS2_ZONE_LAP(zw, "wr:engine");   // TEMP
+   }
+   PS2_ZONE_END(zw, "wr:cell");   // TEMP
+   return 1;
+}
+#endif

@@ -1521,6 +1521,56 @@ int lgd3d_ps2_world_list_begin(void)
    return ps2_wl_ok;
 }
 
+extern int Ps2GsDrawWorldStatic(int n, const void *blk, const float *lslo, const float *proj,
+                                const float *cam, uint32 color, int fogLinear, float fogDist);
+
+// A baked polygon of the deferred list (ptdrawhw.c): blk its block, lslo
+// the lightmap scale and offset, cam the object-to-camera transform.
+int lgd3d_ps2_world_list_static(int n, const void *blk, const float *lslo, const float *cam,
+                                int texChanged)
+{
+   if (!ps2_wl_ok)
+      return 0;
+   if (texChanged) {
+      prim_setup();
+      modern_setup_second_texture();
+      ps2_wl_mat = ResMaterialGet(tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ?
+                                  g_legacyBitmaps[tex_id] : NULL) != NULL;
+      Flush();
+   }
+   if (ps2_wl_mat)
+      return 0;
+   ps2_wl_proj[7] = (float)(fog_specular >> 24);
+   return Ps2GsDrawWorldStatic(n, blk, lslo, ps2_wl_proj, cam, (lgd3d_alpha << 24) | 0xffffff,
+                               fog_linear_table, fog_linear_distance);
+}
+
+extern int Ps2GsDrawWorldFlat(int n, const void *blk, uint32 color, const float *proj,
+                              const float *cam, int fogLinear, float fogDist);
+
+// A baked flat-lit polygon (draw_flat_lit's lgd3d_lit_trifan colour).
+int lgd3d_ps2_world_list_flat(int n, const void *blk, int level, const float *cam,
+                              int texChanged)
+{
+   uint32 c0 = (lgd3d_alpha << 24) + 0xffffff, color;
+   float i = level * (1.0f / 255.0f);
+   if (!ps2_wl_ok)
+      return 0;
+   if (texChanged) {
+      prim_setup();
+      ps2_wl_mat = ResMaterialGet(tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ?
+                                  g_legacyBitmaps[tex_id] : NULL) != NULL;
+      Flush();
+   }
+   if (ps2_wl_mat)
+      return 0;
+   if (i > 1.0) i = 1.0;
+   make_scolor(&color, c0, i);
+   ps2_wl_proj[7] = (float)(fog_specular >> 24);
+   return Ps2GsDrawWorldFlat(n, blk, color, ps2_wl_proj, cam,
+                             fog_linear_table, fog_linear_distance);
+}
+
 int lgd3d_ps2_world_list_fan(int n, r3s_point **ppl, const float *const *wp, const float *fc,
                              int texChanged)
 {

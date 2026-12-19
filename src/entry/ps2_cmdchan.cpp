@@ -43,6 +43,7 @@
 //   !asyncms n                      frames with more work than n ms present without vsync wait
 //   !mdlist 0|1                     whole MD models from baked lists (no BSP walk)
 //   !psum 0|1                       portal summaries taken while the cell's points are cached
+//   !wr 0|1                         baked world polygons (ptdrawhw.c ps2wr_*)
 //   !mlbuf 0|1                      mesh lighting output in a fixed buffer
 //   !mtbatch 0|1                    world polygons batched per texture pair on VU1
 //   !propframe 0|1                  flush the render property cache every frame
@@ -103,6 +104,7 @@ extern "C" int g_ps2GuardBand;     // src/portal/ptdrawhw.c
 extern "C" int g_ps2AsyncMs;       // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2MdList;        // libsrc/md/render.c
 extern "C" int g_ps2PortalSum;     // src/portal/portal.c
+extern "C" int g_ps2Wr;            // src/portal/ptdrawhw.c
 extern "C" int g_ps2MmLightBuf;    // libsrc/mm/xformseg.c
 extern "C" int g_ps2MtBatch;   // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2PropFrame;   // src/render/rendprop.cpp
@@ -241,6 +243,9 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "mlbuf")) {
       g_ps2MmLightBuf = std::atoi(p + 6);
       std::printf("[cmd] mesh light buffer %d\n", g_ps2MmLightBuf);
+   } else if (!std::strcmp(op, "wr")) {
+      g_ps2Wr = std::atoi(p + 3);
+      std::printf("[cmd] baked world %d\n", g_ps2Wr);
    } else if (!std::strcmp(op, "psum")) {
       g_ps2PortalSum = std::atoi(p + 5);
       std::printf("[cmd] portal summaries %d\n", g_ps2PortalSum);

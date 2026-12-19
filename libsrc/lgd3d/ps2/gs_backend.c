@@ -345,6 +345,7 @@ extern uint32_t PS2Vu1Lgd3d_Raw[];
 extern uint32_t PS2Vu1Lgd3d_Fans[];
 extern uint32_t PS2Vu1Lgd3d_Model[];
 extern uint32_t PS2Vu1Lgd3d_World[];
+extern uint32_t PS2Vu1Lgd3d_WorldS[];
 #define VU_OUT_QW 286                   // each output buffer (vu1_lgd3d.vsm)
 
 static struct {
@@ -365,6 +366,7 @@ static struct {
    int fansAddr;         // MSCAL address of the multi-fan entry
    int modelAddr;        // MSCAL address of the model entry
    int worldAddr;        // MSCAL address of the world entry
+   int worldSAddr;       // MSCAL address of the baked-world entry
 } V;
 
 static void vu_fan_close(void);
@@ -574,6 +576,7 @@ static void vs_init(void)
    V.fansAddr = (int)(PS2Vu1Lgd3d_Fans - PS2Vu1Lgd3d_CodeStart) / 2;
    V.modelAddr = (int)(PS2Vu1Lgd3d_Model - PS2Vu1Lgd3d_CodeStart) / 2;
    V.worldAddr = (int)(PS2Vu1Lgd3d_World - PS2Vu1Lgd3d_CodeStart) / 2;
+   V.worldSAddr = (int)(PS2Vu1Lgd3d_WorldS - PS2Vu1Lgd3d_CodeStart) / 2;
    printf("[vu1] pools %p-%p %p-%p code %d dwords init @%d raw @%d\n", q->pool[0], q->pool_max[0],
           q->pool[1], q->pool_max[1], codeDw, initAddr, V.rawAddr);
    *VIF1_FBRST = 1;      // reset VIF1
@@ -2174,12 +2177,23 @@ static struct {
    float proj[8];
    uint32_t color;
    sState st;
+   int stat;            // baked polygons (PS2Vu1Lgd3d_WorldS, REF tags)
+   int addr;            // stat: next VU input address (TOPS relative)
+   float cam[12];
 } W;
 
 static void vu_w_close(void)
 {
    if (!W.open) return;
    W.open = 0;
+   if (W.stat) {
+      W.hdr[2] = (uint32_t)W.fans;
+      vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(V.worldSAddr));
+      V.vuBusy = 1;
+      ++V.batches; V.verts += 2 * W.n;
+      PS2_ZONE_COUNT("gs:wsbatch", 1);   // TEMP
+      return;
+   }
    *W.unpack = VIF_UNPACK_V4_32(5 + W.c1 + W.c2 + 4 + 7 * W.fans + 2 * W.n, 0, 1);
    W.hdr[2] = (uint32_t)W.fans;
    vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_MSCAL(V.worldAddr));
@@ -2191,6 +2205,9 @@ static void vu_w_close(void)
 static inline int vu_w_room(int k)
 {
    const int n = W.n + k, f = W.fans + 1;
+   if (W.stat)
+      return W.addr + 8 + k <= VU_BUF_QW &&
+             W.c1 + W.c2 + 2 * (f + 3 * n) + 2 <= VU_OUT_QW;
    return 5 + W.c1 + W.c2 + 4 + 7 * f + 2 * n <= VU_BUF_QW &&
           W.c1 + W.c2 + 2 * (f + 3 * n) + 2 <= VU_OUT_QW;
 }
@@ -2199,7 +2216,7 @@ static void vu_w_open(const sVuPass *pa, const sVuPass *pb, int fogLinear, float
                       const float *proj, uint32_t color, sGsTex *base, sGsTex *lm)
 {
    const float invDist = fogLinear && fogDist > 0.0f ? 1.0f / fogDist : 0.0f;
-   const int c1 = pa->nregs ? pa->nregs + 1 : 0, c2 = pb->nregs ? pb->nregs + 1 : 0;
+   const int c1 = pa->nregs ? pa->nregs + 1 : 0, c2 = pb && pb->nregs ? pb->nregs + 1 : 0;
    uint32_t *w;
    float *f;
    uint64_t *q;
@@ -2215,14 +2232,19 @@ static void vu_w_open(const sVuPass *pa, const sVuPass *pb, int fogLinear, float
    vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, 0);
    W.unpack = V.p - 1;
    w = W.hdr = V.p;
-   w[0] = (uint32_t)c1; w[1] = 2; w[2] = 0; w[3] = (uint32_t)c2;
+   w[0] = (uint32_t)c1; w[1] = pb ? 2 : 1; w[2] = 0; w[3] = (uint32_t)c2;
    w = vu_copy_block(w + 4, pa);
    w = vu_tag(w, pa, 0, 0, 1);              // templates: NLOOP set per fan by VU1
-   w = vu_copy_block(w, pb);
-   w = vu_tag(w, pb, 0, 0, 1);
+   if (pb) {
+      w = vu_copy_block(w, pb);
+      w = vu_tag(w, pb, 0, 0, 1);
+   } else {
+      w[0] = w[1] = w[2] = w[3] = 0;
+      w += 4;
+   }
    f = (float *)w;
    f[0] = invDist; f[1] = G.st.fog ? 1.0f : 0.0f;
-   f[2] = pa->rebase ? 1.0f : 0.0f; f[3] = pb->rebase ? 1.0f : 0.0f;
+   f[2] = pa->rebase ? 1.0f : 0.0f; f[3] = pb && pb->rebase ? 1.0f : 0.0f;
    q = (uint64_t *)(w + 4);                 // end tag: PACKED, one NOP register, EOP
    q[0] = GIF_TAG(1, 1, 0, 0, GSKIT_GIF_FLG_PACKED, 1);
    q[1] = 0xF;
@@ -2242,7 +2264,147 @@ static void vu_w_open(const sVuPass *pa, const sVuPass *pb, int fogLinear, float
    for (k = 0; k < 8; ++k) W.proj[k] = proj[k];
    W.color = color;
    W.st = G.st;
+   W.stat = 0;
 }
+
+// A batch of baked polygons (PS2Vu1Lgd3d_WorldS): the header as vu_w_open's
+// plus the object-to-camera transform; then per polygon a 2-qword UNPACK
+// (lightmap scale and offset) and a REF tag whose UNPACK sends the baked
+// block (anchor, mapping, world corners) straight from memory.
+static void vu_ws_open(const sVuPass *pa, const sVuPass *pb, int fogLinear, float fogDist,
+                       const float *proj, const float *cam, uint32_t color, sGsTex *base,
+                       sGsTex *lm, int kind)
+{
+   float *f;
+   int k;
+   vu_w_open(pa, pb, fogLinear, fogDist, proj, color, base, lm);
+   f = (float *)V.p;
+   for (k = 0; k < 3; ++k) {
+      f[4 * k] = cam[3 * k]; f[4 * k + 1] = cam[3 * k + 1]; f[4 * k + 2] = cam[3 * k + 2];
+      f[4 * k + 3] = 0.0f;
+   }
+   f[12] = cam[9]; f[13] = cam[10]; f[14] = cam[11]; f[15] = 0.0f;
+   V.p += 16;
+   W.stat = kind;
+   W.addr = 5 + W.c1 + W.c2 + 4 + 4;
+   *W.unpack = VIF_UNPACK_V4_32(W.addr, 0, 1);
+   for (k = 0; k < 12; ++k) W.cam[k] = cam[k];
+}
+
+// GS colour (R, G, B, A ints) of an lgd3d ARGB colour, as vu_w_open's.
+static inline void gs_color4(uint32_t *o, uint32_t color)
+{
+   o[0] = G.vertLut[(color >> 16) & 255]; o[1] = G.vertLut[(color >> 8) & 255];
+   o[2] = G.vertLut[color & 255]; o[3] = G.alphaLut[color >> 24];
+}
+
+static void vu_ws_add(int n, const void *blk, const float *lslo, uint32_t color)
+{
+   const uint32_t *c = (const uint32_t *)lslo;
+   uint32_t *w;
+   vs_word4(VIF_NOP, VIF_NOP, VIF_NOP, VIF_UNPACK_V4_32(3, W.addr, 1));
+   w = V.p;
+   w[0] = c[0]; w[1] = c[1]; w[2] = 0; w[3] = 0;
+   w[4] = c[2]; w[5] = c[3]; w[6] = 0; w[7] = 0;
+   gs_color4(w + 8, color);
+   V.p += 12;
+   W.addr += 3;
+   vs_close_seg();
+   *(uint64_t *)V.p = DMATAG_REF(5 + n, blk);
+   V.p[2] = VIF_NOP; V.p[3] = VIF_UNPACK_V4_32(5 + n, W.addr, 1);
+   V.p += 4;
+   W.addr += 5 + n;
+   vs_open_seg();
+   W.n += n;
+   ++W.fans;
+}
+
+static inline int w_proj_same(const float *a, const float *b);
+static inline int cam_same(const float *a, const float *b)
+{
+   const u32_alias *x = (const u32_alias *)a, *y = (const u32_alias *)b;
+   int k;
+   for (k = 0; k < 12; ++k)
+      if (x[k] != y[k]) return 0;
+   return 1;
+}
+
+// A baked world polygon (ptdrawhw.c): blk is its block in memory the CPU
+// does not cache (anchor with the corner count in w, M0-M2, B, n world
+// corners), lslo the lightmap scale and offset, cam the object-to-camera
+// transform (3 columns, translation).  0: not drawn (the caller takes the
+// CPU path).
+int Ps2GsDrawWorldStatic(int n, const void *blk, const float *lslo, const float *proj,
+                         const float *cam, uint32_t color, int fogLinear, float fogDist)
+{
+   sGsTex *base = G.st.tex[0], *lm = G.st.tex[1];
+   const sVuPass *pa, *pb;
+   uint32_t t0, t1;
+   if (!g_ps2WorldVu || !g_ps2VuRaw || !V.on || !G.open || n < 3 || n > W_MAX_CORNERS ||
+       !base || !lm)
+      return 0;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   if (W.open && W.stat == 1 && W.base == base && W.lm == lm && W.fogLinear == fogLinear &&
+       W.fogDist == fogDist && W.fbp == G.fbp && W.fbw == G.fbw && W.color == color &&
+       V.cSx == G.sx && V.cSy == G.sy &&
+       !base->dirty && !lm->dirty && !lm->lumaDirty &&
+       (base->psm != GS_PSM_T8 || !base->clutDirty) &&
+       vu_w_room(n) && w_proj_same(W.proj, proj) && cam_same(W.cam, cam) &&
+       st_same(&W.st, &G.st)) {
+      vu_ws_add(n, blk, lslo, color);
+      PS2_ZONE_COUNT("gs:wsadd", 1);   // TEMP
+   } else {
+      if (!mt_get_passes(base, lm, &pa, &pb)) return 0;
+      vu_ws_open(pa, pb, fogLinear, fogDist, proj, cam, color, base, lm, 1);
+      vu_ws_add(n, blk, lslo, color);
+      ++G.statDraws;
+   }
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   g_drawCycles += t1 - t0;
+   ++g_drawCalls;
+   return 1;
+}
+
+// A baked flat-lit polygon: the base texture only (as Ps2GsDrawLgd3d draws
+// lgd3d_lit_trifan's), modulated by color (lgd3d ARGB) per polygon.
+int Ps2GsDrawWorldFlat(int n, const void *blk, uint32_t color, const float *proj,
+                       const float *cam, int fogLinear, float fogDist)
+{
+   static const float lslo[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
+   sGsTex *base = G.st.tex[0];
+   uint32_t t0, t1;
+   if (!g_ps2WorldVu || !g_ps2VuRaw || !V.on || !G.open || n < 3 || n > W_MAX_CORNERS ||
+       !base || G.st.blend == kRenderBackendBlendMultiply)
+      return 0;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   if (W.open && W.stat == 2 && W.base == base && W.fogLinear == fogLinear &&
+       W.fogDist == fogDist && W.fbp == G.fbp && W.fbw == G.fbw &&
+       V.cSx == G.sx && V.cSy == G.sy && !base->dirty &&
+       (base->psm != GS_PSM_T8 || !base->clutDirty) &&
+       vu_w_room(n) && w_proj_same(W.proj, proj) && cam_same(W.cam, cam) &&
+       st_same(&W.st, &G.st)) {
+      vu_ws_add(n, blk, lslo, color);
+      PS2_ZONE_COUNT("gs:wfadd", 1);   // TEMP
+   } else {
+      sVuPass ps;
+      if (!make_resident(base, 0)) return 0;
+      vu_pass(&ps, 0, base, 0, TFX_MODULATE, 0, 24, 1,
+              G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
+      vu_ws_open(&ps, NULL, fogLinear, fogDist, proj, cam, color, base, NULL, 2);
+      vu_ws_add(n, blk, lslo, color);
+      ++G.statDraws;
+   }
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   g_drawCycles += t1 - t0;
+   ++g_drawCalls;
+   return 1;
+}
+
+// Wait until no stream started earlier still runs (it may read baked blocks
+// the caller is about to overwrite).
+void Ps2GsSyncStream(void) { vs_sync(); }
+static unsigned g_frameNo;   // presents so far
+unsigned Ps2GsFrameNo(void) { return g_frameNo; }
 
 // fc: anchor x, y, z, -, M0 u, v, M1 u, v, M2 u, v, B u, v, LS u, v, LO u, v
 static void vu_w_add(int n, const float *const *wp, const float *const *pp, const float *fc)
@@ -2301,7 +2463,7 @@ int Ps2GsDrawWorldFan(int n, const float *const *wp, const float *const *pp, con
        !base || !lm)
       return 0;
    __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
-   if (W.open && W.base == base && W.lm == lm && W.fogLinear == fogLinear &&
+   if (W.open && !W.stat && W.base == base && W.lm == lm && W.fogLinear == fogLinear &&
        W.fogDist == fogDist && W.fbp == G.fbp && W.fbw == G.fbw && W.color == color &&
        V.cSx == G.sx && V.cSy == G.sy &&
        !base->dirty && !lm->dirty && !lm->lumaDirty &&
@@ -3161,6 +3323,7 @@ static void present_frame(void)
    lastPresent = t0;
    g_dbgWorkMs += work / 294912u; ++g_dbgFrames;
    ++P.presents;
+   ++g_frameNo;
    // Async only pays off for slow frames (the mission): the next frame's
    // first GS flush must wait for the blit, so a frame that ends before the
    // next vblank (menus, ~11 ms) would drop from 60 to 30 fps.  A frame

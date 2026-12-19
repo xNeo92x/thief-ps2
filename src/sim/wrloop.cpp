@@ -127,6 +127,9 @@ static void* wrAlloc(ulong size)
    return retval; 
 }
 
+#ifdef DARK_PLATFORM_PS2
+extern "C" void ps2wr_world_freed(void);
+#endif
 static void wrFree(void* ptr)
 {
    if (ptr < MemBuf.buf || ptr >= MemBuf.buf + MemBuf.size)
@@ -488,6 +491,9 @@ void FreeWR(void)
    ClearMemBuf(); 
 
    wr_num_cells = 0;
+#ifdef DARK_PLATFORM_PS2
+   ps2wr_world_freed();   // ptdrawhw.c: forget the baked cells
+#endif
 }
 
 

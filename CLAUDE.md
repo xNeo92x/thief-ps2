@@ -45,6 +45,41 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## 2026-12-19, late (start room 54-55 fps; measured on hardware)
+
+- **Baked world polygons** (`ptdrawhw.c` `ps2wr_*`, `!wr`, default 1): a
+  PS2-own draw for the cell polygons, called from `draw_region_lgd3d`.
+  When a cell is first drawn, each polygon with a lightmap is baked into a
+  64-byte record (plane, bounding sphere, mip data, lightmap base, texture
+  id and size, flat level) and a block in memory the CPU then never reads
+  (anchor with the corner count, mapping M0-M2, B, world corners; written
+  through UCAB). Records and blocks live in two rings (3072 records, 384 KB
+  of blocks); the oldest cells are dropped when a ring wraps (a cell drawn
+  in this frame is never overwritten; one drawn in the last frame waits for
+  the stream first). `wrloop.cpp` resets everything when the world is freed.
+- Per frame a polygon costs the back-face test, a sphere test (behind,
+  off one side, inside the 4x guard band, against the cell's clip
+  rectangle), `compute_mip_core` (same arithmetic as `compute_mip`), the
+  lightmap lookup or the flat level, and one entry in the deferred list.
+  The flush sends per polygon a 3-qword UNPACK (lightmap scale and offset,
+  colour) and a REF tag whose UNPACK sends the baked block
+  (`Ps2GsDrawWorldStatic`/`Ps2GsDrawWorldFlat`, `vu_ws_*`). The new VU1
+  entry `PS2Vu1Lgd3d_WorldS` transforms the world corners with the
+  object-to-camera matrix (header) exactly as the VU0 cell transform does,
+  so the image is the same; flat-lit polygons run its first pass only (LS
+  1, LO 0, base texture, colour per polygon).
+- Polygons whose sphere may cross the near plane or leave the guard band
+  (~25 per frame in the start room), moving, sky or self-lit ones, and the
+  ones with changed textures take the engine's path. The sphere test keeps
+  a few polygons the octagon test would drop; they lie behind nearer,
+  z-written surfaces.
+- Image compared with `!gsshot` in four views (`!wr 1` vs `!wr 0`): only
+  the torch flames differ. `p:draw` ~4.4 -> ~3.0 ms per frame; 49-50 ->
+  54-55 fps (the per-zone miss counters cost ~1 fps).
+- Left: the flush opens ~24 batches per frame at ~15 us each (texture
+  change, `mt_get_passes`, header), ~2.4 us per further polygon; ~7 us per
+  polygon in the cell loop.
+
 ## 2026-12-19, night (start room 52-53 fps; measured on hardware)
 
 - **Cache misses measured** (EE performance counters, TEMP `[pc]`/`[pcz]`
@@ -68,6 +103,16 @@ Last Windows build: it links with 0 errors.
   per portal even with warm data.
 - VU0 cell transform prefetches source and destination
   (`xfrmproj.c`): its D-cache misses halved, ~23 -> ~20 ms/s.
+- Zones count D-cache misses too (`[zdm]`, `h/ps2zone.h`; only inside
+  the traversal and the world draw, where the counters run). World draw
+  ~11000 misses per frame: `wd:flush` ~35 per polygon, early tests
+  (`dr:uvpre`) ~13 and `dr:defer` ~12 per surface.
+- **Tried and removed:** building each deferred polygon's VU1 block at
+  defer time (cached buffer, flush only copies): `dr:defer` misses 12 ->
+  29 per polygon (write-allocate of the buffer), `wd:flush` misses only
+  35 -> 28, 52-53 -> 49-50 fps. The flush's misses may partly be the
+  writes to the VIF stream, not the points. Prefetching the next surface's
+  render info and points in `draw_region_lgd3d` saved nothing.
 
 ## 2026-12-19, late night (start room 51-52 fps; measured on hardware)
 

@@ -185,6 +185,11 @@ void PortalClipOctagon(int n, r3s_phandle *p, fix *o)
    o[6] = ROUND_DOWN(bl); o[7] = ROUND_UP(tr);
 }
 
+void PortalClipGetRect(ClipData *c, fix *l, fix *t, fix *r, fix *b)
+{
+   *l = c->l; *t = c->t; *r = c->r; *b = c->b;
+}
+
 ClipData *PortalClipFromOctagon(const fix *o, ClipData *clipsrc)
 {
    ClipData *result;

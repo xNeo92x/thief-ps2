@@ -126,7 +126,13 @@ void Ps2FnRingDump(void)
 
 // TEMP: time per loop client (libsrc/darkloop/loopdisp.cpp), in EE cycles.
 #define ZONES 512   // was full at 256 (new zones were silently dropped)
-static struct { const char *key, *name; uint32_t cycles, calls; } g_zones[ZONES];
+static struct { const char *key, *name; uint32_t cycles, calls, dmiss; } g_zones[ZONES];
+
+void Ps2ZoneAddDm(int slot, int dmiss)
+{
+   if (slot >= 0 && slot < ZONES && dmiss > 0)
+      g_zones[slot].dmiss += (uint32_t)dmiss;
+}
 
 void Ps2ZoneAddN(const char *name, uint32_t cycles, uint32_t calls)
 {
@@ -176,6 +182,11 @@ void Ps2ZoneReport(void)
       unsigned ms = (unsigned)(g_zones[i].cycles / 294912u / 5);
       if (ms >= 2 || (g_zones[i].cycles == 0 && g_zones[i].calls)) printf(" %s=%u/%u", g_zones[i].name, ms, (unsigned)(g_zones[i].calls / 5));
       g_zones[i].cycles = g_zones[i].calls = 0;
+   }
+   printf("\n[zdm] D-cache misses/s:");
+   for (i = 0; i < ZONES && g_zones[i].name; ++i) {
+      if (g_zones[i].dmiss >= 5000) printf(" %s=%u", g_zones[i].name, (unsigned)(g_zones[i].dmiss / 5));
+      g_zones[i].dmiss = 0;
    }
    printf("\n");
 }
