@@ -58,6 +58,14 @@ Last Windows build: it links with 0 errors.
   `do_quad_light`), else HUD and creatures drew in blend mode. Torch
   flames/smoke `pr:draw` ~90 -> ~36 ms/s, `p:post` ~293 -> ~250 ms/s
   (~0.8 ms per frame), 50 -> 53 fps in that view.
+- **Particle groups set the state once** (`pgroup.c` `RenderDiskSprites`,
+  lgd3d `lgd3d_ps2_sprite*`, gs_backend `Ps2GsSpriteBegin/Fast`,
+  `!pgsprites`, default 1): fill type, alpha palette, texture and the
+  packet checks once per group; each particle then only computes size,
+  level, colour, clip and z and appends its sprite. `pr:draw` ~35 -> ~25
+  ms/s (~0.2 ms per frame, ~3.9 us per particle). Building each sprite in
+  the cache and storing whole qwords into the UCAB stream saved nothing
+  (tried and removed).
 - **Clip codes inside the VU0 transform loop** (`xfrmproj.c`, `!vu0code`):
   `r3_projectspace_code_points`' tests on the point just written instead of
   a second pass. Image identical; only ~0.05 ms per frame (the second pass

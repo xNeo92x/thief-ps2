@@ -854,6 +854,78 @@ static void RenderSoftwareNoFade(ParticleGroup *pg, int *list, mxs_real hs, mxs_
    }
 }
 
+#ifdef DARK_PLATFORM_PS2
+// Disk particles as GS sprites with the state set once per group
+// (lgd3d_ps2_sprite*): the same colour, alpha level and size as
+// RenderHardwareFade/NoFade/FadeMulticolor, ~1-2 us per particle instead of
+// a state change and a lgd3d call each. !pgsprites 0 = the old loops.
+int g_ps2PgSprites = 1;
+extern BOOL lgd3d_ps2_sprites_begin(grs_bitmap *bm, uint32 *color);
+extern void lgd3d_ps2_sprites_end(void);
+extern void lgd3d_ps2_sprite(const r3s_point *p, float r, float u0, float v0,
+                             float du, float dv, uint32 c);
+
+static BOOL RenderDiskSprites(ParticleGroup *pg, int *list, mxs_real hs, int n)
+{
+   const float cell = 1.0f / ATLAS_COLS;
+   BOOL fade = pg->pl.time_info && pg->fade_time;
+   BOOL multi = fade && (pg->cg || pg->cb);
+   int time_0 = 0, time_1 = 0, i;
+   float color_base[2][3], color_delta[2][3];
+   uint32 color;
+   r3s_point *p = pg->points;
+
+   if (multi) {
+      time_0 = pg->launch->time_range[0];
+      if (pg->cg && pg->cb) {
+         time_1 = (unsigned) pg->launch->time_range[0] / 2;
+         compute_linear_color_func(color_base[0], color_delta[0], pg->cr, pg->cg, time_0, time_1);
+         compute_linear_color_func(color_base[1], color_delta[1], pg->cg, pg->cb, time_1, 0);
+      } else
+         compute_linear_color_func(color_base[0], color_delta[0], pg->cr, pg->cg, time_0, 0);
+   }
+   if (!lgd3d_ps2_sprites_begin(&alpha_atlas, &color))
+      return FALSE;
+
+   for (i=0; i < n; ++i, ++p) {
+      float h;
+      fix tm = 0;
+      int c;
+
+      if (list) {
+         p = &pg->points[list[i]];
+         if (fade) tm = pg->pl.time_info[list[i]];
+      } else if (fade)
+         tm = pg->pl.time_info[i];
+
+      if (p->ccodes) continue;
+
+      h = __max(1.1f, hs * p->grp.w);
+
+      if (fade && tm < pg->fade_time)
+         c = ((pg->ca) * tm / pg->fade_time) >> 4;
+      else
+         c = pg->ca >> 4;
+
+      if (multi) {
+         int which;
+         float col[3];
+         if (tm > time_0) tm = time_0;
+         which = (tm < time_1) ? 1 : 0;
+         col[0] = color_base[which][0] + color_delta[which][0]*tm;
+         col[1] = color_base[which][1] + color_delta[which][1]*tm;
+         col[2] = color_base[which][2] + color_delta[which][2]*tm;
+         color = (((int) col[0])&0xff0000) + (((int) col[1])&0xff00) +
+                 (((int) col[2])&0xff) + 0xff000000;
+      }
+      lgd3d_ps2_sprite(p, h, (c % ATLAS_COLS) * cell, (c / ATLAS_COLS) * cell,
+                       cell, cell, color);
+   }
+   lgd3d_ps2_sprites_end();
+   return TRUE;
+}
+#endif
+
 static void RenderDiskFixedColor(ParticleGroup *pg, int *list)
 {
    mxs_real hs = r3_get_hsize(1.0,pg->size);
@@ -867,6 +939,11 @@ static void RenderDiskFixedColor(ParticleGroup *pg, int *list)
 
       if (list) n = *list++;
 
+#ifdef DARK_PLATFORM_PS2
+      if (g_ps2PgSprites && RenderDiskSprites(pg, list, hs, n))
+         ;
+      else
+#endif
       if (pg->pl.time_info && pg->fade_time)
          if (pg->cg || pg->cb)
             RenderHardwareFadeMulticolor(pg, list, hs, n);

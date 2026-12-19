@@ -1301,6 +1301,93 @@ void lgd3d_hack_light_extra(r3s_point *p, float r, grs_bitmap *bm)
 // As lgd3d_hack_light_extra, but the quad samples the rectangle
 // (u0,v0)-(u0+du,v0+dv) of atlas instead of all of bm.  bm still gives
 // the alpha for the point case.
+#ifdef DARK_PLATFORM_PS2
+// Particle groups as GS sprites (pgroup.c): do_quad_light's state is set
+// once per group here, then every particle goes straight to the GS
+// (gs_backend.c Ps2GsSpriteBegin/Ps2GsSpriteFast). *color receives the
+// colour do_quad_light would use for the current r3 colour.
+extern int Ps2GsSpriteBegin(void);
+extern void Ps2GsSpriteFast(float x0, float y0, float x1, float y1,
+                            float u0, float v0, float u1, float v1,
+                            float sz, float rhw, uint32 col, uint32 fogA,
+                            int fogLinear, float fogDist);
+
+BOOL lgd3d_ps2_sprites_begin(grs_bitmap *bm, uint32 *color)
+{
+   grs_bitmap *tb;
+   if (lgd3d_punt_d3d || lgd3d_punt_buffer)
+      return FALSE;
+   *color = get_color()|0xff000000;
+   gr_set_fill_type(FILL_BLEND);
+   lgd3d_set_alpha_pal(hack_light_alpha_pal);
+   lgd3d_set_texture(bm);
+   prim_setup();
+   tb = tex_id >= 0 && tex_id < LGD3D_MAX_TEXTURES ? g_legacyBitmaps[tex_id] : NULL;
+   if (lgd3d_punt_d3d || ResMaterialGet(tb)) {
+      gr_set_fill_type(FILL_NORM);
+      return FALSE;
+   }
+   Flush();
+   if (!Ps2GsSpriteBegin()) {
+      gr_set_fill_type(FILL_NORM);
+      return FALSE;
+   }
+   return TRUE;
+}
+
+void lgd3d_ps2_sprites_end(void)
+{
+   gr_set_fill_type(FILL_NORM);
+}
+
+// One particle as do_quad_light draws it (r > 1).
+void lgd3d_ps2_sprite(const r3s_point *p, float r, float u0, float v0,
+                      float du, float dv, uint32 c)
+{
+   float x = fix_float(p->grp.sx)+x_offset;
+   float y = fix_float(p->grp.sy)+y_offset;
+   float x_right, x_left, y_top, y_bot;
+   float u_right, u_left, v_top, v_bot;
+   float sz, w = p->grp.w;
+
+   if ((x+r < lgd3d_clip.left) || (x-r > lgd3d_clip.right) ||
+       (y+r < lgd3d_clip.top) || (y-r > lgd3d_clip.bot))
+      return;
+
+   x_right = x+r; x_left = x-r;
+   u_left = 0; u_right = 1.0f;
+   if (x_left < lgd3d_clip.left) {
+      u_left = (lgd3d_clip.left - x_left) / (2*r);
+      x_left = lgd3d_clip.left;
+   }
+   if (x_right > lgd3d_clip.right) {
+      u_right = u_left + (u_right - u_left)*(lgd3d_clip.right - x_left) / (x_right - x_left);
+      x_right = lgd3d_clip.right;
+   }
+   y_bot = y+r; y_top = y-r;
+   v_top = 0; v_bot = 1.0f;
+   if (y_top < lgd3d_clip.top) {
+      v_top = (lgd3d_clip.top - y_top) / (2*r);
+      y_top = lgd3d_clip.top;
+   }
+   if (y_bot > lgd3d_clip.bot) {
+      v_bot = v_top + (1.0f - v_top)*(lgd3d_clip.bot - y_top) / (y_bot - y_top);
+      y_bot = lgd3d_clip.bot;
+   }
+   u_left = u0 + u_left * du;  u_right = u0 + u_right * du;
+   v_top  = v0 + v_top * dv;   v_bot   = v0 + v_bot * dv;
+
+   if (zlinear)   // as setz
+      sz = (float)z2d;
+   else if (lgd3d_z_normal)
+      sz = (float)(p->p.z * inv_z_far);
+   else
+      sz = (float)(z1 - z2 * w);   // clamped by the backend
+   Ps2GsSpriteFast(x_left, y_top, x_right, y_bot, u_left, v_top, u_right, v_bot,
+                   sz, w, c, fog_specular >> 24, fog_linear_table, fog_linear_distance);
+}
+#endif
+
 void lgd3d_hack_light_extra_uv(r3s_point *p, float r, grs_bitmap *bm, grs_bitmap *atlas,
                                float u0, float v0, float du, float dv)
 {

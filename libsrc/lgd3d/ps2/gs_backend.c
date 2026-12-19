@@ -438,8 +438,12 @@ static int g_vifUcabCur = -1;
 
 // Ps2GsDrawSprite's open packet (see there).
 static struct {
-   uint64_t *tag;          // the open packet's GIF tag
+   uint64_t *tag;          // the open packet's GIF tag (in the UCAB stream:
+                           // written, never read back)
    uint32_t *end;          // V.p after its last sprite
+   int n;                  // sprites in the packet (the tag's NLOOP)
+   float kx, ky, ox, oy;   // screen -> 12.4 GS coordinates
+   float tw, th;           // texture size in UV units (texels * 16)
    sGsTex *base;
    int fbp, fbw;
    float sx, sy;
@@ -2077,50 +2081,63 @@ void Ps2GsMdListPoly(int n, const uint32_t *c, const uint8_t *pts, const unsigne
 // (RGBAQ, UV, XYZF2, UV, XYZF2, NOP = 3 qwords per sprite).  `!sprites 0`.
 int g_ps2Sprites = 1;
 
-int Ps2GsDrawSprite(const void *va, const void *vb, int fogLinear, float fogDist)
+// Opens a sprite packet for the current state (Ps2GsDrawSprite,
+// Ps2GsSpriteBegin). Returns 0 if the texture cannot be made resident.
+static int sp_open(void)
 {
-   const sPs2LVert *a = (const sPs2LVert *)va, *b = (const sPs2LVert *)vb;
    sGsTex *base = G.st.tex[0];
+   sVuPass ps;
+   uint64_t prim, *q;
+   if (!make_resident(base, 0)) return 0;
+   vu_pass(&ps, 0, base, 0, TFX_MODULATE, 0, 24, 1,
+           G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
+   ad_regs(ps.nregs, ps.regs);
+   prim = (ps.prim & ~(uint64_t)7) | GS_PRIM_PRIM_SPRITE | ((uint64_t)1 << 8);   // FST: UV
+   set_prim(prim);
+   q = gs_heap_alloc(0, 0, GIF_AD);
+   q[0] = GIF_TAG(0, 1, 0, 0, GSKIT_GIF_FLG_REGLIST, 6);
+   q[1] = ((uint64_t)GS_RGBAQ) | ((uint64_t)GS_UV << 4) | ((uint64_t)GS_XYZF2 << 8) |
+          ((uint64_t)GS_UV << 12) | ((uint64_t)GS_XYZF2 << 16) | ((uint64_t)0xf << 20);
+   SP.n = 0;
+   SP.tag = q;
+   SP.end = V.p;
+   SP.base = base; SP.fbp = G.fbp; SP.fbw = G.fbw; SP.sx = G.sx; SP.sy = G.sy;
+   SP.st = G.st;
+   SP.kx = G.sx * 16.0f; SP.ky = G.sy * 16.0f;
+   SP.ox = (float)G.gs->OffsetX; SP.oy = (float)G.gs->OffsetY;
+   SP.tw = (float)(16u << base->tw); SP.th = (float)(16u << base->th);
+   ++G.statDraws;
+   return 1;
+}
+
+static inline int sp_usable(void)
+{
+   sGsTex *base = G.st.tex[0];
+   return g_ps2Sprites && V.on && G.open && base &&
+          G.st.blend != kRenderBackendBlendMultiply;
+}
+
+// Appends one sprite to the open packet (reopened when the stream moved on
+// or the buffer is full; the state is the same). col is lgd3d ARGB, sz the
+// lgd3d z (clamped here), rhw 1/w for the fog, fogA the specular alpha.
+static inline void sp_emit(float x0, float y0, float x1, float y1,
+                           float u0, float v0, float u1, float v1,
+                           float sz, float rhw, uint32_t col, uint32_t fogA,
+                           int fogLinear, float fogDist)
+{
    uint64_t *q;
-   uint32_t col, x0, y0, x1, y1, z, f = 0, tw, th;
-   float zf;
-   if (!g_ps2Sprites || !V.on || !G.open || !base || G.st.blend == kRenderBackendBlendMultiply)
-      return 0;
-   if (!(SP.tag && SP.end == V.p && V.direct && SP.base == base && !base->dirty &&
-         (base->psm != GS_PSM_T8 || !base->clutDirty) &&
-         SP.fbp == G.fbp && SP.fbw == G.fbw && SP.sx == G.sx && SP.sy == G.sy &&
-         V.p + 12 + 32 <= V.endp && (SP.tag[0] & 0x7fff) < 0x7f00 &&
-         st_same(&SP.st, &G.st))) {
-      sVuPass ps;
-      uint64_t prim;
-      if (!make_resident(base, 0)) return 0;
-      vu_pass(&ps, 0, base, 0, TFX_MODULATE, 0, 24, 1,
-              G.st.blend != kRenderBackendBlendOpaque, G.st.fog);
-      ad_regs(ps.nregs, ps.regs);
-      prim = (ps.prim & ~(uint64_t)7) | GS_PRIM_PRIM_SPRITE | ((uint64_t)1 << 8);   // FST: UV
-      set_prim(prim);
-      q = gs_heap_alloc(0, 0, GIF_AD);
-      q[0] = GIF_TAG(0, 1, 0, 0, GSKIT_GIF_FLG_REGLIST, 6);
-      q[1] = ((uint64_t)GS_RGBAQ) | ((uint64_t)GS_UV << 4) | ((uint64_t)GS_XYZF2 << 8) |
-             ((uint64_t)GS_UV << 12) | ((uint64_t)GS_XYZF2 << 16) | ((uint64_t)0xf << 20);
-      SP.tag = q;
-      SP.base = base; SP.fbp = G.fbp; SP.fbw = G.fbw; SP.sx = G.sx; SP.sy = G.sy;
-      SP.st = G.st;
-      ++G.statDraws;
-   }
-   col = (uint32_t)G.vertLut[(a->color >> 16) & 255] |
-         ((uint32_t)G.vertLut[(a->color >> 8) & 255] << 8) |
-         ((uint32_t)G.vertLut[a->color & 255] << 16) |
-         ((uint32_t)G.alphaLut[a->color >> 24] << 24);
-   x0 = (uint32_t)(int)(a->sx * G.sx * 16.0f + G.gs->OffsetX);
-   y0 = (uint32_t)(int)(a->sy * G.sy * 16.0f + G.gs->OffsetY);
-   x1 = (uint32_t)(int)(b->sx * G.sx * 16.0f + G.gs->OffsetX);
-   y1 = (uint32_t)(int)(b->sy * G.sy * 16.0f + G.gs->OffsetY);
-   zf = a->sz < 0.0f ? 0.0f : (a->sz > 1.0f ? 1.0f : a->sz);
-   z = (uint32_t)((1.0f - zf) * 16777215.0f);
-   if (G.st.fog) {   // as the raw VU1 entry
-      const float q1 = a->rhw > 9.3132e-10f ? a->rhw : 9.3132e-10f;
-      float fg = (float)(a->specular >> 24);
+   uint32_t c, z, f = 0;
+   if (SP.end != V.p || !V.direct || V.p + 12 + 32 > V.endp || SP.n >= 0x7f00)
+      if (!sp_open()) return;
+   c = (uint32_t)G.vertLut[(col >> 16) & 255] |
+       ((uint32_t)G.vertLut[(col >> 8) & 255] << 8) |
+       ((uint32_t)G.vertLut[col & 255] << 16) |
+       ((uint32_t)G.alphaLut[col >> 24] << 24);
+   sz = sz < 0.0f ? 0.0f : (sz > 1.0f ? 1.0f : sz);
+   z = (uint32_t)((1.0f - sz) * 16777215.0f);
+   if (SP.st.fog) {   // as the raw VU1 entry
+      const float q1 = rhw > 9.3132e-10f ? rhw : 9.3132e-10f;
+      float fg = (float)fogA;
       if (fogLinear && fogDist > 0.0f) {
          float vis = 1.0f - (1.0f / fogDist) / q1;
          if (vis < 0.0f) vis = 0.0f; else if (vis > 1.0f) vis = 1.0f;
@@ -2130,21 +2147,55 @@ int Ps2GsDrawSprite(const void *va, const void *vb, int fogLinear, float fogDist
       if (fg > 255.5f) fg = 255.5f;
       f = (uint32_t)(int)fg;
    }
-   tw = 16u << base->tw; th = 16u << base->th;
    q = (uint64_t *)V.p;
-   q[0] = (uint64_t)col | ((uint64_t)0x3f800000 << 32);   // Q = 1
-   q[1] = GS_SETREG_UV((uint32_t)(int)(a->tu * tw), (uint32_t)(int)(a->tv * th));
-   q[2] = (uint64_t)(x0 & 0xffff) | ((uint64_t)(y0 & 0xffff) << 16) | ((uint64_t)z << 32) |
-          ((uint64_t)f << 56);
-   q[3] = GS_SETREG_UV((uint32_t)(int)(b->tu * tw), (uint32_t)(int)(b->tv * th));
-   q[4] = (uint64_t)(x1 & 0xffff) | ((uint64_t)(y1 & 0xffff) << 16) | ((uint64_t)z << 32) |
-          ((uint64_t)f << 56);
+   q[0] = (uint64_t)c | ((uint64_t)0x3f800000 << 32);   // Q = 1
+   q[1] = GS_SETREG_UV((uint32_t)(int)(u0 * SP.tw), (uint32_t)(int)(v0 * SP.th));
+   q[2] = (uint64_t)((uint32_t)(int)(x0 * SP.kx + SP.ox) & 0xffff) |
+          ((uint64_t)((uint32_t)(int)(y0 * SP.ky + SP.oy) & 0xffff) << 16) |
+          ((uint64_t)z << 32) | ((uint64_t)f << 56);
+   q[3] = GS_SETREG_UV((uint32_t)(int)(u1 * SP.tw), (uint32_t)(int)(v1 * SP.th));
+   q[4] = (uint64_t)((uint32_t)(int)(x1 * SP.kx + SP.ox) & 0xffff) |
+          ((uint64_t)((uint32_t)(int)(y1 * SP.ky + SP.oy) & 0xffff) << 16) |
+          ((uint64_t)z << 32) | ((uint64_t)f << 56);
    q[5] = 0;
    V.p += 12;
    V.directQw += 3;
-   SP.tag[0] += 1;   // NLOOP
+   SP.tag[0] = GIF_TAG(++SP.n, 1, 0, 0, GSKIT_GIF_FLG_REGLIST, 6);
    SP.end = V.p;
+}
+
+int Ps2GsDrawSprite(const void *va, const void *vb, int fogLinear, float fogDist)
+{
+   const sPs2LVert *a = (const sPs2LVert *)va, *b = (const sPs2LVert *)vb;
+   sGsTex *base = G.st.tex[0];
+   if (!sp_usable())
+      return 0;
+   if (!(SP.tag && SP.end == V.p && V.direct && SP.base == base && !base->dirty &&
+         (base->psm != GS_PSM_T8 || !base->clutDirty) &&
+         SP.fbp == G.fbp && SP.fbw == G.fbw && SP.sx == G.sx && SP.sy == G.sy &&
+         V.p + 12 + 32 <= V.endp && SP.n < 0x7f00 &&
+         st_same(&SP.st, &G.st)))
+      if (!sp_open()) return 0;
+   sp_emit(a->sx, a->sy, b->sx, b->sy, a->tu, a->tv, b->tu, b->tv,
+           a->sz, a->rhw, a->color, a->specular >> 24, fogLinear, fogDist);
    return 1;
+}
+
+// A group of sprites with one state (particle groups, lgd3d
+// lgd3d_ps2_sprites_begin): the state is set and checked once here, then
+// Ps2GsSpriteFast only appends. Nothing else may be drawn in between.
+int Ps2GsSpriteBegin(void)
+{
+   if (!sp_usable()) return 0;
+   return sp_open();
+}
+
+void Ps2GsSpriteFast(float x0, float y0, float x1, float y1,
+                     float u0, float v0, float u1, float v1,
+                     float sz, float rhw, uint32_t col, uint32_t fogA,
+                     int fogLinear, float fogDist)
+{
+   sp_emit(x0, y0, x1, y1, u0, v0, u1, v1, sz, rhw, col, fogA, fogLinear, fogDist);
 }
 
 // Single texture (models, HUD, sprites): lgd3d vertices, 32 bytes each.
