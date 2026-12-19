@@ -79,6 +79,14 @@ Last Windows build: it links with 0 errors.
 - Left: the flush opens ~24 batches per frame at ~15 us each (texture
   change, `mt_get_passes`, header), ~2.4 us per further polygon; ~7 us per
   polygon in the cell loop.
+- **Fixed bright patches** (seen on pillar bases while walking, since
+  `!wdefer`): a world VU1 batch runs pass A (lightmap -> destination
+  alpha) for all its fans before pass B (base * destination alpha). A
+  deferred group holds polygons of many cells, so a hidden fan's pass A
+  replaced the alpha of a nearer fan of the same batch, which then showed
+  the hidden fan's (bright) lightmap. Pass A now writes z when the z test
+  is on (`state_regs`); immediate draws are unchanged. A per-cell z bias
+  was tried first and had no effect (not a z tie).
 
 ## 2026-12-19, night (start room 52-53 fps; measured on hardware)
 

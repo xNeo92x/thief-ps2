@@ -1010,7 +1010,11 @@ static int state_regs(uint64_t *r, int pass, sGsTex *tex, int luma, int tfx, int
 
    if (pass == 'A') {             // lightmap -> destination alpha only
       fbmsk = 0x00FFFFFFu;
-      zmsk = 1;
+      // A VU1 batch runs pass A for all its fans, then pass B.  With the z
+      // test (deferred world polygons from many cells in one batch) pass A
+      // writes z too, so a hidden fan's pass A cannot replace the alpha of
+      // a nearer fan of the same batch before that fan's pass B reads it.
+      zmsk = !(G.st.depthCompare && G.st.depthWrite);
       ztst = ZTST_GEQUAL;
    } else if (pass == 'B') {      // base * destination alpha
       alpha = GS_SETREG_ALPHA(0, 2, 1, 2, 0);
