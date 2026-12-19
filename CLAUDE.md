@@ -67,7 +67,16 @@ Last Windows build: it links with 0 errors.
 - **A visible guard costs ~3.2 ms per frame** (start room, it walks past
   every ~33 s): per-vertex lighting ~0.8 ms (~250 vertices, ~3.3 us each),
   per-segment overhead ~0.5 ms (~26 segments), weighted vertices ~0.3 ms,
-  drawing ~0.7 ms, object light setup ~0.4 ms. Next target.
+  drawing ~0.7 ms, object light setup ~0.4 ms.
+- **Guard segments** (`xformseg.c`, `!mlbuf`): a segment chunk has only
+  ~10 vertices, so fixed costs dominate (~78 us per segment, ~25
+  segments). The lighting output came from a Malloc/Free pair per chunk;
+  a fixed buffer cut a segment to ~55 us (~0.6 ms per frame with the guard
+  in view). The lighting per vertex is only ~250 cycles (`ml:vmajor`), so
+  VU0 would not pay; the rest per segment: lighting call ~16 us (object
+  space lights ~5, clamp ~5), weighted vertices ~20 us per weighted chunk,
+  joint ~6 us, object push ~6 us. Mesh drawing (`mm:render`) is ~4 us per
+  triangle through r3d, about what the MD VU1 path costs, so not moved.
 
 
 - **MD model polygons projected on VU1** (`!mdvu`, default 1): new VU1

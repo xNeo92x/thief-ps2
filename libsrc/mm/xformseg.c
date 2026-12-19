@@ -28,17 +28,33 @@ static void set_uvs(int num, int pt_start, mms_uvn *uvns)
    PS2_ZONE_END(zu, "mm:uvs");
 }
 
+#ifdef DARK_PLATFORM_PS2
+// A segment chunk has ~10 vertices; a Malloc/Free pair per chunk cost more
+// than the lighting itself (~15 ms/s with a guard in view).  !mlbuf 0: old.
+int g_ps2MmLightBuf = 1;
+#define MM_LBUF 768
+static float mm_lbuf[MM_LBUF];
+#endif
+
 void handle_light_cback(int num,r3s_point *pts,mms_uvn *uvns,mxs_vector *loc)
 {
    int j;
    float *output;
+#ifdef DARK_PLATFORM_PS2
+   const int heap = !(g_ps2MmLightBuf && 3 * num <= MM_LBUF);
+#define MM_LALLOC(sz) (heap ? Malloc(sz) : mm_lbuf)
+#else
+#define MM_LALLOC(sz) Malloc(sz)
+#endif
    PS2_ZONE_BEGIN(zl);
 #ifdef DARK_PLATFORM_PS2
    PS2_ZONE_COUNT("mm:litverts", num);   // TEMP
 #endif
    if (mmd_rgb_lighting) {
-      output = Malloc(3 * num * sizeof(*output));
+      output = MM_LALLOC(3 * num * sizeof(*output));
+      PS2_ZONE_LAP(zl, "mm:lmalloc");   // TEMP
       mmd_light_cback(num, output, uvns, loc);
+      PS2_ZONE_LAP(zl, "mm:lcback");   // TEMP
       for (j=0; j < num; ++j) {
          g2s_point *g2p = (g2s_point *) &pts->grp;
          g2p->i = output[j*3+0];
@@ -47,13 +63,16 @@ void handle_light_cback(int num,r3s_point *pts,mms_uvn *uvns,mxs_vector *loc)
          pts = (r3s_point *) ((char *) pts + r3d_glob.cur_stride);
       }
    } else {
-      output = Malloc(num * sizeof(*output));
+      output = MM_LALLOC(num * sizeof(*output));
       mmd_light_cback(num, output, uvns, loc);
       for (j=0; j < num; ++j) {
          pts->grp.i = output[j];
          pts = (r3s_point *) ((char *) pts + r3d_glob.cur_stride);
       }
    }
+#ifdef DARK_PLATFORM_PS2
+   if (heap)
+#endif
    Free(output);
    PS2_ZONE_END(zl, "mm:light");
 }
@@ -260,6 +279,7 @@ void mm_transform_seg_any(mms_segment *s, int segment_index)
    // transform the viewer into object space now we can do dot prods
    // on pgon normals
    viewer = r3_get_view_in_obj();
+   PS2_ZONE_LAP(zseg, "mm:viewer");   // TEMP
 
    map=&mmd_mappings[s->map_start];
 
@@ -270,8 +290,10 @@ void mm_transform_seg_any(mms_segment *s, int segment_index)
       PS2_ZONE_BEGIN(zj);
       stretchy_joint_cback(mmd_model, s->joint_id, &trans, &q);
       PS2_ZONE_END(zj, "mm:joint");
+      PS2_ZONE_BEGIN(zo);   // TEMP
       r3_start_object_trans(&trans);
       r3_start_block();
+      PS2_ZONE_END(zo, "mm:objpush");
       for(i = 0; i < num_smatsegs; ++map, ++i)
       {
          mm_transform_weighted_data_chunk(&mmd_smatsegs[*map].data,viewer,&q);
@@ -284,9 +306,11 @@ void mm_transform_seg_any(mms_segment *s, int segment_index)
       PS2_ZONE_BEGIN(zj);
       joint_pos_cback(mmd_model, s->joint_id, &trans);
       PS2_ZONE_END(zj, "mm:joint");
+      PS2_ZONE_BEGIN(zo);   // TEMP
       // XXX should make this a start and stop function?
       r3_start_object_trans(&trans);
       r3_start_block();
+      PS2_ZONE_END(zo, "mm:objpush");
       for(i = 0; i < num_smatsegs; ++map, ++i)
       {
          mm_transform_data_chunk(&mmd_smatsegs[*map].data,viewer);
@@ -296,6 +320,7 @@ void mm_transform_seg_any(mms_segment *s, int segment_index)
       r3_end_object();
    }
 
+   PS2_ZONE_LAP(zseg, "mm:segbody");   // TEMP
    if (num_attachments)
       _mm_transform_attachments(&trans, segment_index);
    PS2_ZONE_END(zseg, "mm:seg");

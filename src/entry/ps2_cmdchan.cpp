@@ -38,6 +38,7 @@
 //   !earlyrej 0|1                   world polygon clip tests before the UVs
 //   !mdvu 0|1                       MD model polygons projected and batched on VU1
 //   !worldvu 0|1                    world polygon u/v and projection on VU1
+//   !mlbuf 0|1                      mesh lighting output in a fixed buffer
 //   !mtbatch 0|1                    world polygons batched per texture pair on VU1
 //   !propframe 0|1                  flush the render property cache every frame
 //   !propcache 0|1                  cache ObjHasRefs/ObjRenderType per frame
@@ -92,6 +93,7 @@ extern "C" int g_ps2OvSkip;   // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2EarlyReject;   // src/portal/ptdrawhw.c
 extern "C" int g_ps2MdVu;          // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2WorldVu;       // libsrc/lgd3d/ps2/gs_backend.c
+extern "C" int g_ps2MmLightBuf;    // libsrc/mm/xformseg.c
 extern "C" int g_ps2MtBatch;   // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2PropFrame;   // src/render/rendprop.cpp
 extern "C" void Ps2LgdSetSpr(int on);   // libsrc/lgd3d/legacy_primitives.c
@@ -226,6 +228,9 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "mtbatch")) {
       g_ps2MtBatch = std::atoi(p + 8);
       std::printf("[cmd] world polygon batching %d\n", g_ps2MtBatch);
+   } else if (!std::strcmp(op, "mlbuf")) {
+      g_ps2MmLightBuf = std::atoi(p + 6);
+      std::printf("[cmd] mesh light buffer %d\n", g_ps2MmLightBuf);
    } else if (!std::strcmp(op, "worldvu")) {
       g_ps2WorldVu = std::atoi(p + 8);
       std::printf("[cmd] world u/v on VU1 %d\n", g_ps2WorldVu);

@@ -6,6 +6,8 @@
 // $Header: r:/t2repos/thief2/src/render/mlight.c,v 1.18 2000/02/19 12:35:29 toml Exp $
 
 #include <stdlib.h>
+#include <stdio.h>
+#include <ps2zone.h>
 #include <md.h>
 #include <mlight.h>
 #include <matrix.h>
@@ -202,6 +204,7 @@ void ml_multi_light_cback(int num, float *out, ulong *norm,
       return;
    }
 
+   PS2_ZONE_BEGIN(zml);   // TEMP
    // set ambient for all lights
 #ifdef RGB_LIGHTING
    if (mld_multi_rgb) {
@@ -226,7 +229,9 @@ void ml_multi_light_cback(int num, float *out, ulong *norm,
 
 #if defined(DARK_PLATFORM_PS2) && defined(RGB_LIGHTING)
    if (g_ps2MlVertexMajor && num_near_light + num_far_light <= MAX_LIGHTS) {
+      PS2_ZONE_LAP(zml, "ml:objspace");   // TEMP
       ml_light_vertex_major(num, out, norm, norm_step, pmap, pmap_step, pts);
+      PS2_ZONE_LAP(zml, "ml:vmajor");   // TEMP
       goto clamp;
    }
 #endif
@@ -341,6 +346,7 @@ clamp:
       else if (out[j] < 0)
          out[j] = 0;
    }
+   PS2_ZONE_END(zml, "ml:clamp");   // TEMP
 }
 
 void ml_multi_light_obj(int which)
