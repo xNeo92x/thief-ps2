@@ -45,7 +45,26 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
-## 2026-12-19, night (start room 50-51 fps, was 40-42; measured on hardware)
+## 2026-12-19, late night (start room 51-52 fps; measured on hardware)
+
+- **Whole MD models from baked lists** (`md/render.c` `md_ps2_list_draw`,
+  `!mdlist`, default 1): each model's polygons are baked once (`mdb_*`,
+  48-slot cache keyed by model pointer and offsets) into corner lists
+  grouped by texture or by solid colour (point index | light index << 16,
+  u, v). A frame checks every point (in front, inside the 4x guard band),
+  converts the light values to GS colour quadwords once per light
+  (`lgd3d_ps2_md_list_colors`/`_solid`, `Ps2GsMdColorQw`), sets the state
+  once per group (`lgd3d_ps2_md_list_tex`, `Ps2GsMdListBegin`) and writes
+  the visible polygons (normal dot product) into the MD VU1 batch
+  (`Ps2GsMdListPoly`). No BSP walk: objects are drawn with the z test, and
+  models with blended materials, vcalls, wire polygons, blending or
+  alpha < 1 keep the old path. Torches have 17 untextured vcolour
+  polygons (the bowl), so solid groups are needed.
+- Image identical (`!gsshot`). Torch draw ~0.71 -> ~0.40 ms, `md:render`
+  ~70 -> ~32 ms/s, `o:draw` ~160 -> ~126 ms/s; 50-51 -> 51-52 fps.
+- Left per torch: `md:transform` ~135 us (points, lights, normals),
+  `md:render` ~125 us, object setup/light ~140 us.
+
 
 A PS2-own world draw instead of the engine's per-polygon one. Each part has
 a `!` toggle; images compared with `!gsshot` (1-2 edge pixels differ).

@@ -1544,6 +1544,94 @@ int lgd3d_ps2_world_list_fan(int n, r3s_point **ppl, const float *const *wp, con
                             fog_linear_table, fog_linear_distance);
 }
 
+// Whole models (md/render.c md_ps2_list_draw, gs_backend.c Ps2GsMdList*).
+// The colours of a model's lights for a textured polygon (as
+// ps2_md_colors), argb[nl] = unlit; 0 when the model must take the
+// per-polygon path (blending: the BSP order matters there).
+extern void Ps2GsMdColorQw(int n, const uint32 *argb, uint32 *qw);
+extern int Ps2GsMdListBegin(const float *proj, int fogLinear, float fogDist);
+
+int lgd3d_ps2_md_list_colors(int nl, const float *lit, int rgb, uint32 *qw)
+{
+   uint32 argb[512];
+   const uint32 c0 = 0xffffffffu;
+   int j;
+   if (!g_ps2MdVu || !ps2_md_proj_ok || lgd3d_punt_buffer || lgd3d_punt_d3d ||
+       lgd3d_blend || lgd3d_alpha != 255 || lgd3d_iterated_alpha || nl >= 512)
+      return 0;
+   if (rgb) {
+      for (j = 0; j < nl; ++j, lit += 3) {
+         int r, g, b;
+         r = (int)(255*lit[0]); if (r>255) r = 255; else if (r<0) r = 0;
+         g = (int)(255*lit[1]); if (g>255) g = 255; else if (g<0) g = 0;
+         b = (int)(255*lit[2]); if (b>255) b = 255; else if (b<0) b = 0;
+         argb[j] = PackColor(r, g, b, 255);
+      }
+   } else {
+      for (j = 0; j < nl; ++j) {
+         float i = lit[j];
+         if (i>1.0) i = 1.0;
+         make_scolor(&argb[j], c0, i);
+      }
+   }
+   argb[nl] = c0;
+   Ps2GsMdColorQw(nl + 1, argb, qw);
+   return 1;
+}
+
+// A model's texture group: lgd3d_ps2_md_poly's texture and state setup,
+// then the VU1 batch.  0: draw the group's polygons the usual way.
+int lgd3d_ps2_md_list_tex(grs_bitmap *bm)
+{
+   if (bm != ps2_md_bm || next_id != ps2_md_id || next_id < 0) {
+      g_tmgr->set_texture(bm);
+      ps2_md_bm = bm;
+      ps2_md_id = next_id;
+      ps2_md_mat = ResMaterialGet(bm) != NULL;
+   }
+   if (ps2_md_mat || lgd3d_blend || lgd3d_alpha != 255)
+      return 0;
+   prim_setup();
+   Flush();
+   ps2_md_proj[7] = (float)(fog_specular >> 24);
+   return Ps2GsMdListBegin(ps2_md_proj, fog_linear_table, fog_linear_distance);
+}
+
+// A model's group of untextured polygons in the current r3 colour: the
+// colour of each light (as ps2_md_colors without a texture), then the batch.
+int lgd3d_ps2_md_list_solid(int nl, const float *lit, int rgb, uint32 *qw)
+{
+   uint32 argb[512], c0;
+   int j;
+   if (lgd3d_blend || lgd3d_alpha != 255 || nl >= 512)
+      return 0;
+   SetPoly();
+   ps2_md_bm = NULL;
+   c0 = get_color();
+   if (rgb) {
+      const int rc = (c0 >> 16) & 255, gc = (c0 >> 8) & 255, bc = c0 & 255;
+      for (j = 0; j < nl; ++j, lit += 3) {
+         int r, g, b;
+         r = (int)(rc*lit[0]); if (r>255) r = 255;
+         g = (int)(gc*lit[1]); if (g>255) g = 255;
+         b = (int)(bc*lit[2]); if (b>255) b = 255;
+         argb[j] = PackColor(r, g, b, 255);
+      }
+   } else {
+      for (j = 0; j < nl; ++j) {
+         float i = lit[j];
+         if (i>1.0) i = 1.0;
+         make_scolor(&argb[j], c0, i);
+      }
+   }
+   argb[nl] = c0;
+   Ps2GsMdColorQw(nl + 1, argb, qw);
+   prim_setup();
+   Flush();
+   ps2_md_proj[7] = (float)(fog_specular >> 24);
+   return Ps2GsMdListBegin(ps2_md_proj, fog_linear_table, fog_linear_distance);
+}
+
 // The colours lgd3d_ps2_md_poly computes below, for the VU1 path.
 static void ps2_md_colors(int n, r3s_point **ppl, grs_bitmap *bm, const float *lit, int rgb,
                           uint32 *col)

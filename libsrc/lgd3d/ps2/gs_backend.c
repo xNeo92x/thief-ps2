@@ -1976,6 +1976,79 @@ int Ps2GsDrawMdPoly(int n, const float *const *pts, const float *uv, const uint3
    return 1;
 }
 
+// Whole MD models (md/render.c md_ps2_list_draw): per texture group one
+// Ps2GsMdListBegin (lgd3d state already applied), then each visible
+// polygon from the model's baked corner list.  A corner is 3 words: point
+// index | light index << 16, u, v; the point is read from the model's r3
+// buffer, the colour from a per-model table of GS colour quadwords.
+void Ps2GsMdColorQw(int n, const uint32_t *argb, uint32_t *qw)
+{
+   const uint8_t *vlut = G.vertLut, *alut = G.alphaLut;
+   int i;
+   for (i = 0; i < n; ++i, qw += 4) {
+      const uint32_t c = argb[i];
+      qw[0] = vlut[(c >> 16) & 255]; qw[1] = vlut[(c >> 8) & 255];
+      qw[2] = vlut[c & 255]; qw[3] = alut[c >> 24];
+   }
+}
+
+int Ps2GsMdListBegin(const float *proj, int fogLinear, float fogDist)
+{
+   sGsTex *base;
+   int luma = 0;
+   const sVuPass *pp;
+   if (!g_ps2MdVu || !g_ps2VuRaw || !V.on || !G.open) return 0;
+   base = G.st.tex[0];
+   if (M.open && M.base == base && !M.luma && M.fogLinear == fogLinear &&
+       M.fogDist == fogDist && M.fbp == G.fbp && M.fbw == G.fbw &&
+       V.cSx == G.sx && V.cSy == G.sy &&
+       (!base || (!base->dirty && (base->psm != GS_PSM_T8 || !base->clutDirty))) &&
+       md_proj_same(M.proj, proj) && st_same(&M.st, &G.st))
+      return 1;
+   pp = md_pass(base, &luma);
+   if (!pp) return 0;
+   vu_md_open(pp, fogLinear, fogDist, proj, base, luma);
+   ++G.statDraws;
+   PS2_ZONE_COUNT("gs:mlopen", 1);   // TEMP
+   return 1;
+}
+
+void Ps2GsMdListPoly(int n, const uint32_t *c, const uint8_t *pts, const unsigned long *ofs,
+                     const uint32_t *colQw)
+{
+   uint32_t vt[12] __attribute__((aligned(16)));
+   uint32_t *w;
+   int i;
+   if (!vu_md_room(n)) {   // batch full: a new one with the same state
+      int luma;
+      const sVuPass *pp;
+      float proj[8];
+      for (i = 0; i < 8; ++i) proj[i] = M.proj[i];
+      vu_md_close();
+      pp = md_pass(M.base, &luma);
+      if (!pp) return;
+      vu_md_open(pp, M.fogLinear, M.fogDist, proj, M.base, luma);
+   }
+   w = V.p;
+   vt[6] = vt[7] = 0;
+   for (i = 0; i < n; ++i, c += 3, w += 12) {
+      const uint32_t *pw = (const uint32_t *)(pts + ofs[c[0] & 0xffff]);
+      const uint32_t *cq = colQw + 4 * (c[0] >> 16);
+      uint64_t r0, r1, r2;
+      vt[0] = pw[0]; vt[1] = pw[1]; vt[2] = pw[2];
+      vt[3] = i ? 0u : (uint32_t)n;   // fan size on the fan's first corner
+      vt[4] = c[1]; vt[5] = c[2];
+      __asm__ volatile(
+         "lq %0, 0(%3)\n lq %1, 16(%3)\n lq %2, 0(%5)\n"
+         "sq %0, 0(%4)\n sq %1, 16(%4)\n sq %2, 32(%4)\n"
+         : "=&r"(r0), "=&r"(r1), "=&r"(r2)
+         : "r"(vt), "r"(w), "r"(cq) : "memory");
+   }
+   V.p = w;
+   M.n += n;
+   ++M.fans;
+}
+
 // Single texture (models, HUD, sprites): lgd3d vertices, 32 bytes each.
 int Ps2GsDrawLgd3d(const void *vertices, const unsigned short *indices, int count,
                    int fogLinear, float fogDist)

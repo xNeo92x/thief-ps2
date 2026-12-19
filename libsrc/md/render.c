@@ -8,6 +8,7 @@
  */
 
 #include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
 
 #include <md.h>
@@ -1054,6 +1055,256 @@ void md_set_illum(bool l)
 
 // Only render the model, assumes it has been transformed, and in fact,
 // only works then.
+#ifdef DARK_PLATFORM_PS2
+// ---- Whole models at once (`!mdlist`, default 1)
+// The engine walks a model's BSP tree per frame and hands each polygon to
+// r3/lgd3d with its own texture, state and batch checks (~6 us each).
+// With the z buffer on and nothing blended the order does not matter, so
+// each model's polygons are baked once into corner lists grouped by
+// texture, and a frame draws them group by group straight into VU1
+// batches: back-face test from the normal dot products, colours once per
+// light.  Models with other primitives, vcalls or blended materials, and
+// frames where a point is behind the camera or far off screen, take the
+// old path.
+int g_ps2MdList = 1;
+extern int lgd3d_ps2_md_list_colors(int nl, const float *lit, int rgb, uint32 *qw);
+extern int lgd3d_ps2_md_list_tex(grs_bitmap *bm);
+extern int lgd3d_ps2_md_list_solid(int nl, const float *lit, int rgb, uint32 *qw);
+extern void Ps2GsMdListPoly(int n, const uint32 *c, const uchar *pts, const ulong *ofs,
+                            const uint32 *colQw);
+
+#define MDB_SLOTS 48
+#define MDB_MAXP  1024
+typedef struct {
+   mds_model *m;
+   ushort verts, pgons;
+   ulong pgon_off, node_off;
+   int ok, hasTrans;
+   uint32 *words;     // groups: data, polys, words; polys: n|norm<<16, d, pgon, corners
+   int nwords;
+   uint32 use;
+} sMdBake;
+static sMdBake g_mdb[MDB_SLOTS];
+static uint32 g_mdbClock;
+static uint32 g_mdColQw[4 * 513] __attribute__((aligned(16)));
+static uint32 g_mdSolidQw[4 * 513] __attribute__((aligned(16)));
+// group key: texture index, or MDB_SOLID | colour mode | colour
+#define MDB_SOLID 0x80000000u
+
+typedef struct { uint32 key; ushort idx; ushort off; } sMdbPoly;
+static sMdbPoly g_mdbList[MDB_MAXP];
+static int g_mdbN, g_mdbBad;
+
+static void mdb_walk(uchar *n, int depth)
+{
+   int i, cnt = 0;
+   ushort *polys = NULL;
+   if (g_mdbBad) return;
+   if (depth > 64 || n < mdd.nodes ||
+       n >= (uchar *)mdd.model + mdd.model->mod_size) { g_mdbBad = 1; return; }
+   switch (*n) {
+      case MD_NODE_SUBOBJ:
+         mdb_walk(n + sizeof(mds_node_subobj), depth + 1);
+         return;
+      case MD_NODE_VCALL:
+         g_mdbBad = 100;
+         return;
+      case MD_NODE_CALL:
+         cnt = n_call(n)->pgons_before + n_call(n)->pgons_after;
+         polys = n_call(n)->polys;
+         mdb_walk((uchar *)mdd.nodes + n_call(n)->node_call, depth + 1);
+         break;
+      case MD_NODE_SPLIT:
+         cnt = n_split(n)->pgons_before + n_split(n)->pgons_after;
+         polys = n_split(n)->polys;
+         mdb_walk((uchar *)mdd.nodes + n_split(n)->node_behind, depth + 1);
+         mdb_walk((uchar *)mdd.nodes + n_split(n)->node_front, depth + 1);
+         break;
+      case MD_NODE_RAW:
+         cnt = n_raw(n)->num;
+         polys = n_raw(n)->polys;
+         break;
+      default:
+         g_mdbBad = 1;
+         return;
+   }
+   for (i = 0; i < cnt && !g_mdbBad; ++i) {
+      ushort off = polys[i];
+      mds_pgon *p = (mds_pgon *)(mdd.pgons + off);
+      if (!md_pgon_valid(p)) continue;   // never drawn
+      const int prim = p->type & MD_PGON_PRIM_MASK, cm = p->type & MD_PGON_COLOR_MASK;
+      if (!(prim == MD_PGON_PRIM_TMAP ||
+            (prim == MD_PGON_PRIM_SOLID && (cm == MD_PGON_COLOR_PAL || cm == MD_PGON_COLOR_VCOL))) ||
+          p->num > 16 || g_mdbN == MDB_MAXP) { g_mdbBad = 2 + prim * 10; return; }
+      g_mdbList[g_mdbN].key = prim == MD_PGON_PRIM_TMAP ? p->data :
+                              MDB_SOLID | ((uint32)cm << 16) | p->data;
+      g_mdbList[g_mdbN].idx = (ushort)g_mdbN;
+      g_mdbList[g_mdbN].off = off;
+      ++g_mdbN;
+   }
+}
+
+static int mdb_compare(const void *a, const void *b)
+{
+   const sMdbPoly *x = (const sMdbPoly *)a, *y = (const sMdbPoly *)b;
+   if (x->key != y->key) return x->key < y->key ? -1 : 1;
+   return x->idx - y->idx;
+}
+
+static void mdb_bake(sMdBake *b, mds_model *m)
+{
+   const int nl = (m->norm_off - m->light_off) / sizeof(mds_light);
+   int i, j, words, g;
+   uint32 *w;
+   b->ok = 0; b->hasTrans = 0; b->words = NULL;
+   g_mdbN = g_mdbBad = 0;
+   mdb_walk((uchar *)mdd.nodes, 0);
+   if (g_mdbBad || !g_mdbN || nl >= 512) {   // TEMP print
+      printf("[mdb] %.8s not baked: bad %d polys %d lights %d\n", m->name, g_mdbBad, g_mdbN, nl);
+      return;
+   }
+   qsort(g_mdbList, g_mdbN, sizeof(g_mdbList[0]), mdb_compare);
+   words = 1;
+   for (i = 0; i < g_mdbN; ++i) {
+      mds_pgon *p = (mds_pgon *)(mdd.pgons + g_mdbList[i].off);
+      words += 3 + 3 * p->num + 3;   // + a group header at most per polygon
+   }
+   w = b->words = (uint32 *)Malloc(words * sizeof(uint32));
+   if (!w) return;
+   w[0] = 0;
+   g = -1;
+   j = 1;
+   for (i = 0; i < g_mdbN; ++i) {
+      mds_pgon *p = (mds_pgon *)(mdd.pgons + g_mdbList[i].off);
+      int k, n = p->num;
+      float d = p->d;
+      if (g < 0 || w[g] != g_mdbList[i].key) {
+         g = j; j += 3;
+         w[g] = g_mdbList[i].key; w[g + 1] = 0; w[g + 2] = 0;
+         ++w[0];
+      }
+      if (md_has_alpha(m)) {
+         mds_pgon_aux *a = (mds_pgon_aux *)(&p->verts[n *
+            ((p->type & MD_PGON_PRIM_MASK) == MD_PGON_PRIM_TMAP ? 3 : 2)]);
+         if (a->mat < m->mats && md_amat(m, a->mat)->trans > 0) b->hasTrans = 1;
+      }
+      w[j] = (uint32)n | ((uint32)p->norm << 16);
+      memcpy(&w[j + 1], &d, 4);
+      w[j + 2] = g_mdbList[i].off;
+      j += 3;
+      for (k = 0; k < n; ++k, j += 3) {
+         uint32 li = (p->type & MD_PGON_LIGHT_ON) ? p->verts[n + k] : (uint32)nl;
+         if (li > (uint32)nl) li = nl;
+         w[j] = p->verts[k] | (li << 16);
+         if ((p->type & MD_PGON_PRIM_MASK) == MD_PGON_PRIM_TMAP) {
+            memcpy(&w[j + 1], &mdd.uvs[p->verts[2 * n + k]].u, 4);
+            memcpy(&w[j + 2], &mdd.uvs[p->verts[2 * n + k]].v, 4);
+         } else
+            w[j + 1] = w[j + 2] = 0;
+      }
+      ++w[g + 1];
+      w[g + 2] += 3 + 3 * n;
+   }
+   b->nwords = j;
+   b->ok = 1;
+}
+
+static sMdBake *mdb_get(mds_model *m)
+{
+   sMdBake *b, *old = &g_mdb[0];
+   int i;
+   ++g_mdbClock;
+   for (i = 0; i < MDB_SLOTS; ++i) {
+      b = &g_mdb[i];
+      if (b->m == m && b->verts == m->verts && b->pgons == m->pgons &&
+          b->pgon_off == m->pgon_off && b->node_off == m->node_off) {
+         b->use = g_mdbClock;
+         return b;
+      }
+      if (b->use < old->use) old = b;
+   }
+   b = old;
+   if (b->words) Free(b->words);
+   b->m = m; b->verts = m->verts; b->pgons = m->pgons;
+   b->pgon_off = m->pgon_off; b->node_off = m->node_off;
+   b->use = g_mdbClock;
+   PS2_ZONE_COUNT("md:bake", 1);   // TEMP
+   mdb_bake(b, m);
+   return b;
+}
+
+static int md_ps2_list_draw(mds_model *m)
+{
+   sMdBake *b;
+   const uint32 *w;
+   int i, g, groups, nl;
+   float gx, gy;
+   if (!g_ps2MdList || !g_r3Ps2Lgd3d || pgon_callback != md_render_pgon || render_pgon_callback ||
+       mdd_type_and != 0xff || mdd_type_or ||
+       (mdd_tmap_mode != R3_PL_TEXTURE && mdd_tmap_mode != R3_PL_TEXTURE_LINEAR) ||
+       r3_get_space() != R3_PROJECT_SPACE) {
+      PS2_ZONE_COUNT("ml:rstate", 1);   // TEMP
+      return 0;
+   }
+   b = mdb_get(m);
+   if (!b->ok || (b->hasTrans && mdd.use_alpha)) {
+      PS2_ZONE_COUNT(!b->ok ? "ml:rbake" : "ml:rtrans", 1);   // TEMP
+      return 0;
+   }
+   // every point in front and within the GS guard band (4 half-screens)
+   gx = 4.0f * r3d_glob.x_clip; gy = 4.0f * r3d_glob.y_clip;
+   for (i = 0; i < m->verts; ++i) {
+      const r3s_point *pt = md_buff_point(i);
+      if (pt->ccodes) {
+         const float z = pt->p.z;
+         if ((pt->ccodes & 16) ||   // R3C_BEHIND
+             pt->p.x > gx * z || pt->p.x < -gx * z || pt->p.y > gy * z || pt->p.y < -gy * z) {
+            PS2_ZONE_COUNT("ml:rclip", 1);   // TEMP
+            return 0;
+         }
+      }
+   }
+   nl = (m->norm_off - m->light_off) / sizeof(mds_light);
+   if (!lgd3d_ps2_md_list_colors(nl, mdd.buff_lights, mdd_rgb_lighting, g_mdColQw)) {
+      PS2_ZONE_COUNT("ml:rcolor", 1);   // TEMP
+      return 0;
+   }
+   PS2_ZONE_COUNT("ml:draw", 1);   // TEMP
+   w = b->words;
+   groups = (int)w[0];
+   w += 1;
+   for (g = 0; g < groups; ++g) {
+      const int polys = (int)w[1], len = (int)w[2];
+      const uint32 key = w[0];
+      const uint32 *col = g_mdColQw, *q = w + 3;
+      int ok;
+      if (key & MDB_SOLID) {
+         const int data = key & 0xffff;
+         r3_set_color((key >> 16 & MD_PGON_COLOR_MASK) == MD_PGON_COLOR_PAL ? data :
+                      mdd_vcolor_tab[data]);
+         ok = lgd3d_ps2_md_list_solid(nl, mdd.buff_lights, mdd_rgb_lighting, g_mdSolidQw);
+         col = g_mdSolidQw;
+      } else
+         ok = lgd3d_ps2_md_list_tex(mdd_vtext_tab[key]);
+      for (i = 0; i < polys; ++i) {
+         const int n = (int)(q[0] & 0xffff);
+         float d;
+         memcpy(&d, &q[1], 4);
+         if (mdd.buff_norms[q[0] >> 16] + d > 0.0f) {
+            if (ok)
+               Ps2GsMdListPoly(n, q + 3, (const uchar *)mdd.buff_points, mdd_index_table, col);
+            else
+               md_render_pgon((mds_pgon *)(mdd.pgons + q[2]));
+         }
+         q += 3 + 3 * n;
+      }
+      w += 3 + len;
+   }
+   g_mdDirectUsed = 1;
+   return 1;
+}
+#endif
+
 void md_render_only(mds_model *m,mds_parm pm[])
 {
 
@@ -1071,8 +1322,8 @@ void md_render_only(mds_model *m,mds_parm pm[])
    lgd3d_ps2_md_begin();
    lgd3d_ps2_md_proj(r3_get_space() == R3_PROJECT_SPACE, r3d_x_off, r3d_y_off);
    g_mdDirectUsed = 0;
+   if (!md_ps2_list_draw(m))
 #endif
-   
    // render first node of first object
    if (render_b2f) 
       render_node_b2f((uchar *)mdd.nodes);
