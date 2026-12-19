@@ -234,6 +234,9 @@ bool FindDataRoot(const char *requested, const char *executableDir)
 
 int main(int argc, char *argv[])
 {
+   // Performance counters left running by an earlier program (they survive
+   // a ps2link restart) raise an unhandled exception when they overflow.
+   __asm__ volatile("mtps $0, 0\n sync.p\n mtpc $0, 0\n mtpc $0, 1\n sync.p");
    // Run the game below the audio mixer thread (priority 32) so mixing
    // preempts long frames instead of underrunning.
    ChangeThreadPriority(GetThreadId(), 64);

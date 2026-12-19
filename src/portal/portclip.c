@@ -152,6 +152,58 @@ ClipData *PortalClipFromPolygonNaive(int n, r3s_phandle *p, ClipData *clipsrc)
    return result;
 }
 
+#ifdef DARK_PLATFORM_PS2
+// PortalClipFromPolygonNaive in two steps (portal.c portal summaries):
+// the octagon of the polygon (l, r, t, b, tl, br, bl, tr, rounded), taken
+// while its points are in the cache, and later its intersection with the
+// cell's region.  Same arithmetic, same result.
+void PortalClipOctagon(int n, r3s_phandle *p, fix *o)
+{
+   fix l, r, t, b, tl, tr, br, bl;
+   int i;
+   l = r = p[0]->grp.sx;
+   t = b = p[0]->grp.sy;
+   for (i=1; i < n; ++i) {
+      if (p[i]->grp.sx < l) l = p[i]->grp.sx;
+      else if (p[i]->grp.sx > r) r = p[i]->grp.sx;
+      if (p[i]->grp.sy < t) t = p[i]->grp.sy;
+      else if (p[i]->grp.sy > b) b = p[i]->grp.sy;
+   }
+   tl = br = p[0]->grp.sy + p[0]->grp.sx;
+   tr = bl = p[0]->grp.sx - p[0]->grp.sy;
+   for (i=1; i < n; ++i) {
+      fix xy = p[i]->grp.sx + p[i]->grp.sy;
+      fix yx = p[i]->grp.sx - p[i]->grp.sy;
+      if (xy < tl) tl = xy;
+      else if (xy > br) br = xy;
+      if (yx < bl) bl = yx;
+      else if (yx > tr) tr = yx;
+   }
+   o[0] = ROUND_DOWN(l);  o[1] = ROUND_UP(r);
+   o[2] = ROUND_DOWN(t);  o[3] = ROUND_UP(b);
+   o[4] = ROUND_DOWN(tl); o[5] = ROUND_UP(br);
+   o[6] = ROUND_DOWN(bl); o[7] = ROUND_UP(tr);
+}
+
+ClipData *PortalClipFromOctagon(const fix *o, ClipData *clipsrc)
+{
+   ClipData *result;
+   fix l, r, t, b, tl, br, bl, tr;
+   l = Max(o[0], clipsrc->l);   r = Min(o[1], clipsrc->r);
+   if (l >= r) return NULL;
+   t = Max(o[2], clipsrc->t);   b = Min(o[3], clipsrc->b);
+   if (t >= b) return NULL;
+   tl = Max(o[4], clipsrc->tl); br = Min(o[5], clipsrc->br);
+   if (tl >= br) return NULL;
+   bl = Max(o[6], clipsrc->bl); tr = Min(o[7], clipsrc->tr);
+   if (bl >= tr) return NULL;
+   result = ClipAlloc();
+   result->l = l; result->r = r; result->t = t; result->b = b;
+   result->tl = tl; result->tr = tr; result->bl = bl; result->br = br;
+   return result;
+}
+#endif
+
 // instead of turning the polygon into an octagon and clipping those,
 // we directly clip the polygon by the octagon, and then turn the result
 // into an octagon.  this is a tighter bounds.  We could do better if

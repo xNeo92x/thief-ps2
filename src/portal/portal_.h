@@ -29,6 +29,7 @@ struct port_render_data
    int outgoing_portal_offset;
    int need_clip;
    int sorted_index;
+   void *psum;          // PS2: portal summaries (portal.c), NULL = none
 };
 
 #define CLIP_DATA(x)   ((x)->render_data->clip)

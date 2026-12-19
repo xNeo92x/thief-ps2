@@ -92,6 +92,10 @@ static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src)
    for (i = 0; i < n; ++i, d += stride, s += 12) {
       uint64_t t0, t1, t2;
       __asm__ volatile(
+         // prefetch: the destination lines (a write miss otherwise
+         // stalls) and the source a few points ahead
+         "pref    0, 128(%4)\n"
+         "pref    0, 96(%3)\n"
          // load x, y, z (possibly unaligned) into vf1
          "ulw     %0, 0(%3)\n"
          "ulw     %1, 4(%3)\n"

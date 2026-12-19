@@ -45,6 +45,30 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## 2026-12-19, night (start room 52-53 fps; measured on hardware)
+
+- **Cache misses measured** (EE performance counters, TEMP `[pc]`/`[pcz]`
+  in portal.c): the traversal had ~8400 D-cache misses per frame against
+  ~1800 I-cache misses. Per step: vertex transform ~3.8 per vertex, portal
+  extent ~11 per portal, `examine` ~24 per cell. A cell's points are
+  transformed when it is reached but its portals are clipped only when it
+  is explored, after other cells have evicted them. Counters must be
+  stopped after use: one that reaches bit 31 raises an exception nothing
+  handles (a hang in the menu), and they survive a ps2link restart, so
+  `main` stops them at boot.
+- **Portal summaries** (`portal.c` `make_portal_summaries`, `!psum`,
+  default 2): right after a cell's transform each portal's back-face
+  result and its screen octagon are stored; exploring intersects the
+  octagon with the cell's region (`PortalClipFromOctagon`, portclip.c).
+  Mode 1 clips with r3 first (exact), mode 2 takes the unclipped corners
+  for portals in front and inside the 4x guard band (never smaller, about
+  the same cells), rejects portals off one side, and clips the rest. Water
+  portals keep the old path. Image identical; `p:traverse` ~2.7 -> ~2.3 ms
+  per frame. Mode 1 alone saved only ~0.15 ms: r3 clipping costs ~3.5 us
+  per portal even with warm data.
+- VU0 cell transform prefetches source and destination
+  (`xfrmproj.c`): its D-cache misses halved, ~23 -> ~20 ms/s.
+
 ## 2026-12-19, late night (start room 51-52 fps; measured on hardware)
 
 - **Whole MD models from baked lists** (`md/render.c` `md_ps2_list_draw`,

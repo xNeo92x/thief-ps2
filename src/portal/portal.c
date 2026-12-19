@@ -226,6 +226,158 @@ extern void init_portal_shading(int dark, int light);
 extern void init_background_hack(void);
 extern BOOL g_lgd3d;
 
+#ifdef DARK_PLATFORM_PS2
+// TEMP: EE performance counters around traversal and world draw.  PCR0
+// counts I-cache misses (event 6), PCR1 D-cache misses (event 6); per
+// second "[pc]" prints misses and cycles of each part.
+static unsigned pc_read0(void) { unsigned v; __asm__ volatile("mfpc %0, 0" : "=r"(v)); return v; }
+static unsigned pc_read1(void) { unsigned v; __asm__ volatile("mfpc %0, 1" : "=r"(v)); return v; }
+static unsigned pc_cyc(void) { unsigned v; __asm__ volatile("mfc0 %0, $9" : "=r"(v)); return v; }
+static struct { unsigned i, d, c, n; } g_pc[2];
+// per-step D-cache misses inside the traversal (pcz_*)
+#define PCZ_N 6
+static const char *const g_pczName[PCZ_N] = { "xform", "clipinfo", "examine", "vis", "addrest", "select" };
+static unsigned g_pcz[PCZ_N], g_pczC[PCZ_N];
+typedef struct { unsigned d, c; } sPcz;
+static inline void pcz_begin(sPcz *z) { __asm__ volatile("mfpc %0, 1" : "=r"(z->d)); __asm__ volatile("mfc0 %0, $9" : "=r"(z->c)); }
+static inline void pcz_end(sPcz *z, int k)
+{
+   unsigned d, c;
+   __asm__ volatile("mfpc %0, 1" : "=r"(d)); __asm__ volatile("mfc0 %0, $9" : "=r"(c));
+   g_pcz[k] += (d - z->d) & 0x7fffffff; g_pczC[k] += c - z->c;
+}
+static unsigned g_pcT[3];
+// The counters run only between pc_begin and pc_end and start from 0: a
+// counter that reaches bit 31 raises a performance counter exception that
+// nothing handles (the EE locks up; they also keep running across a
+// ps2link restart).
+static void pc_begin(void)
+{
+   const unsigned pccr = (1u << 31) | (6u << 15) | (0xFu << 11) | (6u << 5) | (0xFu << 1);
+   __asm__ volatile("mtps $0, 0\n sync.p\n mtpc $0, 0\n mtpc $0, 1\n sync.p\n"
+                    "mtps %0, 0\n sync.p" : : "r"(pccr));
+   g_pcT[0] = 0; g_pcT[1] = 0; g_pcT[2] = pc_cyc();
+}
+static void pc_stop(void)
+{
+   __asm__ volatile("mtps $0, 0\n sync.p\n mtpc $0, 0\n mtpc $0, 1\n sync.p");
+}
+static void pc_end(int k)
+{
+   static unsigned last;
+   const unsigned c = pc_cyc();
+   g_pc[k].i += (pc_read0() - g_pcT[0]) & 0x7fffffff;
+   g_pc[k].d += (pc_read1() - g_pcT[1]) & 0x7fffffff;
+   pc_stop();
+   g_pc[k].c += c - g_pcT[2];
+   ++g_pc[k].n;
+   if (k == 1 && c - last > 294912000u) {
+      last = c;
+      printf("[pc] traverse: imiss %u dmiss %u ms %u; draw: imiss %u dmiss %u ms %u (per s)\n",
+             g_pc[0].i, g_pc[0].d, g_pc[0].c / 294912u, g_pc[1].i, g_pc[1].d, g_pc[1].c / 294912u);
+      {
+         int k;
+         printf("[pcz] dmiss/ms:");
+         for (k = 0; k < PCZ_N; ++k)
+            printf(" %s=%u/%u", g_pczName[k], g_pcz[k], g_pczC[k] / 294912u);
+         printf("\n");
+         memset(g_pcz, 0, sizeof(g_pcz)); memset(g_pczC, 0, sizeof(g_pczC));
+      }
+      memset(g_pc, 0, sizeof(g_pc));
+   }
+}
+#endif
+
+#ifdef DARK_PLATFORM_PS2
+// ---- Portal summaries (`!psum`, default 1)
+// A cell's points are transformed when the cell is first reached, but its
+// portals are clipped only when it is explored, after other cells have
+// evicted those points from the 8 KB data cache (~11 misses per portal).
+// So right after the transform each portal's back-face result and the
+// octagon of its clipped polygon (r3_clip_polygon in the clip mode
+// explore_portals will use) are stored; exploring then intersects the
+// octagon with the cell's region (portclip.c, identical arithmetic).
+// Portals into or out of water keep the old path (their clipped points
+// set the haze depth).
+typedef struct {
+   fix o[8];
+   uchar vis, ok;
+} sPortSum;
+#define PSUM_POOL 4096
+static sPortSum g_psum[PSUM_POOL];
+static int g_psumUsed;
+int g_ps2PortalSum = 2;   // 1: exact (r3 clipping), 2: guard-band portals unclipped
+extern void PortalClipOctagon(int n, r3s_phandle *p, fix *o);
+extern ClipData *PortalClipFromOctagon(const fix *o, ClipData *clipsrc);
+#define PSUM(x) ((sPortSum *)(x)->render_data->psum)
+
+static void make_portal_summaries(PortalCell *r)
+{
+   const int np = r->num_portal_polys, need = NEED_CLIP(r);
+   PortalPolygonCore *p = r->portal_poly_list;
+   int v = r->portal_vertex_list, k;
+   sPortSum *s;
+   r->render_data->psum = NULL;
+   if (!g_ps2PortalSum || g_psumUsed + np > PSUM_POOL)
+      return;
+   s = &g_psum[g_psumUsed];
+   g_psumUsed += np;
+   r->render_data->psum = s;
+   const int oldmode = r3_get_clipmode();
+   r3_set_clipmode(need ? R3_CLIP : R3_NO_CLIP);   // as explore_portals
+   for (k = 0; k < np; ++k, ++s, v += p->num_vertices, ++p) {
+      const int n = p->num_vertices;
+      s->vis = (uchar)!!check_surface_visible(r, p, v);
+      s->ok = 0;
+      if (s->vis && !p->clut_id && n <= 32) {
+         // PortalGetClipInfo's clipping, then the octagon of the result
+         r3s_phandle pv[32], *q;
+         const uchar *vl = r->vertex_list + v;
+         int i, m;
+         ulong c_or = 0, c_and = ~0ul;
+         for (i = 0; i < n; ++i) {
+            pv[i] = &POINTS(r)[vl[i]];
+            c_or |= pv[i]->ccodes;
+            c_and &= pv[i]->ccodes;
+         }
+         if (need && c_or && g_ps2PortalSum > 1) {
+            if (c_and) {   // all off one side: r3_clip_polygon leaves nothing
+               s->ok = 2;
+               continue;
+            }
+            if (!(c_or & R3C_BEHIND)) {
+               // In front and inside the guard band (valid 16.16 screen
+               // coordinates): the octagon of the unclipped corners.  With
+               // the cell's region (inside the screen) it contains the
+               // clipped polygon's octagon: the same cells or rarely one
+               // more are explored, never fewer.  `!psum 1`: exact.
+               const float gx = 4.0f * r3d_glob.x_clip, gy = 4.0f * r3d_glob.y_clip;
+               for (i = 0; i < n; ++i) {
+                  const float z = pv[i]->p.z;
+                  if (pv[i]->p.x > gx * z || pv[i]->p.x < -gx * z ||
+                      pv[i]->p.y > gy * z || pv[i]->p.y < -gy * z)
+                     break;
+               }
+               if (i == n) {
+                  PortalClipOctagon(n, pv, s->o);
+                  s->ok = 1;
+                  continue;
+               }
+            }
+         }
+         m = r3_clip_polygon(n, pv, &q);
+         if (m <= 2)
+            s->ok = 2;   // clipped away: no extent
+         else {
+            PortalClipOctagon(m, q, s->o);
+            s->ok = 1;
+         }
+      }
+   }
+   r3_set_clipmode(oldmode);
+}
+#endif
+
 ///// examine all portals in region /////
 
 void add_region(int, ClipData *c, PortalCell *src, PortalPolygonCore *port);
@@ -272,6 +424,9 @@ void explore_portals(PortalCell *r)
    */
 
    cur_ph = POINTS(r);
+#ifdef DARK_PLATFORM_PS2
+   const sPortSum *ps = PSUM(r);
+#endif
 
    r3_start_block();
    r3_set_clipmode(NEED_CLIP(r) ? R3_CLIP : R3_NO_CLIP);
@@ -285,12 +440,27 @@ void explore_portals(PortalCell *r)
       PS2_ZONE_COUNT("p:portals", 1);   // TEMP
       PS2_ZONE_BEGIN(zv);   // TEMP
       {
-      const int vis = check_surface_visible(r, p, v);
+      sPcz pz;
+      int vis;
+      pcz_begin(&pz);
+#ifdef DARK_PLATFORM_PS2
+      vis = ps ? ps->vis : check_surface_visible(r, p, v);
+#else
+      vis = check_surface_visible(r, p, v);
+#endif
+      pcz_end(&pz, 3);
       PS2_ZONE_END(zv, "p:vis");
       if (vis) {   // if we can see through portal
          ClipData *portal_extent;             // get 2d extents of portal
          PS2_ZONE_BEGIN(zc);
+         pcz_begin(&pz);
+#ifdef DARK_PLATFORM_PS2
+         if (ps && ps->ok)
+            portal_extent = ps->ok == 1 ? PortalClipFromOctagon(ps->o, clip) : NULL;
+         else
+#endif
          portal_extent = PortalGetClipInfo(r, p, v, clip);
+         pcz_end(&pz, 1);
          PS2_ZONE_END(zc, "p:clipinfo");
          if (portal_extent) {                 // clip against cell's visibility
             STAT_INC(port_traverse);          // if visible, go through it
@@ -322,6 +492,9 @@ void explore_portals(PortalCell *r)
       }
       v += p->num_vertices;
       ++p;
+#ifdef DARK_PLATFORM_PS2
+      if (ps) ++ps;
+#endif
    }
    r3_end_block();
    END_PROF;
@@ -992,6 +1165,9 @@ void examine_portals(PortalCell *r)
    int v = r->portal_vertex_list;
    r3s_point *old_ph = cur_ph;
    PortalCellRenderData *z = r->render_data;
+#ifdef DARK_PLATFORM_PS2
+   const sPortSum *ps = PSUM(r);
+#endif
 
    // don't bother putting us on the 0count list
 
@@ -1009,7 +1185,11 @@ void examine_portals(PortalCell *r)
          if (!IS_VISITED(p->destination)) {
             ++z->num_unexplored_entries;
          }
-      } else if (check_surface_visible(r, p, v)) {
+      } else if (
+#ifdef DARK_PLATFORM_PS2
+                 ps ? ps[r->num_portal_polys - 1 - n].vis :
+#endif
+                 check_surface_visible(r, p, v)) {
          if (outgoing < MAX_ACTIVE_REGIONS * AVERAGE_PORTALS_PER_CELL) {
             ++z->num_outgoing_portals;
             outgoing_portals[outgoing++] = p->destination;
@@ -1143,9 +1323,18 @@ bool setup_cell(PortalCell *r)
    POINTS(r) = alloc_cell_points(r->num_vertices);
    PS2_ZONE_LAP(zs, "p:cellmalloc");
    PS2_ZONE_COUNT("p:cellverts", r->num_vertices);   // TEMP
+   {
+   sPcz pz;
+   pcz_begin(&pz);
    r3_transform_block(r->num_vertices, POINTS(r), r->vpool);
+   pcz_end(&pz, 0);
+   }
    PS2_ZONE_LAP(zs, "p:cellxform");
    NEED_CLIP(r) = skip_clip ? r3d_ccodes_or : 1;
+#ifdef DARK_PLATFORM_PS2
+   make_portal_summaries(r);
+   PS2_ZONE_LAP(zs, "p:psum");
+#endif
 
    m = 0;
 
@@ -1153,7 +1342,12 @@ bool setup_cell(PortalCell *r)
       m += POINTS(r)[i].p.z;
    DIST(r) = m / r->num_vertices;
 
+   {
+   sPcz pz;
+   pcz_begin(&pz);
    examine_portals(r);
+   pcz_end(&pz, 2);
+   }
    PS2_ZONE_END(zs, "p:examine");
 
    END_PROF;
@@ -1401,6 +1595,9 @@ void portal_traverse_scene(int cell)
 
    r_rdata = 0;  // clear count of used cells
    outgoing = 0; // clear count of used outgoing portal list
+#ifdef DARK_PLATFORM_PS2
+   g_psumUsed = 0;
+#endif
 
      // initialize the list of unexplored regions
      // pass in the region containing the camera
@@ -1415,7 +1612,12 @@ void portal_traverse_scene(int cell)
 
         // find the next region to explore (roughly front-to-back)
       PS2_ZONE_BEGIN(zs);
+      {
+      sPcz pz;
+      pcz_begin(&pz);
       off = select_next_region();
+      pcz_end(&pz, 5);
+      }
       PS2_ZONE_END(zs, "p:select");
       n = active_regions[off];
 
@@ -1724,6 +1926,7 @@ BOOL bRenderNewSky = FALSE;
 int g_ps2ObjHide = 1;   // !objhide 0 skips check_for_object_hiding
 #endif
 
+
 void portal_render_scene(Position *pos, float zoom)
 {  PROF
    Location *loc = &pos->loc;
@@ -1786,7 +1989,13 @@ void portal_render_scene(Position *pos, float zoom)
    // do the traversal of all visible cells
    {
    PS2_ZONE_BEGIN(z);
+#ifdef DARK_PLATFORM_PS2
+   pc_begin();
+#endif
    portal_traverse_scene(cell);
+#ifdef DARK_PLATFORM_PS2
+   pc_end(0);
+#endif
    PS2_ZONE_END(z, "p:traverse");
    }
 
@@ -1898,6 +2107,9 @@ void portal_render_scene(Position *pos, float zoom)
    stat_num_render_ms = portal_get_time();
 #endif
    PS2_ZONE_BEGIN(zDraw);
+#ifdef DARK_PLATFORM_PS2
+   pc_begin();
+#endif
    if (portal_render_back_to_front()) {
       if (g_lgd3d && portal_true_two_pass) {
          for(i=r_sorted_count-1; i >= 0; --i) {
@@ -1963,6 +2175,9 @@ void portal_render_scene(Position *pos, float zoom)
    }
 #ifdef STATS_ON
    stat_num_render_ms = portal_get_time() - stat_num_render_ms;
+#endif
+#ifdef DARK_PLATFORM_PS2
+   pc_end(1);
 #endif
    PS2_ZONE_END(zDraw, "p:draw");
 
