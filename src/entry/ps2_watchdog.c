@@ -128,6 +128,8 @@ void Ps2FnRingDump(void)
 #define ZONES 512   // was full at 256 (new zones were silently dropped)
 static struct { const char *key, *name; uint32_t cycles, calls, dmiss; } g_zones[ZONES];
 
+int g_ps2ZoneOn = 1;
+
 void Ps2ZoneAddDm(int slot, int dmiss)
 {
    if (slot >= 0 && slot < ZONES && dmiss > 0)
@@ -137,11 +139,16 @@ void Ps2ZoneAddDm(int slot, int dmiss)
 void Ps2ZoneAddN(const char *name, uint32_t cycles, uint32_t calls)
 {
    int i;
+   if (!g_ps2ZoneOn) return;
    for (i = 0; i < ZONES && g_zones[i].name; ++i)
       if (g_zones[i].key == name) goto found;
    for (i = 0; i < ZONES; ++i) {
       if (!g_zones[i].name || !strcmp(g_zones[i].name, name)) {
-         if (!g_zones[i].name) { g_zones[i].name = strdup(name); g_zones[i].key = name; }
+         if (!g_zones[i].name) g_zones[i].name = strdup(name);
+         // Each loop mode has its own copy of a client's name: keep the
+         // caller's pointer, else every call of the game mode's clients
+         // scanned all ~360 entries (and the 8 KB D-cache) before strcmp.
+         g_zones[i].key = name;
          goto found;
       }
    }
@@ -156,6 +163,7 @@ void Ps2ZoneAdd(const char *name, uint32_t cycles) { Ps2ZoneAddN(name, cycles, 1
 void Ps2ZoneAddAt(int *slot, const char *name, uint32_t cycles, uint32_t calls)
 {
    int i = *slot;
+   if (!g_ps2ZoneOn) return;
    if (i < 0) {
       for (i = 0; i < ZONES; ++i)
          if (!g_zones[i].name || !strcmp(g_zones[i].name, name)) {

@@ -47,6 +47,7 @@
 #include <weapbow.h>   // PlayerArrow()
 #include <drkrutil.h>  // dark rendering utilities
 
+#include <ps2zone.h>   // TEMP (PS2 only): dk:* zones
 #include <dbmem.h>     // must be last header
 
 // hold old portal render call, if we need it
@@ -104,6 +105,7 @@ static const float fInvTime = 1.000f/1000.000f;
 // the actual portal object callback for Dark
 static void dark_render_object(ObjID o, uchar *clut, ulong fragment)
 {
+   PS2_ZONE_BEGIN(zk);   // TEMP
    Camera* cam = PlayerCamera();  // @TODO: pass this in?
    mxs_vector *loc = ObjPosGetLocVector(o);
    ObjID attached_obj=OBJ_NULL;
@@ -156,6 +158,7 @@ static void dark_render_object(ObjID o, uchar *clut, ulong fragment)
          return;   // with bitwise or of Zero, then skip it, ack
 #endif
 
+   PS2_ZONE_LAP(zk, "dk:pre");   // TEMP
 #ifndef OLD_PICK_METHOD
    if (fragment == OBJ_SPLIT_OTHER)
       goto skip_pick;
@@ -170,15 +173,19 @@ static void dark_render_object(ObjID o, uchar *clut, ulong fragment)
 #endif
 
 skip_pick:
+   PS2_ZONE_LAP(zk, "dk:pick");   // TEMP
    // go check for attached stuff
    attached_obj=_darkru_setup_attached_objs(o);
+   PS2_ZONE_LAP(zk, "dk:attach");   // TEMP
 
    // Render the 3D model
    next_render_call(o, clut, fragment);
+   PS2_ZONE_LAP(zk, "dk:render");   // TEMP
 
    // detach it here
    if (attached_obj)
       _darkru_remove_attached_objs(o);
+   PS2_ZONE_END(zk, "dk:detach");   // TEMP
 }
 
 static void dark_render_overlays(void)

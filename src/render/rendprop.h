@@ -29,6 +29,10 @@ EXTERN void ObjSetHasRefs(ObjID obj, BOOL hasrefs);
 #define PROP_ALPHA_NAME "RenderAlpha"
 
 EXTERN IFloatProperty *gAlphaRenderProp;
+#ifdef DARK_PLATFORM_PS2
+// gAlphaRenderProp->Get through a small cache (rendprop.cpp).
+EXTERN BOOL ObjAlphaGetCached(ObjID obj, float *alpha);
+#endif
 
 //
 // 'Self illumination' Property

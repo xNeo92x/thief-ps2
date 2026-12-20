@@ -250,11 +250,16 @@ static bool is_tluc(ObjID obj)
 // at once, so we just need to set the alpha.
 // if we're not zbuffering, we draw as normal,
 // so we have to turn blending on and off around the object
+#ifdef DARK_PLATFORM_PS2
+#define RENDOBJ_ALPHA_GET(obj, pa) ObjAlphaGetCached(obj, pa)
+#else
+#define RENDOBJ_ALPHA_GET(obj, pa) PROPERTY_GET(gAlphaRenderProp, obj, pa)
+#endif
 static void rendobj_start_translucency(ObjID obj)
 {
    if (g_lgd3d) {
       float alpha;
-      if (PROPERTY_GET(gAlphaRenderProp, obj, &alpha)) {
+      if (RENDOBJ_ALPHA_GET(obj, &alpha)) {
          lgd3d_set_alpha(alpha);
        //zb  if (!g_zbuffer)
 		 {
@@ -268,7 +273,7 @@ static void rendobj_stop_translucency(ObjID obj)
 {
    if (g_lgd3d /*zb&& !g_zbuffer*/) {
       float alpha;
-      if (PROPERTY_GET(gAlphaRenderProp, obj, &alpha)) {
+      if (RENDOBJ_ALPHA_GET(obj, &alpha)) {
          lgd3d_set_blend(FALSE);
          lgd3d_set_alpha(1.0);
       }
@@ -2585,22 +2590,27 @@ BOOL rendobj_core_render_object(ObjID obj, int fragment, int idx, uchar *clut,
    ptmf->setup(obj);
    PS2_ZONE_END(z1, "o:setup");
 
+   PS2_ZONE_BEGIN(zsc);   // TEMP
    if (ObjGetScale(obj, &scale))
       rendobjScaleVec = &scale;
    else
       rendobjScaleVec = &rendobjUnitScale;
+   PS2_ZONE_LAP(zsc, "ro:scale");   // TEMP
 
    rendobj_start_translucency(obj);
+   PS2_ZONE_END(zsc, "ro:tluc1");   // TEMP
    PS2_ZONE_BEGIN(z2);
    rval = rendfunc(idx, obj, fragment, 0, clut);
 #ifdef DARK_PLATFORM_PS2
-   {
+   if (g_ps2ZoneOn) {
       const unsigned t2 = Ps2ZoneNow();
       ps2_obj_cost(obj, (int)(ptmf - g_atModelFuncs), z1 - z0, t2 - z2);
    }
 #endif
    PS2_ZONE_END(z2, "o:draw");
+   PS2_ZONE_BEGIN(zt2);   // TEMP
    rendobj_stop_translucency(obj);
+   PS2_ZONE_END(zt2, "ro:tluc2");   // TEMP
 
    PS2_ZONE_BEGIN(z3);
    ptmf->finish(obj);
@@ -2707,6 +2717,7 @@ void rendobj_render_object(ObjID obj, uchar *clut, ulong fragment)
    int idx;
 
    CTIMER_START(kCTimerRendObjTotal);
+   PS2_ZONE_BEGIN(zro);   // TEMP
 
    if (!rendobj_object_is_visible(obj))
       CTIMER_RETURN(kCTimerRendObjTotal);
@@ -2724,11 +2735,13 @@ void rendobj_render_object(ObjID obj, uchar *clut, ulong fragment)
    }
 
    ptmf = rendobj_get_model_funcs(obj,&idx);
+   PS2_ZONE_LAP(zro, "ro:vis");   // TEMP
 
    if (fragment != OBJ_SPLIT_OTHER) {
       g_RendObjVisible.Set(obj); 
       CoronaCheckObj(obj);
    }
+   PS2_ZONE_END(zro, "ro:mark");   // TEMP
 
    if (fragment == OBJ_NO_SPLIT) {
 #ifdef PLAYER_BOW_HACK

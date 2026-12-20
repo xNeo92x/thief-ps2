@@ -7,6 +7,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// !diag 0: zones and the per-second reports off, to see the frame rate
+// without the instrumentation (ps2_watchdog.c).
+extern int g_ps2ZoneOn;
 void Ps2ZoneAdd(const char *name, unsigned cycles);
 void Ps2ZoneAddN(const char *name, unsigned cycles, unsigned calls);
 // As Ps2ZoneAddN, but *slot remembers the table entry (start at -1): no
@@ -35,16 +38,18 @@ static inline int Ps2ZoneDm(void)
 
 #define PS2_ZONE_BEGIN(v) unsigned v = Ps2ZoneNow(); int v##_dm = Ps2ZoneDm()
 #define PS2_ZONE_END(v, name) \
-   do { static int zs_ = -1; Ps2ZoneAddAt(&zs_, (name), Ps2ZoneNow() - (v), 1); \
-        Ps2ZoneAddDm(zs_, Ps2ZoneDm() - v##_dm); } while (0)
+   do { if (g_ps2ZoneOn) { static int zs_ = -1; \
+        Ps2ZoneAddAt(&zs_, (name), Ps2ZoneNow() - (v), 1); \
+        Ps2ZoneAddDm(zs_, Ps2ZoneDm() - v##_dm); } } while (0)
 // End one zone and start the next with the same variable.
 #define PS2_ZONE_LAP(v, name) \
-   do { static int zs_ = -1; unsigned n_ = Ps2ZoneNow(); int d_ = Ps2ZoneDm(); \
-        Ps2ZoneAddAt(&zs_, (name), n_ - (v), 1); Ps2ZoneAddDm(zs_, d_ - v##_dm); \
+   do { unsigned n_ = Ps2ZoneNow(); int d_ = Ps2ZoneDm(); \
+        if (g_ps2ZoneOn) { static int zs_ = -1; \
+           Ps2ZoneAddAt(&zs_, (name), n_ - (v), 1); Ps2ZoneAddDm(zs_, d_ - v##_dm); } \
         (v) = n_; v##_dm = d_; } while (0)
 // Count n events (no time).
 #define PS2_ZONE_COUNT(name, n) \
-   do { static int zs_ = -1; Ps2ZoneAddAt(&zs_, (name), 0, (n)); } while (0)
+   do { if (g_ps2ZoneOn) { static int zs_ = -1; Ps2ZoneAddAt(&zs_, (name), 0, (n)); } } while (0)
 #else
 #define PS2_ZONE_BEGIN(v)
 #define PS2_ZONE_END(v, name)

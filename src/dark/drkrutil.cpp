@@ -70,10 +70,52 @@ static ObjID _am_attached_to_alt(ObjID o)
   return attachee;
 }
 
+#ifdef DARK_PLATFORM_PS2
+// Belt and alt attachments per object, valid while the Contains links and
+// the database are unchanged (g_ps2ContainGen, contain.cpp). Each rendered
+// object asked the contain system twice per frame (two link queries and
+// iterator allocations, ~50 us), and setup and removal asked again; the
+// objects in view nearly never hold anything. !attcache 0 = always ask.
+EXTERN unsigned g_ps2ContainGen;
+EXTERN int g_ps2AttCache;
+int g_ps2AttCache = 1;
+#define ATT_SLOTS 256
+static struct { unsigned gen; ObjID obj, belt, alt; } g_attCache[ATT_SLOTS];
+
+static void _am_attached(ObjID o, ObjID *belt, ObjID *alt)
+{
+   if (g_ps2AttCache) {
+      const unsigned gen = g_ps2ContainGen;
+      unsigned h = (unsigned)o & (ATT_SLOTS - 1);
+      if (g_attCache[h].gen == gen && g_attCache[h].obj == o) {
+         *belt = g_attCache[h].belt;
+         *alt = g_attCache[h].alt;
+         return;
+      }
+      *belt = _am_attached_to_belt(o);
+      *alt = _am_attached_to_alt(o);
+      g_attCache[h].gen = gen;
+      g_attCache[h].obj = o;
+      g_attCache[h].belt = *belt;
+      g_attCache[h].alt = *alt;
+      return;
+   }
+   *belt = _am_attached_to_belt(o);
+   *alt = _am_attached_to_alt(o);
+}
+#endif
+
 // setup any attached objects, return final one of them
 ObjID _darkru_setup_attached_objs(ObjID o)
 {
+#ifdef DARK_PLATFORM_PS2
+   ObjID attached_obj, alt_attached_obj;
+   _am_attached(o, &attached_obj, &alt_attached_obj);
+   if (!attached_obj && !alt_attached_obj)
+      return OBJ_NULL;
+#else
    ObjID attached_obj=_am_attached_to_belt(o);
+#endif
    if (attached_obj)
    {
       sMeshAttachInstance mData=GetBeltLinkAttachment(o);
@@ -82,7 +124,9 @@ ObjID _darkru_setup_attached_objs(ObjID o)
       AttachObjToMeshObj(o,&mData);
    }
    
+#ifndef DARK_PLATFORM_PS2
    ObjID alt_attached_obj=_am_attached_to_alt(o);
+#endif
    if (alt_attached_obj)
      {
        sMeshAttachInstance mData=GetAltLinkAttachment(o);
@@ -113,10 +157,19 @@ ObjID _darkru_setup_attached_objs(ObjID o)
 // remove any object we had just attached
 void _darkru_remove_attached_objs(ObjID o)
 {
+#ifdef DARK_PLATFORM_PS2
+   ObjID belt, alt;
+   _am_attached(o, &belt, &alt);
+   if (belt)
+      RemoveObjFromMeshObj(o,belt);
+   if (alt)
+     RemoveObjFromMeshObj(o,alt);
+#else
    ObjID attached_obj=_am_attached_to_belt(o);
    if (attached_obj)
       RemoveObjFromMeshObj(o,attached_obj);
    attached_obj=_am_attached_to_alt(o);
    if (attached_obj)
      RemoveObjFromMeshObj(o,attached_obj);
+#endif
 }

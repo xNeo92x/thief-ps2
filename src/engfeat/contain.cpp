@@ -76,6 +76,14 @@ protected:
 // system initialization
 
 static sRelationDesc     contRelDesc     = { "Contains", };
+
+#ifdef DARK_PLATFORM_PS2
+// Bumped on every Contains link change and every database message (reset,
+// load): the render attachment cache (drkrutil.cpp) is valid only while it
+// is unchanged.
+extern "C" unsigned g_ps2ContainGen;
+unsigned g_ps2ContainGen = 1;
+#endif
 static sRelationDataDesc contRelDataDesc = { CONTAIN_SDESC_NAME , sizeof(int), kRelationDataAutoCreate };
 
 static sFieldDesc contain_raw_fields = 
@@ -750,6 +758,9 @@ public:
 
    STDMETHOD(DatabaseMessage)(ulong msg, IUnknown* file)
    {
+#ifdef DARK_PLATFORM_PS2
+      ++g_ps2ContainGen;
+#endif
       switch(DB_MSG(msg))
       {
          case kDatabaseReset:
@@ -778,6 +789,11 @@ public:
 
    void OnRelationMsg(const sRelationListenMsg* msg)
    {
+#ifdef DARK_PLATFORM_PS2
+      ++g_ps2ContainGen;
+      if (!(msg->type & (kListenLinkPostMortem | kListenLinkBirth)))
+         return;   // kListenLinkModify: only the generation above
+#endif
       eContainType ctype = *(eContainType*)pRelContains->GetData(msg->id); 
 
       switch(msg->type)
@@ -845,7 +861,12 @@ HRESULT cContainSys::Init()
    gStackCountProp = CreateIntProperty(&StackCountDesc, kPropertyImplDense);
 
    // set up the link-destruction listener
+#ifdef DARK_PLATFORM_PS2
+   // Also link data changes (SetContainType), for g_ps2ContainGen.
+   pRelContains->Listen(kListenLinkBirth|kListenLinkPostMortem|kListenLinkModify, LinkListener, this);
+#else
    pRelContains->Listen(kListenLinkBirth|kListenLinkPostMortem, LinkListener, this);
+#endif
 
    // listen to obj sys changes 
    AutoAppIPtr_(ObjectSystem,pObjSys);

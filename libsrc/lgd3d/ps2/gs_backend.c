@@ -1229,11 +1229,15 @@ static void fill_rect(int x0, int y0, int x1, int y1, int color, int depth, uint
    *p++ = 0;
 }
 
+static unsigned g_sceneFrame = ~0u;   // present count when a 3D scene began
+static unsigned g_frameNo;   // presents so far
+
 int RenderBackendBeginScene(void)
 {
    if (!G.open) return 0;
    if (!G.preserve) clear_rect(0, 0, G.logicalW, G.logicalH, 1, 1);
    G.sceneActive = 1;
+   g_sceneFrame = g_frameNo;
    return 1;
 }
 
@@ -2623,7 +2627,6 @@ int Ps2GsDrawWorldFlat(int n, const void *blk, uint32_t color, const float *proj
 // Wait until no stream started earlier still runs (it may read baked blocks
 // the caller is about to overwrite).
 void Ps2GsSyncStream(void) { vs_sync(); }
-static unsigned g_frameNo;   // presents so far
 unsigned Ps2GsFrameNo(void) { return g_frameNo; }
 
 // fc: anchor x, y, z, -, M0 u, v, M1 u, v, M2 u, v, B u, v, LS u, v, LO u, v
@@ -3409,6 +3412,14 @@ static void perf_report(void)
    uint32_t now = perf_ticks();
    if (!P.start) { P.start = now; return; }
    if (now - P.start < 294912000u) return;
+   if (!g_ps2ZoneOn) {   // !diag 0: the frame rate only
+      printf("[gs] frames=%u async=%u avgwork=%ums\n", (unsigned)g_dbgFrames, (unsigned)g_dbgAsync,
+             g_dbgFrames ? (unsigned)(g_dbgWorkMs / g_dbgFrames) : 0u);
+      g_dbgFrames = g_dbgAsync = g_dbgWorkMs = 0;
+      memset(&P, 0, sizeof(P));
+      P.start = now;
+      return;
+   }
    printf("[perf] convRows=%d rows=%ums upload=%ums sprite=%ums linear=%d ", g_convRows,
           (unsigned)(g_tRows / 294912u), (unsigned)(g_tUpload / 294912u), (unsigned)(g_tSprite / 294912u), g_lutLinear);
    g_convRows = 0; g_tRows = g_tUpload = g_tSprite = 0;
@@ -3449,6 +3460,7 @@ static void perf_report(void)
    memset(&P, 0, sizeof(P));
    P.start = now;
    prof_tick();
+   Ps2ZoneAddN("lp:report", perf_ticks() - now, 1);   // TEMP: this report
 }
 
 // Asynchronous display blit. present_frame used to wait for the vertical
@@ -3531,6 +3543,7 @@ static void build_blit_packet(void)
 }
 
 int g_ps2AsyncMs = 15;   // present_frame: async above this much frame work
+int g_ps2Async3d = 1;    // present_frame: async whenever the frame drew a 3D scene
 
 static void present_frame(void)
 {
@@ -3538,6 +3551,7 @@ static void present_frame(void)
    uint32_t t0 = perf_ticks(), t1, t2, work;
    // The frame's own work, without time spent waiting for the previous blit
    // (else a frame slowed down by those waits would stay asynchronous).
+   const int in3d = g_sceneFrame == g_frameNo;   // this frame drew the 3D world
    work = (t0 - lastPresent) - g_blitWaited;
    g_blitWaited = 0;
    lastPresent = t0;
@@ -3550,7 +3564,14 @@ static void present_frame(void)
    // that cannot make the next vblank anyway (over ~15 ms) goes async:
    // with the old 22 ms limit, frames of 16-22 ms waited for a vsync and
    // ran at 30 fps.  !asyncms n sets the limit.
-   if (!G.displayDirect && G.asyncBlit && work > (uint32_t)g_ps2AsyncMs * 294912u) {
+   // In the mission the synchronous path waits for the GS to finish the
+   // frame and then for the vsync: with ~12-15 ms of CPU work plus the GS
+   // time that misses the vblank, and the frame takes 33 ms (46-50 fps at
+   // 15 ms of work). Frames that drew a 3D scene therefore always present
+   // asynchronously: the GS works while the next frame is built (60 fps at
+   // 13-15 ms of work). !async3d 0 = the work limit alone.
+   if (!G.displayDirect && G.asyncBlit &&
+       ((in3d && g_ps2Async3d) || work > (uint32_t)g_ps2AsyncMs * 294912u)) {
       // Start the frame's stream without waiting for it; the vblank handler
       // starts the blit once VIF1 is idle (the frame is complete).
       flush_queue_async();

@@ -216,7 +216,42 @@ IFloatProperty *gAlphaRenderProp;
 static void AlphaRenderPropInit(void)
 {
    gAlphaRenderProp = CreateFloatProperty(&alpha_render_desc, ALPHA_IMP);
+#ifdef DARK_PLATFORM_PS2
+   const PropertyListenMsgSet all = kListenPropModify | kListenPropSet | kListenPropUnset
+      | kListenPropLoad | kListenPropRebuildConcrete | kListenPropRebuildConcreteRelevant;
+   gAlphaRenderProp->Listen(all, rp_prop_listener, NULL);
+#endif
 }
+
+#ifdef DARK_PLATFORM_PS2
+// The alpha property per object: rendobj.cpp asks it twice for every
+// rendered object per frame (start and stop of translucency, ~15 us each).
+// Same generation as the caches above. !alphacache 0 = always ask.
+extern "C" int g_ps2AlphaCache;
+int g_ps2AlphaCache = 1;
+struct sRpAlpha { ObjID obj; unsigned gen; BOOL has; float alpha; };
+static sRpAlpha g_alphaCache[256];
+
+BOOL ObjAlphaGetCached(ObjID obj, float *alpha)
+{
+   if (g_ps2AlphaCache) {
+      const unsigned gen = rp_gen();
+      sRpAlpha *e = &g_alphaCache[obj & 255];
+      if (e->gen == gen && e->obj == obj) {
+         PS2_ZONE_COUNT("rp:alphahit", 1);   // TEMP
+         if (e->has) *alpha = e->alpha;
+         return e->has;
+      }
+      float a = 1.0f;
+      const BOOL has = gAlphaRenderProp->Get(obj, &a);
+      e->obj = obj; e->gen = gen; e->has = has; e->alpha = a;
+      PS2_ZONE_COUNT("rp:alphamiss", 1);   // TEMP
+      if (has) *alpha = a;
+      return has;
+   }
+   return gAlphaRenderProp->Get(obj, alpha);
+}
+#endif
 
 ////////////////////////////////////////////////////////////
 // SELF-ILLUMINATION PROPERTY

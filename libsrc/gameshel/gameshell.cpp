@@ -10,6 +10,7 @@
 #include <display_window.h>
 #include <runtime.h>
 #include "sdl_events.h"
+#include <ps2zone.h>   // TEMP (PS2 only): lp:* zones
 
 bool DarkPumpEvents(void)
 {
@@ -29,16 +30,22 @@ public:
 
    STDMETHOD_(void, BeginFrame)() override
    {
+      PS2_ZONE_BEGIN(zb);   // TEMP
       DarkRenderBeginApplicationFrame();
+      PS2_ZONE_LAP(zb, "lp:beginapp");
       PumpEvents(kPumpAll);
+      PS2_ZONE_LAP(zb, "lp:pumpall");
       if (m_flags & kLockFrame)
          DisplayLock();
+      PS2_ZONE_END(zb, "lp:lock");
    }
 
    STDMETHOD_(void, EndFrame)() override
    {
+      PS2_ZONE_BEGIN(ze);   // TEMP
       if (m_flags & kLockFrame)
          DisplayUnlock();
+      PS2_ZONE_LAP(ze, "lp:unlock");
       if (m_flags & kFlipOnEndFrame)
       {
          auto *display = AppGetObj(IDisplayDevice);
@@ -50,7 +57,9 @@ public:
       }
       else if (m_flags & kFlushOnEndFrame)
          DisplayFlush();
+      PS2_ZONE_LAP(ze, "lp:flip");
       DarkRenderEndApplicationFrame();
+      PS2_ZONE_END(ze, "lp:endapp");
    }
 
    STDMETHOD(BringToFront)() override { return S_OK; }

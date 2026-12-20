@@ -51,6 +51,11 @@
 //   !cretjc 0|1                     creature looked up once per mesh model
 //   !mlvu0 0|1|2                    light kernel on VU0 (2: compare with the C loop)
 //   !mlsoa 0|1                      mesh lights turned into segment space on VU0
+//   !diag 0|1                       TEMP zones and per-second reports (0: "[gs] frames" only)
+//   !poll ms                        read host:ps2cmd.txt every ms (default 500; costs the game time)
+//   !async3d 0|1                    frames that drew a 3D scene present without vsync wait
+//   !attcache 0|1                   belt/alt attachments per object cached (drkrutil.cpp)
+//   !alphacache 0|1                 the alpha render property per object cached
 //   !mlbuf 0|1                      mesh lighting output in a fixed buffer
 //   !mtbatch 0|1                    world polygons batched per texture pair on VU1
 //   !propframe 0|1                  flush the render property cache every frame
@@ -74,6 +79,7 @@ extern "C" int DelayThread(int microseconds);
 #include <vector>
 
 #include <command.h>
+#include <ps2zone.h>
 
 extern "C" int Ps2LaunchedFromHost(void);   // ps2_main.cpp
 extern "C" int Ps2PadSetButtons(const char *names);
@@ -95,6 +101,11 @@ extern "C" int g_ps2MmWFast;    // mm xformseg.c
 extern "C" int g_ps2R3ObjFast;  // r3d object.c
 extern "C" int g_ps2CretJointCache;   // creature.cpp
 extern "C" int g_ps2MlSoa;      // mlight.c
+extern "C" int g_ps2ZoneOn;     // ps2_watchdog.c (TEMP zones and reports)
+extern "C" int g_ps2Async3d;    // gs_backend.c
+extern "C" int g_ps2AttCache;   // src/dark/drkrutil.cpp
+extern "C" int g_ps2AlphaCache; // src/render/rendprop.cpp
+static unsigned g_pollMs = 500; // !poll: how often host:ps2cmd.txt is read
 extern "C" int g_ps2Vu0Clip;    // r3d xfrmproj.c
 extern "C" int g_ps2WorldFan;   // gs_backend.c
 extern "C" int g_ps2MtReuse;    // gs_backend.c
@@ -292,6 +303,22 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "mlsoa")) {
       g_ps2MlSoa = std::atoi(p + 6);
       std::printf("[cmd] mesh lights on VU0 per segment %d\n", g_ps2MlSoa);
+   } else if (!std::strcmp(op, "diag")) {
+      g_ps2ZoneOn = std::atoi(p + 5);
+      std::printf("[cmd] zones and reports %d\n", g_ps2ZoneOn);
+   } else if (!std::strcmp(op, "poll")) {
+      int ms = std::atoi(p + 5);
+      g_pollMs = ms < 100 ? 100 : (unsigned)ms;
+      std::printf("[cmd] command file read every %u ms\n", g_pollMs);
+   } else if (!std::strcmp(op, "async3d")) {
+      g_ps2Async3d = std::atoi(p + 8);
+      std::printf("[cmd] async present in 3D scenes %d\n", g_ps2Async3d);
+   } else if (!std::strcmp(op, "attcache")) {
+      g_ps2AttCache = std::atoi(p + 9);
+      std::printf("[cmd] attachment cache %d\n", g_ps2AttCache);
+   } else if (!std::strcmp(op, "alphacache")) {
+      g_ps2AlphaCache = std::atoi(p + 11);
+      std::printf("[cmd] alpha property cache %d\n", g_ps2AlphaCache);
    } else if (!std::strcmp(op, "pgsprites")) {
       g_ps2PgSprites = std::atoi(p + 10);
       std::printf("[cmd] particle group sprites %d\n", g_ps2PgSprites);
@@ -405,8 +432,10 @@ extern "C" void Ps2CmdPoll(void)
    g_busy = true;
    g_now = NowMs();
    if (g_now >= g_readAt) {
-      g_readAt = g_now + 500;
+      g_readAt = g_now + g_pollMs;
+      PS2_ZONE_BEGIN(zcp);   // TEMP: what the channel costs the game
       ReadFile();
+      PS2_ZONE_END(zcp, "lp:cmdpoll");
    }
    if (g_padUntil && g_now >= g_padUntil) { Ps2PadSetButtons(""); g_padUntil = 0; }
    if (g_stickUntil && g_now >= g_stickUntil) { Ps2PadSetSticks(0, 0, 0, 0, 0); g_stickUntil = 0; }

@@ -45,6 +45,47 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## 2026-12-20, evening (start room at 60 fps; measured on hardware)
+
+- **The start room runs at 60 fps**, also while the guard is in view.
+  Without the TEMP instrumentation a frame is ~14 ms of work (~16 ms with
+  the guard); with it, ~17 ms (55 fps). Measure the real numbers with
+  `!poll 5000` and `!diag 0`, which leaves only the `[gs] frames` line.
+- **Async present in 3D scenes** (`gs_backend.c` `present_frame`,
+  `!async3d`, default 1). The synchronous path waits for the GS to finish
+  the frame and then for the vsync. With ~12-15 ms of CPU work plus the GS
+  time that misses the vblank, so the frame takes 33 ms: 46-50 fps at
+  15 ms of work, 57-60 fps with `!asyncms 12`. Frames that began a 3D
+  scene (`RenderBackendBeginScene` in the same present) now always present
+  asynchronously: a steady 60 fps at 13-15 ms. Menus keep the work limit
+  (`!asyncms`, 15).
+- **Attachment cache** (`drkrutil.cpp`, `!attcache`): Dark's object
+  wrapper (`drkrend.c` `dark_render_object`) asked the contain system for
+  belt and alt attachments of every rendered object, twice per frame (link
+  queries and iterator allocations, ~52 us per object). The results are
+  cached per object; `contain.cpp` bumps `g_ps2ContainGen` on every
+  Contains link birth, death or data change and on every database message
+  (reset, load).
+- **Alpha cache** (`rendprop.cpp` `ObjAlphaGetCached`, `!alphacache`):
+  translucency start and stop read the alpha property for every object
+  (~15 us each). The cache shares the render property generation; the
+  property's listeners invalidate it.
+- Together the object queue went 225 -> 196 ms/s (~0.5 ms per frame).
+- **What the instrumentation costs** (~2.5 ms per frame):
+  - the zones (~80 cycles per call, ~140,000 calls per second);
+  - the report once per second (~6 ms: `mallinfo`, the stack scan,
+    printf over ps2link);
+  - the command channel reading `host:ps2cmd.txt` (~8.5 ms per read,
+    every 500 ms; `!poll ms`).
+  - The loop clients' zones scanned the whole zone table on every call:
+    each loop mode has its own copy of a client's name, and the table kept
+    only the first pointer (fixed: the key follows the caller).
+- New zones: `lp:*` (main loop, game shell, present, report, command
+  channel), `dk:*` (Dark's object wrapper), `ro:*` (object render
+  overhead).
+- Left per object outside drawing: light setup ~60-80 us for MD models,
+  pick ~16 us, model functions ~14 us, setup ~15 us.
+
 ## 2026-12-20, afternoon (creature meshes; measured on hardware)
 
 - **Creature meshes on a PS2-own path** (`libsrc/mm/render.c`

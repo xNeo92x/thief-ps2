@@ -5,6 +5,7 @@
 #include <loopman.h>
 #include <tmdecl.h>
 #include <tracy/Tracy.hpp>
+#include <ps2zone.h>   // TEMP (PS2 only): lp:* zones
 
 IMPLEMENT_DELEGATION(cLoop);
 
@@ -106,21 +107,29 @@ int cLoop::Go(sLoopInstantiator* loop)
 			m_fState &= ~0x10;
 		}
 
+		PS2_ZONE_BEGIN(zlp);   // TEMP
 		if (pGameShell != nullptr)
 			pGameShell->BeginFrame();
+		PS2_ZONE_LAP(zlp, "lp:gsbegin");
 
 		m_pCurrentDispatch->SendMessage(kMsgBeginFrame, reinterpret_cast<tLoopMessageData>(&m_FrameInfo), kDispatchForward);
+		PS2_ZONE_LAP(zlp, "lp:dbegin");
 		if (pGameShell != nullptr)
 			pGameShell->PumpEvents(0);
+		PS2_ZONE_LAP(zlp, "lp:pump");
 
 		m_pCurrentDispatch->SendMessage(frameMessage, reinterpret_cast<tLoopMessageData>(&m_FrameInfo), kDispatchForward);
+		PS2_ZONE_LAP(zlp, "lp:dframe");
 		if (pGameShell != nullptr)
 			pGameShell->PumpEvents(0);
 
 		m_pCurrentDispatch->ProcessQueue();
+		PS2_ZONE_LAP(zlp, "lp:pumpq");
 		m_pCurrentDispatch->SendMessage(kMsgEndFrame, reinterpret_cast<tLoopMessageData>(&m_FrameInfo), kDispatchReverse);
+		PS2_ZONE_LAP(zlp, "lp:dend");
 		if (pGameShell != nullptr)
 			pGameShell->EndFrame();
+		PS2_ZONE_END(zlp, "lp:gsend");
 
 		++m_FrameInfo.nCount;
 

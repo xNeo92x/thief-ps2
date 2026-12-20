@@ -61,7 +61,7 @@ static inline const char *Ps2CTimerName(int i)
 #define CTIMER_START(dCTimerIndex) \
 { g_ps2CTimerStart[dCTimerIndex] = Ps2ZoneNow(); }
 #define CTIMER_END(dCTimerIndex) \
-{ Ps2ZoneAdd(Ps2CTimerName(dCTimerIndex), Ps2ZoneNow() - g_ps2CTimerStart[dCTimerIndex]); }
+{ if (g_ps2ZoneOn) Ps2ZoneAdd(Ps2CTimerName(dCTimerIndex), Ps2ZoneNow() - g_ps2CTimerStart[dCTimerIndex]); }
 #define CTIMER_RETURN(dCTimerIndex) \
 { CTIMER_END(dCTimerIndex); return; }
 #define CTIMER_RETVAL(dCTimerIndex, dCTimerRetVal) \
