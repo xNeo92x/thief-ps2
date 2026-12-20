@@ -2201,8 +2201,10 @@ cleanup:
    if (g_lgd3d && portal_fog_on && portal_fog_dist)
       lgd3d_set_fog_enable(FALSE);
 
+   PS2_ZONE_LAP(zPost, "p:postq");   // TEMP
    if (portal_render_overlays_cback)
       portal_render_overlays_cback();
+   PS2_ZONE_LAP(zPost, "p:overlays");   // TEMP
 
 #ifndef SHIP
    if (portal_test_blend)

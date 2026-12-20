@@ -2554,6 +2554,11 @@ static void ps2_obj_cost(ObjID obj, int type, unsigned light, unsigned draw)
 }
 #endif
 
+#ifdef DARK_PLATFORM_PS2
+extern "C" int g_ps2PgLight;
+int g_ps2PgLight = 0;
+#endif
+
 BOOL rendobj_core_render_object(ObjID obj, int fragment, int idx, uchar *clut,
                                 BOOL (*rendfunc)(int, ObjID, int, int, uchar*),
                                 model_funcs *ptmf)
@@ -2568,6 +2573,11 @@ BOOL rendobj_core_render_object(ObjID obj, int fragment, int idx, uchar *clut,
       r3_use_lgd3d();
 
    PS2_ZONE_BEGIN(z0);
+#ifdef DARK_PLATFORM_PS2
+   // Particle groups are drawn in fixed colours (pgroup.c) and never read
+   // the object lights; the setup cost ~45 us per group. !pglight 1 = old.
+   if (g_ps2PgLight || ptmf != &g_atModelFuncs[OM_TYPE_PARTICLES])
+#endif
    setup_object_lighting(obj, 0, 0);
    PS2_ZONE_END(z0, "o:light");
 
@@ -3014,6 +3024,7 @@ static void rq_render_queue(void)
    lgd3d_set_zwrite(TRUE);
 
    lgd3d_use_linear_table_fog(TRUE);//temp 
+   PS2_ZONE_BEGIN(zr);   // TEMP
    
    // We iterate up so the queue can grow as we add objects attached
    // to mesh objects.
@@ -3030,6 +3041,7 @@ static void rq_render_queue(void)
          rqd_queue[i].obj, rqd_queue[i].clut, rqd_queue[i].fragment);
    }
 
+   PS2_ZONE_LAP(zr, "rq:opaque");   // TEMP
    lgd3d_set_zwrite(FALSE);
 
    lgd3d_set_blend(TRUE);
@@ -3043,6 +3055,7 @@ static void rq_render_queue(void)
    // portal sort, and do our own distance-based sort on alpha
    // objects: last in list is furthest away, and rendered first.
    qr_sort_alpha_objects();
+   PS2_ZONE_LAP(zr, "rq:sort");   // TEMP
 
    for (i = RQ_MAX_OBJS-1; i >= rqd_tluc_objs; --i) {
       rqs_elem *p_elem = &rqd_queue[i];
@@ -3058,6 +3071,7 @@ static void rq_render_queue(void)
       }
    }
 
+   PS2_ZONE_LAP(zr, "rq:tluc");   // TEMP
    set_mm_sort(FALSE);
 
    lgd3d_set_blend(FALSE);
@@ -3066,8 +3080,10 @@ static void rq_render_queue(void)
 
    lgd3d_set_zbias(old_bias);
 
+   PS2_ZONE_LAP(zr, "rq:end");   // TEMP
    if (next_post_render_cback)
       next_post_render_cback();
+   PS2_ZONE_END(zr, "rq:next");   // TEMP
 }
 
 

@@ -79,7 +79,8 @@ extern "C" int g_ovScanCpu;     // gs_backend.c
 extern "C" int g_ps2Vu0Xform;   // r3d xfrmproj.c
 extern "C" int g_ps2Vu0Code;    // r3d xfrmproj.c
 extern "C" int g_ps2Sprites;
-extern "C" int g_ps2PgSprites;    // gs_backend.c
+extern "C" int g_ps2PgSprites;
+extern "C" int g_ps2PgLight;    // gs_backend.c
 extern "C" int g_ps2WorldFan;   // gs_backend.c
 extern "C" int g_ps2MtReuse;    // gs_backend.c
 extern "C" int g_ps2VifUcab;    // gs_backend.c
@@ -249,6 +250,9 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "vu0code")) {
       g_ps2Vu0Code = std::atoi(p + 8);
       std::printf("[cmd] clip codes in the VU0 loop %d\n", g_ps2Vu0Code);
+   } else if (!std::strcmp(op, "pglight")) {
+      g_ps2PgLight = std::atoi(p + 8);
+      std::printf("[cmd] particle group lighting %d\n", g_ps2PgLight);
    } else if (!std::strcmp(op, "pgsprites")) {
       g_ps2PgSprites = std::atoi(p + 10);
       std::printf("[cmd] particle group sprites %d\n", g_ps2PgSprites);

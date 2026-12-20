@@ -66,6 +66,16 @@ Last Windows build: it links with 0 errors.
   ms/s (~0.2 ms per frame, ~3.9 us per particle). Building each sprite in
   the cache and storing whole qwords into the UCAB stream saved nothing
   (tried and removed).
+- **No object lighting for particle groups** (`rendobj.cpp`, `!pglight 1`
+  = old): they draw in fixed colours and never read the lights; ~45 us
+  per group, ~0.17 ms per frame (4 flame/smoke groups).
+- Object block in the start room (`rq:*` zones in `rq_render_queue`):
+  opaque ~2.8 ms per frame with the guard, ~2.1 without (door ~0.6,
+  torches ~0.5 each: light ~60 us, `md:transform` ~130, `md:render` ~140,
+  `rm:get/tex/props` ~50); transparent (particle groups) ~1.5 ms. Object
+  bounds for the hiding test (`ph:bounds` ~0.75 ms): world bbox ~30 us per
+  model (property lookups, 8 corners), screen octagon ~13-25 us; a cache
+  could save at most ~0.3 ms (the octagon follows the camera), not done.
 - **Clip codes inside the VU0 transform loop** (`xfrmproj.c`, `!vu0code`):
   `r3_projectspace_code_points`' tests on the point just written instead of
   a second pass. Image identical; only ~0.05 ms per frame (the second pass
