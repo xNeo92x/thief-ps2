@@ -60,6 +60,14 @@ typedef void (*mmf_light_cback)(int num,float *,mms_uvn *uvns,mxs_vector *pts);
 
 EXTERN mmf_light_setup_cback mm_set_light_setup_callback(mmf_light_setup_cback);
 EXTERN mmf_light_cback mm_set_light_callback(mmf_light_cback);
+#ifdef DARK_PLATFORM_PS2
+// PS2 mesh path (render.c mm_ps2_render): the light callback for one
+// segment whose object-to-world transform is o2w (not pushed on r3's
+// stack); used while the light callback is `base` (mlight.c sets both).
+typedef void (*mmf_ps2_light_cback)(int num, float *out, mms_uvn *uvns, mxs_vector *pts,
+                                    const mxs_trans *o2w);
+EXTERN void mm_ps2_set_light_callback(mmf_light_cback base, mmf_ps2_light_cback func);
+#endif
 
 ////// rendering stuff
 //

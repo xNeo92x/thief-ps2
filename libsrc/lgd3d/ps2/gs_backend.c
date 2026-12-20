@@ -2071,6 +2071,80 @@ void Ps2GsMdListPoly(int n, const uint32_t *c, const uint8_t *pts, const unsigne
    ++M.fans;
 }
 
+// Triangles of a mesh (mm render.c mm_ps2_render, `!mftri`): the corners
+// straight from three arrays of one qword per vertex: the r3
+// projection-space point (x, y, z, w), (u, v, -, -) and the GS colour; off
+// holds 16 * vertex for the 3 corners of each triangle, in fan order.  The
+// first corner's w becomes the fan size 3 on the way (pcpyud/pextlw/pcpyld);
+// the arrays are not changed.  The MD batch state must be current
+// (Ps2GsMdListBegin).
+static inline __attribute__((always_inline))
+void md_tri_corner(uint32_t *dst, const uint8_t *p, const uint8_t *u, const uint8_t *c)
+{
+   uint64_t r0, r1, r2;
+   __asm__ volatile(
+      "lq %0, 0(%3)\n lq %1, 0(%4)\n lq %2, 0(%5)\n"
+      "sq %0, 0(%6)\n sq %1, 16(%6)\n sq %2, 32(%6)\n"
+      : "=&r"(r0), "=&r"(r1), "=&r"(r2)
+      : "r"(p), "r"(u), "r"(c), "r"(dst) : "memory");
+}
+
+static inline __attribute__((always_inline))
+void md_tri_first(uint32_t *dst, const uint8_t *p, const uint8_t *u, const uint8_t *c, int three)
+{
+   uint64_t r0, r1, r2, t;
+   __asm__ volatile(
+      "lq      %0, 0(%4)\n"
+      "lq      %1, 0(%5)\n"
+      "lq      %2, 0(%6)\n"
+      "pcpyud  %3, %0, %0\n"     // (z, w)
+      "pextlw  %3, %8, %3\n"     // (z, 3)
+      "pcpyld  %0, %3, %0\n"     // (x, y, z, 3)
+      "sq      %0, 0(%7)\n"
+      "sq      %1, 16(%7)\n"
+      "sq      %2, 32(%7)\n"
+      : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(t)
+      : "r"(p), "r"(u), "r"(c), "r"(dst), "r"(three) : "memory");
+}
+
+void Ps2GsMdListTris(int ntri, const uint16_t *off, const uint8_t *pts,
+                     const uint8_t *uvq, const uint8_t *col)
+{
+   while (ntri > 0) {
+      uint32_t *w;
+      int i, k = 0;
+      for (;;) {   // triangles that still fit into the open batch
+         const int n = M.n + 3 * (k + 1), f = M.fans + k + 1;
+         if (k == ntri || n > MD_BATCH || 5 + M.c1 + 7 + 3 * n > VU_BUF_QW ||
+             M.c1 + f + 3 * n + 2 > VU_OUT_QW)
+            break;
+         ++k;
+      }
+      if (!k) {   // batch full: a new one with the same state
+         int luma;
+         const sVuPass *pp;
+         float proj[8];
+         for (i = 0; i < 8; ++i) proj[i] = M.proj[i];
+         vu_md_close();
+         pp = md_pass(M.base, &luma);
+         if (!pp) return;
+         vu_md_open(pp, M.fogLinear, M.fogDist, proj, M.base, luma);
+         continue;
+      }
+      w = V.p;
+      for (i = 0; i < k; ++i, off += 3, w += 36) {
+         const uint32_t a = off[0], b = off[1], c = off[2];
+         md_tri_first(w, pts + a, uvq + a, col + a, 3);
+         md_tri_corner(w + 12, pts + b, uvq + b, col + b);
+         md_tri_corner(w + 24, pts + c, uvq + c, col + c);
+      }
+      V.p = w;
+      M.n += 3 * k;
+      M.fans += k;
+      ntri -= k;
+   }
+}
+
 // Particles as GS sprites (pgroup.c disk particles through lgd3d's
 // do_quad_light): instead of a quad of 4 lgd3d vertices drawn as two
 // triangles through VU1, one SPRITE with UV texel coordinates.  a is the

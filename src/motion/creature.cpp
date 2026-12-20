@@ -913,6 +913,47 @@ BOOL CreatureGetRenderHandle(const ObjID objID, long *pHandle)
 
 ///////////////////////////////////////////////////
 
+#ifdef DARK_PLATFORM_PS2
+// mm_ps2_render (mm render.c) asks for every segment's joint, ~29 times per
+// guard.  Inside it (g_mmPs2Gen odd, a new value per model) the creature,
+// its rel_orients and joint parents and the neck override of
+// MeshJointPosCallback (a ghost hash search per joint) are looked up once
+// per model; the copies are the members' (`!cretjc`, default 1).
+EXTERN int g_mmPs2Gen;
+EXTERN int g_ps2CretJointCache;
+int g_ps2CretJointCache = 1;
+static int s_jcGen = -1;
+static const mms_model *s_jcModel;
+static cCreature *s_jcCreature;
+static const quat *s_jcRel;
+static const int *s_jcParents;
+static int s_jcNeck;
+
+// The model's creature (NULL if it has none), or NULL with *use 0 outside
+// mm_ps2_render.
+static cCreature *MeshCreatureCached(const mms_model *m, int *use)
+{
+   *use = g_ps2CretJointCache && (g_mmPs2Gen & 1);
+   if (!*use)
+      return NULL;
+   if (s_jcGen != g_mmPs2Gen || s_jcModel != m) {
+      cCreature *c = CreatureFromObj((ObjID)m->app_data);
+      s_jcGen = g_mmPs2Gen;
+      s_jcModel = m;
+      s_jcCreature = c;
+      s_jcNeck = -1;
+      if (c) {
+         const ObjID obj = c->GetObjID();
+         s_jcRel = c->GetMultiped()->rel_orients;
+         s_jcParents = g_pCreatureDescPtr[c->GetType()]->pJointParents;
+         if (gUseHeadTracking || IsRemoteGhost(obj))
+            s_jcNeck = GetCreatureJointID(obj, kCJ_Neck);
+      }
+   }
+   return s_jcCreature;
+}
+#endif
+
 void CreatureMeshJointPosCallback(const mms_model *m, const int jointID, mxs_trans *pTrans)
 {
    // A model can remain in the hardware render queue for the rest of the
@@ -921,6 +962,19 @@ void CreatureMeshJointPosCallback(const mms_model *m, const int jointID, mxs_tra
    // unchanged rather than dereferencing a missing creature.
    if (!m || !m->app_data)
       return;
+#ifdef DARK_PLATFORM_PS2
+   {
+      int use;
+      cCreature *c = MeshCreatureCached(m, &use);
+      if (use) {
+         if (!c)
+            return;
+         mx_copy_vec(&pTrans->vec, &c->GetJoint(jointID));
+         mx_copy_mat(&pTrans->mat, jointID == s_jcNeck ? &c->GetHeadOrient() : &c->GetJointOrient(jointID));
+         return;
+      }
+   }
+#endif
    cCreature *pCreature = CreatureFromObj((ObjID)m->app_data);
    if (!pCreature)
       return;
@@ -933,6 +987,20 @@ void CreatureMeshStretchyJointCallback(const mms_model *m, const int jointID, mx
 {
    if (!m || !m->app_data)
       return;
+#ifdef DARK_PLATFORM_PS2
+   {
+      int use;
+      cCreature *c = MeshCreatureCached(m, &use);
+      if (use) {
+         if (!c)
+            return;
+         quat_copy(pRot, (quat *)&s_jcRel[jointID]);
+         mx_copy_vec(&pTrans->vec, &c->GetJoint(jointID));
+         mx_copy_mat(&pTrans->mat, &c->GetJointOrient(s_jcParents[jointID]));
+         return;
+      }
+   }
+#endif
    cCreature *pCreature = CreatureFromObj((ObjID)m->app_data);
    if (!pCreature)
       return;

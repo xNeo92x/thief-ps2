@@ -79,12 +79,20 @@ void handle_light_cback(int num,r3s_point *pts,mms_uvn *uvns,mxs_vector *loc)
 
 #define BIG_FLOAT 10000.0
 
-// XXX normals are not computed here, since they may depend on vertices from
-// other segments.
-static void mm_transform_weighted_data_chunk(mms_data_chunk *d,
-                                             mxs_vector *viewer, quat *qchild)
+// The rotated points of a weighted chunk go to a sink per batch: r3's
+// buffer (mm_transform_weighted_data_chunk) or, on PS2, the compact buffers
+// of mm_ps2_render.  Returns the sinks' results or'ed.
+typedef int (*mm_wsink)(int nb, int first, mxs_vector *vbuf, void *ctx);
+
+static int mm_wsink_r3(int nb, int first, mxs_vector *vbuf, void *ctx)
 {
-   int i, k, b, nb;
+   r3_transform_block(nb, mmd_buff_point(first), vbuf);
+   return 0;
+}
+
+static int mm_weighted_verts(mms_data_chunk *d, quat *qchild, mm_wsink sink, void *ctx)
+{
+   int i, k, b, nb, res = 0;
    quat q,qid,qs;
    float cos_omega, omega = 0.0f, sin_omega = 1.0f;
    BOOL fast;
@@ -155,9 +163,18 @@ static void mm_transform_weighted_data_chunk(mms_data_chunk *d,
          }
          mx_mat_mul_vec(&vbuf[i], &cm[k], &mmd_vert_vecs[b+i+d->vert_start]);
       }
-      r3_transform_block(nb, mmd_buff_point(b+d->vert_start), vbuf);
+      res |= sink(nb, b + d->vert_start, vbuf, ctx);
    }
    PS2_ZONE_END(zw, "mm:wverts");
+   return res;
+}
+
+// XXX normals are not computed here, since they may depend on vertices from
+// other segments.
+static void mm_transform_weighted_data_chunk(mms_data_chunk *d,
+                                             mxs_vector *viewer, quat *qchild)
+{
+   mm_weighted_verts(d, qchild, mm_wsink_r3, NULL);
    // use parent joint's orientation.  Can get fancy later if necessary
    if(mmd_light_cback)
    {
@@ -240,6 +257,152 @@ void mm_transform_stretchy_normals(mms_segment *s)
       }
    }
 }
+
+
+#ifdef DARK_PLATFORM_PS2
+// mm_ps2_render (render.c): a weighted chunk's points with the arithmetic
+// above into the compact buffers (x, y, z, w per point; sx, sy); nonzero
+// if a point needs clipping.
+typedef struct { const mxs_trans *o2c; float *pts; int *sxy; } sMmPs2Sink;
+extern int r3_ps2_xform_pts(int n, const mxs_trans *o2c, const mxs_vector *src, float *dst, int *sxy);
+
+static int mm_wsink_ps2(int nb, int first, mxs_vector *vbuf, void *ctx)
+{
+   const sMmPs2Sink *k = (const sMmPs2Sink *)ctx;
+   return r3_ps2_xform_pts(nb, k->o2c, vbuf, k->pts + 4 * first, k->sxy + 2 * first);
+}
+
+// `!mmwfast` (default 1): mm_weighted_verts without newlib's sines.  Nearly
+// every weighted vertex has its own weight (merchant: 68 vertices, 55
+// weights), so the weight cache rarely hits and each vertex paid two sinf,
+// two divisions, quat_to_matrix and mx_mat_mul_vec as calls (~1080 cycles).
+// Here: the same slerp from the identity (the arc once per chunk, as there),
+// the sines from mm_sin_0pi, one reciprocal of sin(omega) per chunk, and
+// quat_to_matrix's matrix applied inline in mx_mat_mul_vec's order.  The
+// points differ from the exact path in the last bits.
+int g_ps2MmWFast = 1;
+
+// sin(x) for 0 <= x <= pi (the slerp's arguments t * omega): reflected onto
+// [0, pi/2], then an odd polynomial of degree 9 (least-squares fit; the
+// error in float is below 2e-7 over [0, pi]).
+static inline float mm_sin_0pi(float x)
+{
+   float x2;
+   if (x > 1.57079632679f)
+      x = 3.14159265359f - x;
+   x2 = x * x;
+   return x * (1.0f + x2 * (-1.666665708e-1f + x2 * (8.333045771e-3f +
+               x2 * (-1.980925216e-4f + x2 * 2.606377566e-6f))));
+}
+
+typedef struct { float f; } __attribute__((packed)) mm_uf;   // packed model data
+
+static int mm_weighted_verts_fast(mms_data_chunk *d, quat *qchild, mm_wsink sink, void *ctx)
+{
+   int i, b, nb, res = 0;
+   quat qs;
+   float omega = 0.0f, rs = 1.0f;
+   int fast;
+   mxs_vector vbuf[MM_WBATCH];
+   PS2_ZONE_BEGIN(zw);
+   {   // the arc, as in mm_weighted_verts with qid = (1, 0, 0, 0)
+      const float dw = 1.0f - qchild->w, sw = 1.0f + qchild->w;
+      const float xyz = qchild->x * qchild->x + qchild->y * qchild->y + qchild->z * qchild->z;
+      float cos_omega;
+      if (dw * dw + xyz > sw * sw + xyz) {
+         qs.w = -qchild->w; qs.x = -qchild->x; qs.y = -qchild->y; qs.z = -qchild->z;
+      } else
+         qs = *qchild;
+      cos_omega = qs.w;
+      fast = ((1.0f + cos_omega) > 0.00001f) && ((1.0f - cos_omega) > 0.00001f);
+      if (fast) {
+         omega = acosf(cos_omega);
+         rs = 1.0f / sinf(omega);
+      }
+   }
+   PS2_ZONE_LAP(zw, "mm:warc");   // TEMP
+   for (b = 0; b < d->verts; b += MM_WBATCH) {
+      const mm_uf *wt = (const mm_uf *)&mmd_weights[d->weight_start + b];
+      const mm_uf *v = (const mm_uf *)&mmd_vert_vecs[b + d->vert_start];
+      nb = d->verts - b;
+      if (nb > MM_WBATCH) nb = MM_WBATCH;
+      for (i = 0; i < nb; i++, v += 3) {
+         const float t = wt[i].f;
+         float qw, qx, qy, qz;
+         if (fast) {
+            const float s1 = mm_sin_0pi((1.0f - t) * omega) * rs;
+            const float s2 = mm_sin_0pi(t * omega) * rs;
+            qw = s1 + s2 * qs.w; qx = s2 * qs.x; qy = s2 * qs.y; qz = s2 * qs.z;
+         } else {
+            quat q, qid;
+            quat_identity(&qid);
+            quat_slerp(&q, &qid, qchild, t);
+            qw = q.w; qx = q.x; qy = q.y; qz = q.z;
+         }
+         {   // quat_to_matrix, then mx_mat_mul_vec
+            const float xs = qx * 2.0f, ys = qy * 2.0f, zs = qz * 2.0f;
+            const float wx = qw * xs, wy = qw * ys, wz = qw * zs;
+            const float xx = qx * xs, xy = qx * ys, xz = qx * zs;
+            const float yy = qy * ys, yz = qy * zs, zz = qz * zs;
+            const float vx = v[0].f, vy = v[1].f, vz = v[2].f;
+            vbuf[i].x = (1.0f - (yy + zz)) * vx + (xy + wz) * vy + (xz - wy) * vz;
+            vbuf[i].y = (xy - wz) * vx + (1.0f - (xx + zz)) * vy + (yz + wx) * vz;
+            vbuf[i].z = (xz + wy) * vx + (yz - wx) * vy + (1.0f - (xx + yy)) * vz;
+         }
+      }
+      PS2_ZONE_LAP(zw, "mm:wslerp");   // TEMP
+      res |= sink(nb, b + d->vert_start, vbuf, ctx);
+      PS2_ZONE_LAP(zw, "mm:wsink");   // TEMP
+   }
+   if (!fast) PS2_ZONE_COUNT("mm:wnofast", 1);   // TEMP
+   PS2_ZONE_END(zw, "mm:wverts");
+   return res;
+}
+
+int mm_ps2_weighted_points(mms_data_chunk *d, quat *qchild, const mxs_trans *o2c,
+                           float *pts, int *sxy)
+{
+   sMmPs2Sink k;
+   k.o2c = o2c; k.pts = pts; k.sxy = sxy;
+   if (g_ps2MmWFast)
+      return mm_weighted_verts_fast(d, qchild, mm_wsink_ps2, &k);
+   return mm_weighted_verts(d, qchild, mm_wsink_ps2, &k);
+}
+
+// mm_transform_stretchy_normals on the compact buffers (same arithmetic).
+void mm_ps2_stretchy_normals(mms_segment *s, const float *pts, const int *sxy, float *norms)
+{
+   int i, j;
+   mms_mapping *map;
+   mms_pgon *p;
+   mms_data_chunk *d;
+
+   map=&mmd_mappings[s->map_start];
+   for(i=0;i<s->smatsegs;i++,map++)
+   {
+      d = &mmd_smatsegs[*map].data;
+      p = &mmd_pgons[d->pgon_start];
+
+      for (j=d->pgon_start; j<d->pgon_start+d->pgons; p++,j++)
+      {
+         const int ia = p->v[0], ib = p->v[1], ic = p->v[2];
+         const float aw = pts[4 * ia + 3], bw = pts[4 * ib + 3], cw = pts[4 * ic + 3];
+         const fix asx = sxy[2 * ia], asy = sxy[2 * ia + 1];
+         const fix bsx = sxy[2 * ib], bsy = sxy[2 * ib + 1];
+         const fix csx = sxy[2 * ic], csy = sxy[2 * ic + 1];
+
+         norms[j] = -BIG_FLOAT;
+         if (aw >= 0.0 || bw >= 0.0 || cw >= 0.0)
+            if (aw < 0.0 || aw > 1.0
+             || bw < 0.0 || bw > 1.0
+             || cw < 0.0 || cw > 1.0
+             || (fix_mul((bsx - asx) >> 8, (csy - asy) >> 8)
+               - fix_mul((bsy - asy) >> 8, (csx - asx) >> 8) <= 0))
+               norms[j] = BIG_FLOAT;
+      }
+   }
+}
+#endif
 
 
 static void _mm_transform_attachments(mxs_trans *segment_trans,

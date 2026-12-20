@@ -44,6 +44,13 @@
 //   !mdlist 0|1                     whole MD models from baked lists (no BSP walk)
 //   !psum 0|1                       portal summaries taken while the cell's points are cached
 //   !wr 0|1                         baked world polygons (ptdrawhw.c ps2wr_*)
+//   !mmfast 0|1|2                   creature meshes on the PS2 path (2: both, mf:bad* counts)
+//   !mftri 0|1                      mesh triangles straight from the point/uv/colour arrays
+//   !mmwfast 0|1                    mesh weighted vertices with the polynomial sine
+//   !r3objfast 0|1|2                world-parent segment transform (2: compare, r3:o*)
+//   !cretjc 0|1                     creature looked up once per mesh model
+//   !mlvu0 0|1|2                    light kernel on VU0 (2: compare with the C loop)
+//   !mlsoa 0|1                      mesh lights turned into segment space on VU0
 //   !mlbuf 0|1                      mesh lighting output in a fixed buffer
 //   !mtbatch 0|1                    world polygons batched per texture pair on VU1
 //   !propframe 0|1                  flush the render property cache every frame
@@ -81,6 +88,13 @@ extern "C" int g_ps2Vu0Code;    // r3d xfrmproj.c
 extern "C" int g_ps2Sprites;    // gs_backend.c
 extern "C" int g_ps2PgSprites;  // pgroup.c
 extern "C" int g_ps2PgLight;    // rendobj.cpp
+extern "C" int g_ps2MmFast;     // mm render.c
+extern "C" int g_ps2MmTri;      // mm render.c
+extern "C" int g_ps2MlVu0;      // mlight.c
+extern "C" int g_ps2MmWFast;    // mm xformseg.c
+extern "C" int g_ps2R3ObjFast;  // r3d object.c
+extern "C" int g_ps2CretJointCache;   // creature.cpp
+extern "C" int g_ps2MlSoa;      // mlight.c
 extern "C" int g_ps2Vu0Clip;    // r3d xfrmproj.c
 extern "C" int g_ps2WorldFan;   // gs_backend.c
 extern "C" int g_ps2MtReuse;    // gs_backend.c
@@ -257,6 +271,27 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "pglight")) {
       g_ps2PgLight = std::atoi(p + 8);
       std::printf("[cmd] particle group lighting %d\n", g_ps2PgLight);
+   } else if (!std::strcmp(op, "mmfast")) {
+      g_ps2MmFast = std::atoi(p + 7);
+      std::printf("[cmd] mesh fast path %d\n", g_ps2MmFast);
+   } else if (!std::strcmp(op, "mftri")) {
+      g_ps2MmTri = std::atoi(p + 6);
+      std::printf("[cmd] mesh triangle blocks %d\n", g_ps2MmTri);
+   } else if (!std::strcmp(op, "mlvu0")) {
+      g_ps2MlVu0 = std::atoi(p + 6);
+      std::printf("[cmd] VU0 lighting %d\n", g_ps2MlVu0);
+   } else if (!std::strcmp(op, "mmwfast")) {
+      g_ps2MmWFast = std::atoi(p + 8);
+      std::printf("[cmd] fast weighted points %d\n", g_ps2MmWFast);
+   } else if (!std::strcmp(op, "r3objfast")) {
+      g_ps2R3ObjFast = std::atoi(p + 10);
+      std::printf("[cmd] world-parent segment transform %d\n", g_ps2R3ObjFast);
+   } else if (!std::strcmp(op, "cretjc")) {
+      g_ps2CretJointCache = std::atoi(p + 7);
+      std::printf("[cmd] creature joint cache %d\n", g_ps2CretJointCache);
+   } else if (!std::strcmp(op, "mlsoa")) {
+      g_ps2MlSoa = std::atoi(p + 6);
+      std::printf("[cmd] mesh lights on VU0 per segment %d\n", g_ps2MlSoa);
    } else if (!std::strcmp(op, "pgsprites")) {
       g_ps2PgSprites = std::atoi(p + 10);
       std::printf("[cmd] particle group sprites %d\n", g_ps2PgSprites);

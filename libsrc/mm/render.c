@@ -480,6 +480,418 @@ void mm_set_render_pipeline(ubyte pipe)
 
 
 #include <ps2zone.h>
+#ifdef DARK_PLATFORM_PS2
+#include <g2.h>
+// ---- Creature meshes the PS2 way (`!mmfast`, default 1; 2 = compute both
+// ways, count differences in mf:bad*, draw the old way)
+// The engine transforms a mesh per segment through r3's object stack,
+// lights each chunk through the light callback with r3's transforms and
+// hands every triangle to r3_draw_poly -> lgd3d: ~2 ms per guard.  Here
+// each segment's transforms come from the same matrix calls without the
+// stack (r3_ps2_object_trans), the points from r3's VU0 loop into compact
+// buffers (r3_ps2_xform_pts, same values), the light values from mlight's
+// own loop with the segment's transform (mm_ps2_multi_light), and the
+// visible triangles go into the MD model VU1 batches (gs_backend.c
+// Ps2GsMdListPoly) from corner lists baked once per model.  Frames in
+// which a point is behind the camera or far off screen take the old path.
+int g_ps2MmFast = 1;
+extern int r3_ps2_xform_pts(int n, const mxs_trans *o2c, const mxs_vector *src, float *dst, int *sxy);
+extern void r3_ps2_object_trans(const mxs_trans *t, mxs_trans *o2w, mxs_trans *o2c, mxs_vector *vino);
+extern int r3_ps2_mesh_space(void);
+extern void r3_ps2_force_setup(void);
+extern int g_r3Ps2Lgd3d;              // r3d/primfunc.c
+extern fix r3d_x_off, r3d_y_off;      // r3d/space.c
+extern void lgd3d_ps2_md_begin(void);
+extern void lgd3d_ps2_md_proj(int ok, long xoff, long yoff);
+extern int lgd3d_ps2_md_list_ok(void);
+extern int lgd3d_ps2_md_list_colors(int nl, const float *lit, int rgb, uint32 *qw);
+extern int lgd3d_ps2_md_list_tex(grs_bitmap *bm);
+extern int lgd3d_ps2_md_list_solid(int nl, const float *lit, int rgb, uint32 *qw);
+extern void Ps2GsMdListPoly(int n, const uint32 *c, const uchar *pts, const ulong *ofs,
+                            const uint32 *colQw);
+extern int mm_ps2_weighted_points(mms_data_chunk *d, quat *qchild, const mxs_trans *o2c,
+                                  float *pts, int *sxy);
+extern void mm_ps2_stretchy_normals(mms_segment *s, const float *pts, const int *sxy, float *norms);
+static void mm_setup_material(int index);
+
+static mmf_light_cback mmd_ps2_light_base;
+static mmf_ps2_light_cback mmd_ps2_light;
+
+void mm_ps2_set_light_callback(mmf_light_cback base, mmf_ps2_light_cback func)
+{
+   mmd_ps2_light_base = base;
+   mmd_ps2_light = func;
+}
+
+#define MMF_MAXV 511     // lgd3d_ps2_md_list_colors takes < 512
+#define MMF_MAXP 1024
+#define MMF_MAXA 16
+#define MMF_SLOTS 16
+
+typedef struct {
+   mms_model *m;
+   ushort verts, pgons;
+   ulong pgon_off, uvn_off;
+   int ok;
+   uint32 *corners;   // per polygon (v | v << 16, u, v) of v[2], v[1], v[0]
+   ushort *toff;      // per polygon 16 * v[2], v[1], v[0] (Ps2GsMdListTris)
+   void *uvraw;       // uvq's block
+   float *uvq;        // per vertex (u, v, 0, 0), 16-byte aligned
+   uint32 use;
+} sMmfBake;
+static sMmfBake g_mmf[MMF_SLOTS];
+static uint32 g_mmfClock;
+
+static float g_mmfPts[MMF_MAXV][4] __attribute__((aligned(16)));   // x, y, z, w
+static int g_mmfSxy[MMF_MAXV][2];                                    // grp.sx, sy
+static float g_mmfLit[3 * MMF_MAXV];
+static float g_mmfNorms[MMF_MAXP];
+static uint32 g_mmfColQw[4 * (MMF_MAXV + 1)] __attribute__((aligned(16)));
+static uint32 g_mmfSolidQw[4 * (MMF_MAXV + 1)] __attribute__((aligned(16)));
+static mxs_trans g_mmfAttach[MMF_MAXA];
+static ulong g_mmfOfs[MMF_MAXV];     // point i at 16 i in g_mmfPts
+// !mftri (default 1): triangles straight from the point, uv and colour
+// arrays through Ps2GsMdListTris; 0 = Ps2GsMdListPoly per triangle.
+int g_ps2MmTri = 1;
+static ushort g_mmfTri[3 * MMF_MAXP];
+extern void Ps2GsMdListTris(int ntri, const ushort *off, const uchar *pts,
+                            const uchar *uvq, const uchar *col);
+// Odd while mm_ps2_render asks for one model's joints, a new value per model
+// (creature.cpp looks the creature up once per model).
+int g_mmPs2Gen;
+static uchar g_mmfR3[3][sizeof(r3s_point) + 2 * sizeof(float)];
+
+static void mmf_material(int index, ulong *handle, mme_mat *type)
+{
+   // as mm_setup_material: version 1 models have the shorter record
+   if (mmd_model_version == MM_ACCLD_VER) {
+      mms_ssmatr *r = &((mms_ssmatr *)mmd_smatrs)[index];
+      *handle = r->handle; *type = r->type;
+   } else {
+      mms_smatr *r = &mmd_smatrs[index];
+      *handle = r->handle; *type = r->type;
+   }
+}
+
+static void mmf_bake(sMmfBake *b, mms_model *m)
+{
+   int i, k;
+   uint32 *w;
+   b->ok = 0;
+   if (b->corners) { Free(b->corners); b->corners = NULL; }
+   if (b->toff) { Free(b->toff); b->toff = NULL; }
+   if (b->uvraw) { Free(b->uvraw); b->uvraw = NULL; b->uvq = NULL; }
+   if (m->verts > MMF_MAXV || m->pgons > MMF_MAXP) return;
+   for (i = 0; i < m->segs; ++i) {   // every chunk within the model
+      const mms_segment *sg = &mmd_segs[i];
+      for (k = 0; k < sg->smatsegs; ++k) {
+         const mms_data_chunk *d = &mmd_smatsegs[mmd_mappings[sg->map_start + k]].data;
+         if (mmd_mappings[sg->map_start + k] >= m->smatsegs ||
+             d->vert_start + d->verts > m->verts || d->pgon_start + d->pgons > m->pgons ||
+             ((sg->flags & MMSEG_FLAG_STRETCHY) && d->weight_start + d->verts > m->weights))
+            return;
+      }
+   }
+   for (i = 0; i < m->pgons; ++i)
+      if (mmd_pgons[i].norm >= m->pgons || mmd_pgons[i].smatr_id >= m->smatrs)
+         return;
+   w = b->corners = (uint32 *)Malloc(m->pgons * 9 * sizeof(uint32));
+   b->toff = (ushort *)Malloc(m->pgons * 3 * sizeof(ushort));
+   b->uvraw = Malloc(m->verts * 16 + 15);
+   if (!w || !b->toff || !b->uvraw) return;
+   b->uvq = (float *)(((ulong)b->uvraw + 15) & ~15ul);
+   for (i = 0; i < m->pgons; ++i) {
+      const mms_pgon *p = &mmd_pgons[i];
+      for (k = 2; k >= 0; --k, w += 3) {   // mm_render_pgon_block's order
+         const uint32 v = p->v[k];
+         if (v >= m->verts) return;
+         w[0] = v | (v << 16);
+         memcpy(&w[1], &mmd_vert_uvns[v].u, 4);
+         memcpy(&w[2], &mmd_vert_uvns[v].v, 4);
+         b->toff[3 * i + 2 - k] = (ushort)(16 * v);
+      }
+   }
+   for (i = 0; i < m->verts; ++i) {
+      memcpy(&b->uvq[4 * i], &mmd_vert_uvns[i].u, 4);
+      memcpy(&b->uvq[4 * i + 1], &mmd_vert_uvns[i].v, 4);
+      b->uvq[4 * i + 2] = b->uvq[4 * i + 3] = 0.0f;
+   }
+   b->ok = 1;
+}
+
+static sMmfBake *mmf_get(mms_model *m)
+{
+   sMmfBake *b, *old = &g_mmf[0];
+   int i;
+   ++g_mmfClock;
+   for (i = 0; i < MMF_SLOTS; ++i) {
+      b = &g_mmf[i];
+      if (b->m == m && b->verts == m->verts && b->pgons == m->pgons &&
+          b->pgon_off == m->pgon_off && b->uvn_off == m->vert_uvn_off) {
+         b->use = g_mmfClock;
+         return b;
+      }
+      if (b->use < old->use) old = b;
+   }
+   b = old;
+   b->m = m; b->verts = m->verts; b->pgons = m->pgons;
+   b->pgon_off = m->pgon_off; b->uvn_off = m->vert_uvn_off;
+   b->use = g_mmfClock;
+   PS2_ZONE_COUNT("mf:bake", 1);   // TEMP
+   mmf_bake(b, m);
+   return b;
+}
+
+// A material group could not take the VU1 batch: its visible polygons as
+// the engine draws them (r3_draw_poly), from the compact buffers.
+static void mmf_draw_r3(const mms_pgon *p, int rgb)
+{
+   r3s_point *vl[3];
+   int k;
+   for (k = 0; k < 3; ++k) {
+      const int v = p->v[2 - k];
+      r3s_point *r = (r3s_point *)g_mmfR3[k];
+      g2s_point *g = (g2s_point *)&r->grp;
+      memset(r, 0, sizeof(g_mmfR3[k]));
+      r->p.x = g_mmfPts[v][0]; r->p.y = g_mmfPts[v][1]; r->p.z = g_mmfPts[v][2];
+      r->grp.sx = g_mmfSxy[v][0]; r->grp.sy = g_mmfSxy[v][1]; r->grp.w = g_mmfPts[v][3];
+      r->grp.u = mmd_vert_uvns[v].u; r->grp.v = mmd_vert_uvns[v].v;
+      if (rgb) { g->i = g_mmfLit[3 * v]; g->h = g_mmfLit[3 * v + 1]; g->d = g_mmfLit[3 * v + 2]; }
+      else g->i = g_mmfLit[v];
+      vl[k] = r;
+   }
+   r3_start_block();
+   r3_draw_poly(3, vl);
+   r3_end_block();
+}
+
+// Computes the model (points, light values, facing) into the compact
+// buffers and, with draw, draws it.  0: the old path must do it (nothing
+// has been drawn then).
+static int mm_ps2_render(mms_model *m, mms_custom_data *d, int draw)
+{
+   const int rgb = mmd_rgb_lighting ? 1 : 0;
+   const int ls = rgb ? 3 : 1;   // light values per point
+   const int na = d ? d->num_attachments : 0;
+   mxs_trans *att = d ? g_mmfAttach : NULL;
+   sMmfBake *b;
+   mms_segment *seg;
+   int s, i, bad = 0;
+
+   if (!g_r3Ps2Lgd3d || render_pipeline != &mmd_rpipelines[MM_RPIPE_HARDWARE] ||
+       block_render_cback != mm_render_pgon_block || use_debug || !joint_pos_cback ||
+       !stretchy_joint_cback || !mmd_light_cback || mmd_light_cback != mmd_ps2_light_base ||
+       !mmd_ps2_light || m->verts > MMF_MAXV || m->pgons > MMF_MAXP || na > MMF_MAXA ||
+       grd_gc.fill_type != FILL_NORM || !r3_ps2_mesh_space()) {
+      PS2_ZONE_COUNT("mf:rstate", 1);   // TEMP
+      return 0;
+   }
+   if (draw) {
+      lgd3d_ps2_md_begin();
+      lgd3d_ps2_md_proj(1, r3d_x_off, r3d_y_off);
+      if (!lgd3d_ps2_md_list_ok()) {
+         PS2_ZONE_COUNT("mf:rlgd", 1);   // TEMP
+         return 0;
+      }
+   }
+   PS2_ZONE_BEGIN(zf);   // TEMP
+   _mm_set_globals(m, d);
+   b = mmf_get(m);
+   if (!b->ok) {
+      PS2_ZONE_COUNT("mf:rbake", 1);   // TEMP
+      return 0;
+   }
+   if (!g_mmfOfs[1])
+      for (i = 0; i < MMF_MAXV; ++i) g_mmfOfs[i] = 16 * i;
+   r3_start_block();   // w2c valid for r3_ps2_object_trans
+   r3_end_block();
+   PS2_ZONE_LAP(zf, "mf:setup");
+   // mm_transform_seg_any per segment, without r3's stack
+   g_mmPs2Gen = (g_mmPs2Gen + 1) | 1;   // odd: inside
+   for (s = 0, seg = mmd_segs; s < m->segs; ++s, ++seg) {
+      const int nss = seg->smatsegs;
+      const mms_mapping *map = &mmd_mappings[seg->map_start];
+      mxs_trans trans, o2w, o2c;
+      mxs_vector vino;
+      quat q;
+      int c;
+      if (!nss && !na) continue;
+      PS2_ZONE_BEGIN(zs);   // TEMP
+      if (seg->flags & MMSEG_FLAG_STRETCHY)
+         stretchy_joint_cback(m, seg->joint_id, &trans, &q);
+      else
+         joint_pos_cback(m, seg->joint_id, &trans);
+      PS2_ZONE_LAP(zs, "mf:joint");
+      r3_ps2_object_trans(&trans, &o2w, &o2c, &vino);
+      PS2_ZONE_LAP(zs, "mf:otrans");
+      for (c = 0; c < nss; ++c) {
+         mms_data_chunk *dc = &mmd_smatsegs[map[c]].data;
+         const int v0 = dc->vert_start;
+         if (!dc->verts) continue;
+         if (seg->flags & MMSEG_FLAG_STRETCHY) {
+            bad |= mm_ps2_weighted_points(dc, &q, &o2c, g_mmfPts[0], g_mmfSxy[0]);
+            PS2_ZONE_LAP(zs, "mf:wpts");
+         } else {
+            int j;
+            bad |= r3_ps2_xform_pts(dc->verts, &o2c, &mmd_vert_vecs[v0], g_mmfPts[v0], g_mmfSxy[v0]);
+            PS2_ZONE_LAP(zs, "mf:rpts");
+            for (j = dc->pgon_start; j < dc->pgon_start + dc->pgons; j++)
+               g_mmfNorms[j] = mx_dot_vec(&vino, &mmd_norms[j]);
+            PS2_ZONE_LAP(zs, "mf:rnorm");
+         }
+         mmd_ps2_light(dc->verts, &g_mmfLit[ls * v0], mmd_vert_uvns + v0, mmd_vert_vecs + v0, &o2w);
+         PS2_ZONE_LAP(zs, "mf:light");
+      }
+      PS2_ZONE_END(zs, "mf:segatt");
+      if (na) {   // _mm_transform_attachments
+         int a;
+         for (a = 0; a < na; ++a)
+            if (d->attachment_list[a].segment_index == s)
+               mx_mul_trans(&att[a], &trans, &d->attachment_list[a].relative_trans);
+      }
+   }
+   ++g_mmPs2Gen;   // even: outside
+   PS2_ZONE_LAP(zf, "mf:segs");
+   if (bad) {
+      PS2_ZONE_COUNT("mf:rclip", 1);   // TEMP
+      PS2_ZONE_END(zf, "mf:bail");
+      return 0;
+   }
+   for (s = 0, seg = mmd_segs; s < m->segs; ++s, ++seg)
+      if (seg->flags & MMSEG_FLAG_STRETCHY)
+         mm_ps2_stretchy_normals(seg, g_mmfPts[0], g_mmfSxy[0], g_mmfNorms);
+   PS2_ZONE_LAP(zf, "mf:snorms");
+   if (!draw) {
+      PS2_ZONE_END(zf, "mf:check");
+      return 1;
+   }
+   if (!lgd3d_ps2_md_list_colors(m->verts, g_mmfLit, rgb, g_mmfColQw)) {
+      PS2_ZONE_COUNT("mf:rcolor", 1);   // TEMP
+      PS2_ZONE_END(zf, "mf:bail");
+      return 0;
+   }
+   PS2_ZONE_LAP(zf, "mf:colors");
+   // _mm_hardware_render -> mm_render_pgon_block, polygons in model order
+   {
+      const uint32 *w = b->corners;
+      const mms_pgon *p = mmd_pgons;
+      const uint32 *col = g_mmfColQw;
+      int cur = -1, ok = 0, drawn = 0, tri = 0, ntri = 0;
+      for (i = 0; i < m->pgons; ++i, ++p, w += 9) {
+         if ((g_mmfNorms[p->norm] + p->d) <= 0.0)
+            continue;
+         if (p->smatr_id != cur) {
+            ulong handle;
+            mme_mat type;
+            if (ntri) {
+               Ps2GsMdListTris(ntri, g_mmfTri, (const uchar *)g_mmfPts, (const uchar *)b->uvq,
+                               (const uchar *)col);
+               ntri = 0;
+            }
+            cur = p->smatr_id;
+            mmf_material(cur, &handle, &type);
+            tri = 0;
+            if (type == MM_MAT_TMAP) {
+               grs_bitmap *bm = (grs_bitmap *)mm_resolve_texture(handle);
+               col = g_mmfColQw;
+               ok = bm && lgd3d_ps2_md_list_tex(bm);
+            } else {
+               r3_set_color(((cur+50)%255)+1);
+               col = g_mmfSolidQw;
+               ok = lgd3d_ps2_md_list_solid(m->verts, g_mmfLit, rgb, g_mmfSolidQw);
+            }
+            tri = ok && g_ps2MmTri;
+            if (!ok) {
+               PS2_ZONE_COUNT("mf:r3group", 1);   // TEMP
+               r3_ps2_force_setup();
+               mm_setup_material(cur);
+            }
+         }
+         if (tri) {
+            const ushort *o = &b->toff[3 * i];
+            g_mmfTri[3 * ntri] = o[0]; g_mmfTri[3 * ntri + 1] = o[1]; g_mmfTri[3 * ntri + 2] = o[2];
+            ++ntri;
+         } else if (ok)
+            Ps2GsMdListPoly(3, w, (const uchar *)g_mmfPts, g_mmfOfs, col);
+         else
+            mmf_draw_r3(p, rgb);
+         ++drawn;
+      }
+      if (ntri)
+         Ps2GsMdListTris(ntri, g_mmfTri, (const uchar *)g_mmfPts, (const uchar *)b->uvq,
+                         (const uchar *)col);
+      PS2_ZONE_COUNT("mf:polys", drawn);   // TEMP
+      PS2_ZONE_LAP(zf, "mf:draw");
+      r3_ps2_force_setup();
+      if (cur >= 0)
+         mm_setup_material(cur);   // r3's context as the engine leaves it
+   }
+   for (i = na - 1; i >= 0; --i)
+      (*mmd_attachment_cback)(&att[i], &d->attachment_list[i]);
+   current_smatr_id = -1;
+   mmd_tmap_mode = R3_PL_TEXTURE;
+   PS2_ZONE_END(zf, "mf:attach");
+   return 1;
+}
+
+// !mmfast 2: the engine's transform has just filled its buffers; compute
+// the same model the PS2 way and count the differences (bitwise).
+static void mm_ps2_check(mms_model *m, mms_custom_data *d)
+{
+   const int rgb = mmd_rgb_lighting ? 1 : 0;
+   int i, bv = 0, bs = 0, bl = 0, bn = 0, ba = 0, bv4 = 0, bs4 = 0, bl4 = 0;
+   if (!mm_ps2_render(m, d, 0)) {
+      PS2_ZONE_COUNT("mf:cskip", 1);
+      return;
+   }
+   for (i = 0; i < m->verts; ++i) {
+      const r3s_point *p = mmd_buff_point(i);
+      const g2s_point *g = (const g2s_point *)&p->grp;
+      if (memcmp(&p->p, g_mmfPts[i], 12) || memcmp(&p->grp.w, &g_mmfPts[i][3], 4)) ++bv;
+      if (p->grp.sx != g_mmfSxy[i][0] || p->grp.sy != g_mmfSxy[i][1]) ++bs;
+      {   // beyond rounding: 1e-5 of the point's size (x and y are scaled to
+          // the screen in projection space), a quarter pixel (16.16), half a
+          // colour step of light
+         const float *q = g_mmfPts[i];
+         const float ax = p->p.x < 0 ? -p->p.x : p->p.x, ay = p->p.y < 0 ? -p->p.y : p->p.y;
+         const float az = p->p.z < 0 ? -p->p.z : p->p.z;
+         const float tol = 1e-5f * (ax + ay + az + 1.0f);
+         int c;
+         const float dx = p->p.x - q[0], dy = p->p.y - q[1], dz = p->p.z - q[2];
+         const int ex = p->grp.sx - g_mmfSxy[i][0], ey = p->grp.sy - g_mmfSxy[i][1];
+         if (dx > tol || -dx > tol || dy > tol || -dy > tol || dz > tol || -dz > tol) ++bv4;
+         if (ex > 0x4000 || -ex > 0x4000 || ey > 0x4000 || -ey > 0x4000) ++bs4;
+         for (c = 0; c < (rgb ? 3 : 1); ++c) {
+            const float *gl = rgb ? (c == 0 ? &g->i : c == 1 ? &g->h : &g->d) : &g->i;
+            const float dl = *gl - g_mmfLit[(rgb ? 3 : 1) * i + c];
+            if (dl > 1.0f / 512 || -dl > 1.0f / 512) { ++bl4; break; }
+         }
+      }
+      if (rgb ? (memcmp(&g->i, &g_mmfLit[3 * i], 4) || memcmp(&g->h, &g_mmfLit[3 * i + 1], 4) ||
+                 memcmp(&g->d, &g_mmfLit[3 * i + 2], 4))
+              : memcmp(&g->i, &g_mmfLit[i], 4)) ++bl;
+   }
+   for (i = 0; i < m->pgons; ++i) {
+      const mms_pgon *p = &mmd_pgons[i];
+      const int a = (mmd_buff_norms[p->norm] + p->d) <= 0.0;
+      const int c = (g_mmfNorms[p->norm] + p->d) <= 0.0;
+      if (a != c) ++bn;
+   }
+   for (i = 0; d && i < d->num_attachments; ++i)
+      if (memcmp(&mmd_buff_attach_trans[i], &g_mmfAttach[i], sizeof(mxs_trans))) ++ba;
+   PS2_ZONE_COUNT("mf:chk", 1);
+   if (bv) PS2_ZONE_COUNT("mf:badpt", bv);
+   if (bv4) PS2_ZONE_COUNT("mf:badpt4", bv4);
+   if (bs4) PS2_ZONE_COUNT("mf:badsxy4", bs4);
+   if (bl4) PS2_ZONE_COUNT("mf:badlit4", bl4);
+   if (bs) PS2_ZONE_COUNT("mf:badsxy", bs);
+   if (bl) PS2_ZONE_COUNT("mf:badlit", bl);
+   if (bn) PS2_ZONE_COUNT("mf:badface", bn);
+   if (ba) PS2_ZONE_COUNT("mf:badatt", ba);
+}
+#endif
+
+#include <ps2zone.h>
 void mm_render_model(mms_model *m, mms_custom_data *d, ulong flags)
 {
    void *buff;
@@ -488,6 +900,15 @@ void mm_render_model(mms_model *m, mms_custom_data *d, ulong flags)
 
    AssertMsg(render_pipeline,
              "must call mm_init before rendering mesh model\n");
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2MmFast == 1) {
+      int r;
+      PS2_ZONE_BEGIN(zp);   // TEMP
+      r = mm_ps2_render(m, d, 1);
+      PS2_ZONE_END(zp, "mf:all");
+      if (r) return;
+   }
+#endif
 
    // The real work, as you can see, varies by pipeline.
    {
@@ -504,6 +925,10 @@ void mm_render_model(mms_model *m, mms_custom_data *d, ulong flags)
       PS2_ZONE_BEGIN(z0);
       render_pipeline->transform(m, flags);
       PS2_ZONE_END(z0, "mm:xform");
+#ifdef DARK_PLATFORM_PS2
+      if (g_ps2MmFast == 2)
+         mm_ps2_check(m, d);
+#endif
 
       // sort--or not
       PS2_ZONE_BEGIN(z1);

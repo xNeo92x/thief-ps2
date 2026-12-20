@@ -236,6 +236,76 @@ void r3_ps2_get_o2c(float *m)
 }
 #endif
 
+#ifdef DARK_PLATFORM_PS2
+// PS2 mesh segments (mm render.c mm_ps2_render): n points (12 bytes apart,
+// may be unaligned) through o2c with transform_block_proj_vu0's
+// instructions, so the values are the same, into dst (x, y, z, w = 1/z;
+// 16 bytes each, aligned) and sxy (grp.sx, grp.sy).  Returns nonzero if a
+// point lies behind the near plane or outside the GS guard band (4
+// half-screens around the centre): there the caller takes r3's path.
+// Only for projection space without user clip planes (r3_ps2_mesh_space).
+int r3_ps2_xform_pts(int n, const mxs_trans *o2c, const mxs_vector *src, float *dst, int *sxy)
+{
+   float m[4][4] __attribute__((aligned(16)));
+   const int xoff = r3d_glob.x_off, yoff = r3d_glob.y_off;
+   const float gx = 4.0f * r3d_glob.x_clip, gy = 4.0f * r3d_glob.y_clip;
+   const float nearp = r3d_near_plane;
+   const uchar *s = (const uchar *)src;
+   int i, bad = 0;
+   for (i = 0; i < 3; ++i) {
+      m[i][0] = o2c->mat.vec[i].x; m[i][1] = o2c->mat.vec[i].y; m[i][2] = o2c->mat.vec[i].z; m[i][3] = 0.0f;
+   }
+   m[3][0] = o2c->vec.x; m[3][1] = o2c->vec.y; m[3][2] = o2c->vec.z; m[3][3] = 0.0f;
+   __asm__ volatile(
+      "lqc2  $vf4, 0x00(%0)\n"
+      "lqc2  $vf5, 0x10(%0)\n"
+      "lqc2  $vf6, 0x20(%0)\n"
+      "lqc2  $vf7, 0x30(%0)\n"
+      : : "r"(m) : "memory");
+   for (i = 0; i < n; ++i, dst += 4, sxy += 2, s += 12) {
+      uint64_t t0, t1;
+      __asm__ volatile(
+         "pref    0, 96(%2)\n"
+         "ulw     %0, 0(%2)\n"
+         "ulw     %1, 4(%2)\n"
+         "pextlw  %0, %1, %0\n"
+         "ulw     %1, 8(%2)\n"
+         "pcpyld  %0, %1, %0\n"
+         "qmtc2   %0, $vf1\n"
+         "vmulax.xyz  $ACC, $vf4, $vf1x\n"
+         "vmadday.xyz $ACC, $vf5, $vf1y\n"
+         "vmaddaz.xyz $ACC, $vf6, $vf1z\n"
+         "vmaddw.xyz  $vf2, $vf7, $vf0w\n"
+         "vdiv    $Q, $vf0w, $vf2z\n"
+         "vwaitq\n"
+         "vmulq.w  $vf2, $vf0, $Q\n"      // w = 1/z
+         "vmulq.xy $vf3, $vf2, $Q\n"      // x/z, y/z
+         "vftoi0.xy $vf3, $vf3\n"
+         "sqc2    $vf2, 0(%3)\n"
+         "qmfc2   %0, $vf3\n"
+         "addu    %1, %0, %4\n"
+         "sw      %1, 0(%5)\n"
+         "dsrl32  %0, %0, 0\n"
+         "addu    %0, %0, %6\n"
+         "sw      %0, 4(%5)\n"
+         : "=&r"(t0), "=&r"(t1)
+         : "r"(s), "r"(dst), "r"(xoff), "r"(sxy), "r"(yoff)
+         : "memory");
+      {
+         const float x = dst[0], y = dst[1], z = dst[2];
+         bad |= (z < nearp) | (x > gx * z) | (x < -gx * z) | (y > gy * z) | (y < -gy * z);
+      }
+   }
+   return bad;
+}
+
+// The mesh path's conditions on r3: projection space, no user clip planes.
+int r3_ps2_mesh_space(void)
+{
+   return r3d_glob.cur_space == R3_PROJECT_SPACE && r3d_num_planes == 0;
+}
+#endif
+
 void r3_transform_block_proj(int n, r3s_point *dest, mxs_vector *src)
 {
    uchar *cur, *last;

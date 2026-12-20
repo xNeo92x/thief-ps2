@@ -1737,6 +1737,14 @@ int lgd3d_ps2_md_list_colors(int nl, const float *lit, int rgb, uint32 *qw)
    return 1;
 }
 
+// The state conditions of the list functions below (the mesh path checks
+// them before it computes anything).
+int lgd3d_ps2_md_list_ok(void)
+{
+   return g_ps2MdVu && ps2_md_proj_ok && !lgd3d_punt_buffer && !lgd3d_punt_d3d &&
+          !lgd3d_blend && lgd3d_alpha == 255 && !lgd3d_iterated_alpha;
+}
+
 // A model's texture group: lgd3d_ps2_md_poly's texture and state setup,
 // then the VU1 batch.  0: draw the group's polygons the usual way.
 int lgd3d_ps2_md_list_tex(grs_bitmap *bm)

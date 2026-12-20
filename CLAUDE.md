@@ -45,6 +45,65 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## 2026-12-20, afternoon (creature meshes; measured on hardware)
+
+- **Creature meshes on a PS2-own path** (`libsrc/mm/render.c`
+  `mm_ps2_render`, `!mmfast`, default 1). Meshes have no queue path,
+  and r3's parent object is the world. Per segment the path runs:
+  - the joint callback;
+  - the segment transform without r3's stack (`r3_ps2_object_trans`,
+    object.c);
+  - points on VU0 into compact buffers (`r3_ps2_xform_pts`, xfrmproj.c:
+    x, y, z, w and sx, sy; bails out if a point needs clipping);
+  - weighted vertices through a sink (`mm_ps2_weighted_points`,
+    xformseg.c);
+  - lighting with the segment's o2w (`mm_ps2_multi_light`, mlight.c).
+
+  After the segments come the stretchy normals on the compact buffers,
+  colours per vertex, and triangles into the MD VU1 batch
+  (`Ps2GsMdListTris`). A model's corners, triangle offsets and uv qwords
+  are baked once (`mmf_bake`). `!mmfast 2` computes both paths and counts
+  the differences (`mf:bad*`).
+- **Check:** with the exact parts (`!mmwfast 0`, `!r3objfast 0`) the
+  results are bitwise identical. With all fast parts only rounding
+  remains: points under 1e-5 relative, screen under 1/4 pixel, light
+  under 1/512, same back-face decisions.
+- **Result:** the guard ("A merchant": 29 segments, 332 polygons, 251
+  vertices) went from ~2.2-2.4 to ~1.25 ms per frame, of which ~0.07 ms
+  are the TEMP zones (~80 cycles per zone call). With the guard in view
+  46-47 -> 49-50 fps; without it 54-55. Image checked with `!gsshot`.
+- **The toggles** (default 1, each measured in a guard pass):
+  - `!mlvu0`: the light kernel on VU0 (`ml_vu0_verts`), 4 near and 4 far
+    lights per instruction. MD models use it too: `md:vlight` 21 -> 13
+    ms/s. `!mlvu0 2` compares it with the C loop: no value off by more
+    than 1/1024.
+  - `!mlsoa`: the light constants are built once per model from the
+    world-space lights, and per segment all lights are turned into
+    segment space at once on VU0. Light per segment 13 -> 9 us.
+  - `!mmwfast`: a polynomial sine in the slerp. Weights are nearly unique
+    per vertex (merchant: 68 weighted vertices, 55 weights), so the weight
+    cache rarely hits. Saves ~0.07 ms.
+  - `!r3objfast`: when the parent is the identity, o2w = t, and w2c * t
+    is computed inline. Saves ~0.05 ms. On the EE, `mx_mul_trans(I, t)`
+    is not bitwise t (`!r3objfast 2` counts the differences), so this
+    path differs in the last bits.
+  - `!cretjc`: the creature and the neck override (a ghost hash search)
+    are looked up once per model. The joint callback per segment went
+    4.1 -> ~1.7 us.
+  - `!mftri`: triangles come straight from the point, uv and colour
+    arrays; the fan size is patched in with pcpyud/pextlw/pcpyld. Draw
+    ~0.29 -> ~0.2 ms.
+- **Left per guard:**
+  - weighted points ~0.3 ms (arc ~3 us per chunk, the slerp loop, the
+    VU0 sink for ~5 points per chunk);
+  - light ~0.23 ms (mostly the per-vertex kernel now, with its 4 VU0
+    divisions);
+  - draw ~0.2 ms;
+  - stretchy normals ~0.1 ms.
+
+  Only a model-wide pass (all vertices in one VU0 or VU1 run instead of
+  per chunk) would cut much more.
+
 ## 2026-12-20 (measured on hardware)
 
 - **Particles as GS sprites** (`gs_backend.c` `Ps2GsDrawSprite`, called
