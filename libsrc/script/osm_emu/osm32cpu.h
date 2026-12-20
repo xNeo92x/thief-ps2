@@ -43,11 +43,24 @@ struct sCpuState
    sCpuState();
 };
 
+// Guest memory in 4 KB pages behind a two-level table. Map only reserves
+// pages; a page gets host memory when it is first written or loaded, and
+// reads of an untouched page see zeros. So a large reservation (the guest
+// heap, the stack) costs only what the guest really uses, which matters on
+// the PS2 (32 MB for everything).
 class cMemory
 {
 public:
+   cMemory();
+   ~cMemory();
+   cMemory(cMemory &&other);
+   cMemory &operator=(cMemory &&other);
+   cMemory(const cMemory &) = delete;
+   cMemory &operator=(const cMemory &) = delete;
+
    bool Map(uint32_t base, uint32_t size, unsigned access, std::string *error);
    bool Load(uint32_t address, const void *source, size_t size, std::string *error);
+   void Reset();
 
    bool Read8(uint32_t address, uint8_t *value, std::string *error) const;
    bool Read16(uint32_t address, uint16_t *value, std::string *error) const;
@@ -58,19 +71,42 @@ public:
    bool Write32(uint32_t address, uint32_t value, std::string *error);
    bool Write64(uint32_t address, uint64_t value, std::string *error);
    bool Fetch8(uint32_t address, uint8_t *value, std::string *error) const;
+   // The readable bytes from address to the end of its page, for bulk reads
+   // such as strings; null (and 0) if the page is not readable.
+   const uint8_t *ReadSpan(uint32_t address, uint32_t *length) const;
+
+   // Host bytes behind committed pages and page tables.
+   size_t CommittedBytes() const { return m_committed; }
 
 private:
-   struct sRegion
+   enum
    {
-      uint32_t base;
-      uint64_t end;
-      unsigned access;
-      std::vector<uint8_t> bytes;
+      kPageBits = 12,
+      kPageSize = 1 << kPageBits,
+      kTableBits = 10,
+      kTableSize = 1 << kTableBits,
+      kDirectorySize = 1 << (32 - kPageBits - kTableBits),
+      kMapped = 0x80
    };
 
-   const sRegion *Find(uint32_t address, size_t size, unsigned access) const;
-   sRegion *Find(uint32_t address, size_t size, unsigned access);
-   std::vector<sRegion> m_regions;
+   struct sTable
+   {
+      uint8_t *page[kTableSize];
+      uint8_t access[kTableSize];
+   };
+
+   const uint8_t *ReadPointer(uint32_t address, unsigned access) const;
+   uint8_t *WritePointer(uint32_t address, unsigned access,
+                         std::string *error);
+   bool ReadSlow(uint32_t address, uint8_t *bytes, unsigned size,
+                 std::string *error) const;
+   bool WriteSlow(uint32_t address, const uint8_t *bytes, unsigned size,
+                  std::string *error);
+
+   sTable *m_tables[kDirectorySize];
+   size_t m_committed;
+   mutable uint32_t m_fetchPage;
+   mutable const uint8_t *m_fetchBase;
 };
 
 class iHostCalls
@@ -80,7 +116,30 @@ public:
    virtual bool Handles(uint32_t address) const = 0;
    virtual bool Invoke(uint32_t address, sCpuState *state, cMemory *memory,
                        std::string *error) = 0;
+   // Diagnostics: a key per kind of host call (by default its address)
+   // and a readable name for it.
+   virtual uint32_t ProfileKey(uint32_t address, const sCpuState &,
+                               const cMemory &) const { return address; }
+   virtual void Describe(uint32_t key, char *text, size_t size) const;
 };
+
+#ifdef DARK_PLATFORM_PS2
+// TEMP: EE cycles per kind of host call, at any depth. cycles includes
+// guest code run from inside the call (nested messages); self does not.
+struct sHostProfile
+{
+   uint32_t key;
+   uint32_t calls;
+   uint64_t cycles;
+   uint64_t self;
+   uint32_t maxSelf;   // the most expensive single call (own time)
+};
+enum { kHostProfileSize = 256 };
+extern sHostProfile g_hostProfile[kHostProfileSize];
+extern int g_hostDepth;
+// Cycles of guest runs nested in the innermost running host call.
+extern unsigned g_hostNestedCycles;
+#endif
 
 class cCpu
 {

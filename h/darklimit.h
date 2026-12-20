@@ -245,4 +245,18 @@
 #error Runtime AI path capacity cannot represent AIPATH 3.4
 #endif
 
+#ifdef DARK_PLATFORM_PS2
+/* The PS2 plays the original missions at 640x480 in 32 MB of RAM. These
+ * per-frame portal arrays, sized for NewDark's extended limits, would hold
+ * ~2.4 MB of it; the values below keep a margin above the original engine's
+ * own (768 active cells, 2048 clip regions, 128 visible objects) and every
+ * use is bounds-checked. Saved for the mission scripts and the heap. */
+#undef DARK_LIMIT_RUNTIME_ACTIVE_WR_CELLS
+#define DARK_LIMIT_RUNTIME_ACTIVE_WR_CELLS              1024
+#undef DARK_LIMIT_RUNTIME_PORTAL_CLIP_REGIONS
+#define DARK_LIMIT_RUNTIME_PORTAL_CLIP_REGIONS          4096
+#undef DARK_LIMIT_RUNTIME_VISIBLE_OBJECTS
+#define DARK_LIMIT_RUNTIME_VISIBLE_OBJECTS              1280
+#endif
+
 #endif /* __DARKLIMIT_H */

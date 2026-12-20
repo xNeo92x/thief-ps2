@@ -1,12 +1,15 @@
 // Portable IA-32 interpreter for legacy OSM modules.
 
 #include <osm_emu/osm32cpu.h>
+#include <ps2zone.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <sstream>
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 
 namespace
 {
@@ -80,26 +83,80 @@ sCpuState::sCpuState()
    memset(x87, 0, sizeof(x87));
 }
 
-const cMemory::sRegion *cMemory::Find(uint32_t address, size_t size,
-                                      unsigned access) const
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "the OSM guest memory stores values in host order (little-endian)"
+#endif
+
+namespace
 {
-   const uint64_t end = static_cast<uint64_t>(address) + size;
-   if (end > 0x100000000ull)
-      return 0;
-   for (size_t i = 0; i < m_regions.size(); ++i)
-   {
-      const sRegion &region = m_regions[i];
-      if (address >= region.base && end <= region.end &&
-          (region.access & access) == access)
-         return &region;
-   }
-   return 0;
+// What a page reads as before it is first written.
+const uint8_t g_zeroPage[4096] = {};
+
+bool AllZero(const uint8_t *bytes, size_t size)
+{
+   for (size_t i = 0; i < size; ++i)
+      if (bytes[i])
+         return false;
+   return true;
+}
+} // namespace
+
+cMemory::cMemory()
+ : m_committed(0),
+   m_fetchPage(~0u),
+   m_fetchBase(0)
+{
+   memset(m_tables, 0, sizeof(m_tables));
 }
 
-cMemory::sRegion *cMemory::Find(uint32_t address, size_t size, unsigned access)
+cMemory::~cMemory()
 {
-   return const_cast<sRegion *>(
-      static_cast<const cMemory *>(this)->Find(address, size, access));
+   Reset();
+}
+
+cMemory::cMemory(cMemory &&other)
+ : m_committed(other.m_committed),
+   m_fetchPage(~0u),
+   m_fetchBase(0)
+{
+   memcpy(m_tables, other.m_tables, sizeof(m_tables));
+   memset(other.m_tables, 0, sizeof(other.m_tables));
+   other.m_committed = 0;
+   other.m_fetchPage = ~0u;
+   other.m_fetchBase = 0;
+}
+
+cMemory &cMemory::operator=(cMemory &&other)
+{
+   if (this != &other)
+   {
+      Reset();
+      memcpy(m_tables, other.m_tables, sizeof(m_tables));
+      memset(other.m_tables, 0, sizeof(other.m_tables));
+      m_committed = other.m_committed;
+      other.m_committed = 0;
+      other.m_fetchPage = ~0u;
+      other.m_fetchBase = 0;
+   }
+   return *this;
+}
+
+void cMemory::Reset()
+{
+   for (unsigned t = 0; t < kDirectorySize; ++t)
+   {
+      sTable *table = m_tables[t];
+      if (!table)
+         continue;
+      for (unsigned i = 0; i < kTableSize; ++i)
+         free(table->page[i]);
+      free(table);
+      m_tables[t] = 0;
+   }
+   m_committed = 0;
+   m_fetchPage = ~0u;
+   m_fetchBase = 0;
 }
 
 bool cMemory::Map(uint32_t base, uint32_t size, unsigned access,
@@ -111,142 +168,279 @@ bool cMemory::Map(uint32_t base, uint32_t size, unsigned access,
    if (end > 0x100000000ull)
       return Fail(error, "guest region wraps the 32-bit address space");
 
-   for (size_t i = 0; i < m_regions.size(); ++i)
-      if (base < m_regions[i].end && end > m_regions[i].base)
+   const uint32_t first = base >> kPageBits;
+   const uint32_t last = static_cast<uint32_t>((end - 1) >> kPageBits);
+   for (uint32_t page = first; page <= last; ++page)
+   {
+      const sTable *table = m_tables[page >> kTableBits];
+      if (table && table->access[page & (kTableSize - 1)])
          return Fail(error, "guest memory regions overlap");
-
-   sRegion region;
-   region.base = base;
-   region.end = end;
-   region.access = access;
-   try
-   {
-      region.bytes.assign(size, 0);
-      m_regions.push_back(region);
    }
-   catch (...)
+   for (uint32_t page = first; page <= last; ++page)
    {
-      return Fail(error, "cannot allocate guest memory");
+      sTable *&table = m_tables[page >> kTableBits];
+      if (!table)
+      {
+         table = static_cast<sTable *>(calloc(1, sizeof(sTable)));
+         if (!table)
+            return Fail(error, "cannot allocate guest memory");
+         m_committed += sizeof(sTable);
+      }
+      table->access[page & (kTableSize - 1)] =
+         static_cast<uint8_t>(kMapped | (access & 7));
    }
-
-   std::sort(m_regions.begin(), m_regions.end(),
-      [](const sRegion &left, const sRegion &right) {
-         return left.base < right.base;
-      });
    if (error)
       error->clear();
+   return true;
+}
+
+inline const uint8_t *cMemory::ReadPointer(uint32_t address,
+                                           unsigned access) const
+{
+   const sTable *table = m_tables[address >> (kPageBits + kTableBits)];
+   if (!table)
+      return 0;
+   const unsigned index = (address >> kPageBits) & (kTableSize - 1);
+   const unsigned flags = table->access[index];
+   if (!(flags & kMapped) || (flags & access) != access)
+      return 0;
+   const uint8_t *page = table->page[index];
+   return (page ? page : g_zeroPage) + (address & (kPageSize - 1));
+}
+
+const uint8_t *cMemory::ReadSpan(uint32_t address, uint32_t *length) const
+{
+   const uint8_t *bytes = ReadPointer(address, kMemRead);
+   *length = bytes ? kPageSize - (address & (kPageSize - 1)) : 0;
+   return bytes;
+}
+
+uint8_t *cMemory::WritePointer(uint32_t address, unsigned access,
+                               std::string *error)
+{
+   sTable *table = m_tables[address >> (kPageBits + kTableBits)];
+   const unsigned index = (address >> kPageBits) & (kTableSize - 1);
+   const unsigned flags = table ? table->access[index] : 0;
+   if (!(flags & kMapped) || (flags & access) != access)
+   {
+      FailAddress(error, access ? "guest write fault at"
+                                : "guest load targets unmapped memory at",
+                  address);
+      return 0;
+   }
+   uint8_t *page = table->page[index];
+   if (!page)
+   {
+      page = static_cast<uint8_t *>(calloc(1, kPageSize));
+      if (!page)
+      {
+         FailAddress(error, "cannot allocate a guest page at", address);
+         return 0;
+      }
+      table->page[index] = page;
+      m_committed += kPageSize;
+   }
+   return page + (address & (kPageSize - 1));
+}
+
+bool cMemory::ReadSlow(uint32_t address, uint8_t *bytes, unsigned size,
+                       std::string *error) const
+{
+   if (static_cast<uint64_t>(address) + size > 0x100000000ull)
+      return FailAddress(error, "guest read fault at", address);
+   for (unsigned i = 0; i < size; ++i)
+   {
+      const uint8_t *p = ReadPointer(address + i, kMemRead);
+      if (!p)
+         return FailAddress(error, "guest read fault at", address);
+      bytes[i] = *p;
+   }
+   return true;
+}
+
+bool cMemory::WriteSlow(uint32_t address, const uint8_t *bytes,
+                        unsigned size, std::string *error)
+{
+   if (static_cast<uint64_t>(address) + size > 0x100000000ull)
+      return FailAddress(error, "guest write fault at", address);
+   // Check every byte first: a faulting write changes nothing.
+   for (unsigned i = 0; i < size; ++i)
+      if (!ReadPointer(address + i, kMemWrite))
+         return FailAddress(error, "guest write fault at", address);
+   for (unsigned i = 0; i < size; ++i)
+   {
+      uint8_t *p = WritePointer(address + i, kMemWrite, error);
+      if (!p)
+         return false;
+      *p = bytes[i];
+   }
    return true;
 }
 
 bool cMemory::Load(uint32_t address, const void *source, size_t size,
                    std::string *error)
 {
-   sRegion *region = Find(address, size, 0);
-   if (!region)
-      return FailAddress(error, "guest load targets unmapped memory at", address);
-   memcpy(&region->bytes[address - region->base], source, size);
+   if (static_cast<uint64_t>(address) + size > 0x100000000ull)
+      return FailAddress(error, "guest load targets unmapped memory at",
+                         address);
+   const uint8_t *from = static_cast<const uint8_t *>(source);
+   while (size)
+   {
+      const uint32_t offset = address & (kPageSize - 1);
+      const size_t chunk = (std::min)(size, static_cast<size_t>(kPageSize - offset));
+      const sTable *table = m_tables[address >> (kPageBits + kTableBits)];
+      const unsigned index = (address >> kPageBits) & (kTableSize - 1);
+      if (!table || !(table->access[index] & kMapped))
+         return FailAddress(error, "guest load targets unmapped memory at",
+                            address);
+      // Zeros into an untouched page need no host memory.
+      if (table->page[index] || !AllZero(from, chunk))
+      {
+         uint8_t *p = WritePointer(address, 0, error);
+         if (!p)
+            return false;
+         memcpy(p, from, chunk);
+      }
+      address += static_cast<uint32_t>(chunk);
+      from += chunk;
+      size -= chunk;
+   }
    return true;
 }
 
 bool cMemory::Read8(uint32_t address, uint8_t *value, std::string *error) const
 {
-   const sRegion *region = Find(address, 1, kMemRead);
-   if (!region)
+   const uint8_t *p = ReadPointer(address, kMemRead);
+   if (!p)
       return FailAddress(error, "guest read fault at", address);
-   *value = region->bytes[address - region->base];
+   *value = *p;
    return true;
 }
 
 bool cMemory::Read16(uint32_t address, uint16_t *value, std::string *error) const
 {
-   const sRegion *region = Find(address, 2, kMemRead);
-   if (!region)
-      return FailAddress(error, "guest read fault at", address);
-   const uint8_t *p = &region->bytes[address - region->base];
-   *value = static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+   if ((address & (kPageSize - 1)) <= kPageSize - 2)
+   {
+      const uint8_t *p = ReadPointer(address, kMemRead);
+      if (!p)
+         return FailAddress(error, "guest read fault at", address);
+      memcpy(value, p, 2);
+      return true;
+   }
+   uint8_t bytes[2];
+   if (!ReadSlow(address, bytes, 2, error))
+      return false;
+   memcpy(value, bytes, 2);
    return true;
 }
 
 bool cMemory::Read32(uint32_t address, uint32_t *value, std::string *error) const
 {
-   const sRegion *region = Find(address, 4, kMemRead);
-   if (!region)
-      return FailAddress(error, "guest read fault at", address);
-   const uint8_t *p = &region->bytes[address - region->base];
-   *value = static_cast<uint32_t>(p[0]) |
-            (static_cast<uint32_t>(p[1]) << 8) |
-            (static_cast<uint32_t>(p[2]) << 16) |
-            (static_cast<uint32_t>(p[3]) << 24);
+   if ((address & (kPageSize - 1)) <= kPageSize - 4)
+   {
+      const uint8_t *p = ReadPointer(address, kMemRead);
+      if (!p)
+         return FailAddress(error, "guest read fault at", address);
+      memcpy(value, p, 4);
+      return true;
+   }
+   uint8_t bytes[4];
+   if (!ReadSlow(address, bytes, 4, error))
+      return false;
+   memcpy(value, bytes, 4);
    return true;
 }
 
 bool cMemory::Read64(uint32_t address, uint64_t *value, std::string *error) const
 {
-   const sRegion *region = Find(address, 8, kMemRead);
-   if (!region)
-      return FailAddress(error, "guest read fault at", address);
-   const uint8_t *p = &region->bytes[address - region->base];
-   *value = static_cast<uint64_t>(p[0]) |
-            (static_cast<uint64_t>(p[1]) << 8) |
-            (static_cast<uint64_t>(p[2]) << 16) |
-            (static_cast<uint64_t>(p[3]) << 24) |
-            (static_cast<uint64_t>(p[4]) << 32) |
-            (static_cast<uint64_t>(p[5]) << 40) |
-            (static_cast<uint64_t>(p[6]) << 48) |
-            (static_cast<uint64_t>(p[7]) << 56);
+   if ((address & (kPageSize - 1)) <= kPageSize - 8)
+   {
+      const uint8_t *p = ReadPointer(address, kMemRead);
+      if (!p)
+         return FailAddress(error, "guest read fault at", address);
+      memcpy(value, p, 8);
+      return true;
+   }
+   uint8_t bytes[8];
+   if (!ReadSlow(address, bytes, 8, error))
+      return false;
+   memcpy(value, bytes, 8);
    return true;
 }
 
 bool cMemory::Write8(uint32_t address, uint8_t value, std::string *error)
 {
-   sRegion *region = Find(address, 1, kMemWrite);
-   if (!region)
-      return FailAddress(error, "guest write fault at", address);
-   region->bytes[address - region->base] = value;
+   uint8_t *p = WritePointer(address, kMemWrite, error);
+   if (!p)
+      return false;
+   *p = value;
    return true;
 }
 
 bool cMemory::Write16(uint32_t address, uint16_t value, std::string *error)
 {
-   sRegion *region = Find(address, 2, kMemWrite);
-   if (!region)
-      return FailAddress(error, "guest write fault at", address);
-   uint8_t *p = &region->bytes[address - region->base];
-   p[0] = static_cast<uint8_t>(value);
-   p[1] = static_cast<uint8_t>(value >> 8);
-   return true;
+   if ((address & (kPageSize - 1)) <= kPageSize - 2)
+   {
+      uint8_t *p = WritePointer(address, kMemWrite, error);
+      if (!p)
+         return false;
+      memcpy(p, &value, 2);
+      return true;
+   }
+   uint8_t bytes[2];
+   memcpy(bytes, &value, 2);
+   return WriteSlow(address, bytes, 2, error);
 }
 
 bool cMemory::Write32(uint32_t address, uint32_t value, std::string *error)
 {
-   sRegion *region = Find(address, 4, kMemWrite);
-   if (!region)
-      return FailAddress(error, "guest write fault at", address);
-   uint8_t *p = &region->bytes[address - region->base];
-   p[0] = static_cast<uint8_t>(value);
-   p[1] = static_cast<uint8_t>(value >> 8);
-   p[2] = static_cast<uint8_t>(value >> 16);
-   p[3] = static_cast<uint8_t>(value >> 24);
-   return true;
+   if ((address & (kPageSize - 1)) <= kPageSize - 4)
+   {
+      uint8_t *p = WritePointer(address, kMemWrite, error);
+      if (!p)
+         return false;
+      memcpy(p, &value, 4);
+      return true;
+   }
+   uint8_t bytes[4];
+   memcpy(bytes, &value, 4);
+   return WriteSlow(address, bytes, 4, error);
 }
 
 bool cMemory::Write64(uint32_t address, uint64_t value, std::string *error)
 {
-   sRegion *region = Find(address, 8, kMemWrite);
-   if (!region)
-      return FailAddress(error, "guest write fault at", address);
-   uint8_t *p = &region->bytes[address - region->base];
-   for (unsigned i = 0; i < 8; ++i)
-      p[i] = static_cast<uint8_t>(value >> (i * 8));
-   return true;
+   if ((address & (kPageSize - 1)) <= kPageSize - 8)
+   {
+      uint8_t *p = WritePointer(address, kMemWrite, error);
+      if (!p)
+         return false;
+      memcpy(p, &value, 8);
+      return true;
+   }
+   uint8_t bytes[8];
+   memcpy(bytes, &value, 8);
+   return WriteSlow(address, bytes, 8, error);
 }
 
 bool cMemory::Fetch8(uint32_t address, uint8_t *value, std::string *error) const
 {
-   const sRegion *region = Find(address, 1, kMemExecute);
-   if (!region)
+   if ((address >> kPageBits) == m_fetchPage)
+   {
+      *value = m_fetchBase[address & (kPageSize - 1)];
+      return true;
+   }
+   const uint8_t *p = ReadPointer(address, kMemExecute);
+   if (!p)
       return FailAddress(error, "guest execute fault at", address);
-   *value = region->bytes[address - region->base];
+   // Remember a committed page: its host memory stays put until Reset,
+   // and its access rights never change.
+   const uint8_t *base = p - (address & (kPageSize - 1));
+   if (base != g_zeroPage)
+   {
+      m_fetchPage = address >> kPageBits;
+      m_fetchBase = base;
+   }
+   *value = *p;
    return true;
 }
 
@@ -708,10 +902,70 @@ bool cCpu::Condition(unsigned condition) const
    return false;
 }
 
+void iHostCalls::Describe(uint32_t key, char *text, size_t size) const
+{
+   snprintf(text, size, "%08x", static_cast<unsigned>(key));
+}
+
+#ifdef DARK_PLATFORM_PS2
+sHostProfile g_hostProfile[kHostProfileSize];
+int g_hostDepth;
+unsigned g_hostNestedCycles;
+
+static void RecordHostCall(uint32_t key, unsigned cycles, unsigned self)
+{
+   unsigned slot = (key ^ (key >> 12)) & (kHostProfileSize - 1);
+   for (unsigned probe = 0; probe < kHostProfileSize; ++probe)
+   {
+      sHostProfile &entry = g_hostProfile[slot];
+      if (entry.calls == 0 || entry.key == key)
+      {
+         entry.key = key;
+         ++entry.calls;
+         entry.cycles += cycles;
+         entry.self += self;
+         if (self > entry.maxSelf)
+            entry.maxSelf = self;
+         return;
+      }
+      slot = (slot + 1) & (kHostProfileSize - 1);
+   }
+}
+#endif
+
 bool cCpu::Step(std::string *error)
 {
    if (m_host && m_host->Handles(m_state.eip))
+   {
+#ifdef DARK_PLATFORM_PS2
+      const uint32_t address = m_state.eip;
+      if (g_ps2ZoneOn)
+      {
+         const uint32_t key = m_host->ProfileKey(address, m_state, m_memory);
+         const unsigned outerNested = g_hostNestedCycles;
+         g_hostNestedCycles = 0;
+         ++g_hostDepth;
+         const unsigned start = Ps2ZoneNow();
+         const bool invoked = m_host->Invoke(address, &m_state, &m_memory, error);
+         const unsigned cycles = Ps2ZoneNow() - start;
+         --g_hostDepth;
+         RecordHostCall(key, cycles, cycles - g_hostNestedCycles);
+         g_hostNestedCycles = outerNested;
+         if (g_hostDepth == 0)
+         {
+            static int zs = -1;
+            Ps2ZoneAddAt(&zs, "osm:host", cycles, 1);
+         }
+         return invoked;
+      }
+      ++g_hostDepth;
+      const bool invoked = m_host->Invoke(address, &m_state, &m_memory, error);
+      --g_hostDepth;
+      return invoked;
+#else
       return m_host->Invoke(m_state.eip, &m_state, &m_memory, error);
+#endif
+   }
 
    const uint32_t instructionAddress = m_state.eip;
    uint8_t opcode;
@@ -2809,6 +3063,7 @@ cCpu::eRunResult cCpu::Run(uint32_t stopAddress, uint64_t instructionLimit,
       if (m_state.eip == stopAddress)
       {
          if (error) error->clear();
+         PS2_ZONE_COUNT("osm:insn", static_cast<unsigned>(count));
          return kRunStopped;
       }
       const uint32_t instructionAddress = m_state.eip;

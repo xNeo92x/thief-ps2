@@ -1961,6 +1961,39 @@ void AnnotateObject(ObjID obj, int wid, int hgt)
 // Actually render the transparent item and weapon selections
 //
 
+// The selection display drew into a canvas allocated and freed every frame
+// (w*h*2 bytes). In a mission the PS2 heap runs near its limit, so that
+// allocation failed mid-fight and the clear wrote through a NULL pointer.
+// Each slot now keeps its pixels and only grows them.
+static uchar* gSelBits[kNumItemSels];
+static int gSelBytes[kNumItemSels];
+
+static grs_canvas* sel_canvas(int i, grs_canvas* canv, uint type, int w, int h)
+{
+   int bpp;
+   switch (type)
+   {
+      case BMT_FLAT8: bpp = 1; break;
+      case BMT_FLAT16: bpp = 2; break;
+      case BMT_FLAT24: bpp = 3; break;
+      default: return NULL;
+   }
+   if (w <= 0 || h <= 0)
+      return NULL;
+   const int bytes = w * h * bpp;
+   if (bytes > gSelBytes[i])
+   {
+      uchar* bits = (uchar*)malloc(bytes);
+      if (!bits)
+         return NULL;   // out of memory: skip this frame
+      free(gSelBits[i]);
+      gSelBits[i] = bits;
+      gSelBytes[i] = bytes;
+   }
+   gr_init_canvas(canv, gSelBits[i], type, w, h);
+   return canv;
+}
+
 static void render_selection_display(ulong time)
 {
    int i;
@@ -2024,7 +2057,10 @@ static void render_selection_display(ulong time)
       if (!RECT_ENCLOSES(&screen,&draw))
          continue;
 
-      grs_canvas* pcanv = gr_alloc_canvas(grd_canvas->bm.type,RectWidth(&draw),RectHeight(&draw));
+      grs_canvas canv;
+      grs_canvas* pcanv = sel_canvas(i, &canv, grd_canvas->bm.type, RectWidth(&draw), RectHeight(&draw));
+      if (!pcanv)
+         continue;
       // @TODO: fix clipping (?) bug so that we can go to a sub-canvas
       // of grd_canvas rather than an off-screen canvas
       // What we really want is to render using hardware. To do this,
@@ -2097,7 +2133,7 @@ static void render_selection_display(ulong time)
       pcanv->bm.flags |= BMF_TRANS;
       gr_set_cliprect(0,0,grd_canvas->bm.w,grd_canvas->bm.h);
       gr_bitmap(&pcanv->bm,draw.ul.x,draw.ul.y);
-      gr_free_canvas(pcanv);
+      gr_close_canvas(pcanv);   // the pixels stay with the slot
    }
 }
 

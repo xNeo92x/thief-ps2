@@ -73,6 +73,9 @@ public:
 	void RemoveResourceType(const char* pExt, IResType* pType);
 	void FreeData(cResourceTypeData* pData, BOOL bTestUser);
 	cResourceTypeData* GetResourceTypeData(IRes* pRes);
+#ifdef DARK_PLATFORM_PS2
+	void Ps2Census();   // TEMP: loaded resource data by type ([mem] res)
+#endif
 
 private:
 	void CleanResources();

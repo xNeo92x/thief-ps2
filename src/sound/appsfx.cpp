@@ -749,6 +749,34 @@ static void _sfx_free(_sfx *fx, BOOL makeCallback)
       _sfx_cleanup_fx(fx, makeCallback);
 }
 
+#ifdef DARK_PLATFORM_PS2
+// A sound whose data could not be loaded (out of memory) is not tried again
+// for two seconds: a looping ambient that failed was restarted ~24 times a
+// second, each try purging the resource cache and printing asserts.
+#define SFX_FAILED_SLOTS 16
+#define SFX_FAILED_MS 2000
+static struct { char name[32]; ulong time; } sfx_failed[SFX_FAILED_SLOTS];
+static int sfx_failed_next;
+
+static BOOL sfx_failed_recently(const char *name)
+{
+   const ulong now = tm_get_millisec_unrecorded();
+   for (int i = 0; i < SFX_FAILED_SLOTS; ++i)
+      if (sfx_failed[i].name[0] && now - sfx_failed[i].time < SFX_FAILED_MS &&
+          !strncmp(sfx_failed[i].name, name, sizeof(sfx_failed[i].name) - 1))
+         return TRUE;
+   return FALSE;
+}
+
+static void sfx_failed_note(const char *name)
+{
+   strncpy(sfx_failed[sfx_failed_next].name, name, sizeof(sfx_failed[0].name) - 1);
+   sfx_failed[sfx_failed_next].name[sizeof(sfx_failed[0].name) - 1] = 0;
+   sfx_failed[sfx_failed_next].time = tm_get_millisec_unrecorded();
+   sfx_failed_next = (sfx_failed_next + 1) % SFX_FAILED_SLOTS;
+}
+#endif
+
 // actually goes and gets the ISndSample, fills in the real data
 // for now, it also looks up the resource, cause why not
 static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
@@ -774,6 +802,26 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
       fx->pRes = pResMan->Bind(tmpname, RESTYPE_SOUND, pSoundPath);
       snd_mprintf(("Binding %d: %s (%d)\n",_sfx_get_hnd_from_ptr(fx),tmpname,GetRefCount(fx->pRes)));
    }
+
+#ifdef DARK_PLATFORM_PS2
+   // Long one-shots (speech: 50-400 KB of ADPCM) play from the archive in
+   // parts (the engine's own streamed source, CreateNRezStreamedSoundSource)
+   // instead of being loaded whole. In a mission the heap is full and cut
+   // into pieces after two minutes, and a whole 191 KB voice line found no
+   // block (the training's KE1TR020 was lost, 2026-12-20). Loops keep the
+   // memory path: they replay their data.
+   if (fx->pRes && !(fx->flags & SFXFLG_STREAM) && !(fx->parm.flag & SFXFLG_LOOP) &&
+       !(fx->flags & SFXFLG_ASYNCHWAIT))
+   {
+      const long nSize = fx->pRes->GetSize();
+      if (nSize > 48 * 1024)
+      {
+         printf("[snd] stream from disc: %s (%ld bytes)\n", tmpname, nSize);   // TEMP
+         fx->flags |= SFXFLG_STREAM;
+         fx->parm.flag |= SFXFLG_STREAM;
+      }
+   }
+#endif
 
    if (fx->pRes)
    {
@@ -808,7 +856,16 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
          else
          {
             snd_mprintf(("NormalLock %d: %s (%d)\n",_sfx_get_hnd_from_ptr(fx),tmpname,GetRefCount(fx->pRes)));;
+#ifdef DARK_PLATFORM_PS2
+            if (!sfx_failed_recently(tmpname))
+            {
+               pSound = fx->pRes->Lock();
+               if (!pSound)
+                  sfx_failed_note(tmpname);
+            }
+#else
             pSound = fx->pRes->Lock();
+#endif
          }
 
          // Check for successful lock.

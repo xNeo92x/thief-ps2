@@ -83,6 +83,9 @@ public:
    void           SetAttribs( sSndAttribs *pAttribs );
 
 private:
+#ifdef DARK_PLATFORM_PS2
+   friend void Ps2SndSrcCounts(uint32* pMade, uint32* pDestroyed);   // TEMP
+#endif
 
    static uint32        mNextSerialNum;
    static uint32        mSourcesMade;

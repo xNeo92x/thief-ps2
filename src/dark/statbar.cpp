@@ -110,6 +110,9 @@ void cStatusBar::Update(ulong time)
          {
          if (!mpCanvas)
             mpCanvas = gr_alloc_canvas(grd_canvas->bm.type,w,h);
+         // Out of memory: try again next frame.
+         if (!mpCanvas)
+            return;
          gr_push_canvas(mpCanvas);
          gr_clear(0);
          }

@@ -561,6 +561,8 @@ void cLoadout::draw_obj(ObjID obj, invRendState* state, Rect& r)
    grs_canvas *draw_canvas;
    grs_canvas *base_canvas = DefaultGUIcanvas ? DefaultGUIcanvas : grd_canvas;
    draw_canvas = gr_alloc_canvas(gr_bm_type_to_flat(base_canvas->bm.type), w, h);
+   if (!draw_canvas)   // out of memory
+      return;
    gr_push_canvas(draw_canvas);
    gr_clear(0); // @HACK: should really guiclear here to get the right background, but for loadout, 
                 // its just black anyway.

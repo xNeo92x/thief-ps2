@@ -59,7 +59,10 @@ static void watchdog(void *arg)
       // mallinfo) while the game thread was inside file I/O, and twice the
       // mission load hung or crashed in the SIF RPC end handler right after
       // the first report.  Report only stalls longer than any load.
-      if (++stalled >= 10 && stalled < 15) {
+      ++stalled;
+      if ((stalled >= 10 && stalled < 15) ||
+          (stalled < 300 && stalled % 10 == 0)) {
+         extern unsigned g_ps2TexFailed, g_ps2TexGiveUps, g_ps2TexUnbound, g_ps2TexDumps;
          ee_thread_status_t st;
          uint32_t ua, pc, c;
          struct mallinfo mi = mallinfo();
@@ -73,8 +76,18 @@ static void watchdog(void *arg)
                 (unsigned)*(volatile uint32_t *)0x1000A020, (unsigned)(ua - lastUa),
                 Ps2StackUsed(), mi.uordblks, sbrk(0));
          lastUa = ua;
-         if (stalled == 10) Ps2UnalignedDump();
-         Ps2FnRingDump();
+         // VIF1 DMA (channel 1) and VIF1: the frame's chain to VU1 and the GS.
+         printf("[wd] D1_CHCR=%08x D1_MADR=%08x D1_QWC=%x D1_TADR=%08x VIF1_STAT=%08x "
+                "VIF1_ERR=%x VIF1_CODE=%08x tex failed=%u giveups=%u unbound=%u dumps=%u\n",
+                (unsigned)*(volatile uint32_t *)0x10009000, (unsigned)*(volatile uint32_t *)0x10009010,
+                (unsigned)*(volatile uint32_t *)0x10009020, (unsigned)*(volatile uint32_t *)0x10009030,
+                (unsigned)*(volatile uint32_t *)0x10003C00, (unsigned)*(volatile uint32_t *)0x10003C20,
+                (unsigned)*(volatile uint32_t *)0x10003C80, g_ps2TexFailed, g_ps2TexGiveUps,
+                g_ps2TexUnbound, g_ps2TexDumps);
+         if (stalled == 10) {
+            Ps2UnalignedDump();
+            Ps2FnRingDump();
+         }
       }
    }
 }

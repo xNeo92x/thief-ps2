@@ -22,32 +22,56 @@ adapter), not in an emulator.
 
 | Area | State |
 |---|---|
-| Boot, data from USB (`mass:/THIEF`) or `host:` | works |
+| Boot, data from the internal SSD, USB (`mass:/THIEF`) or `host:` | works |
 | Main menu, options, mission briefing | works, 55-60 fps |
 | Menu navigation with the pad (D-pad, stick, Cross/Circle) | works, sliders not yet |
-| Training mission: 3D world, lightmap shadows, HUD | works, ~8 fps |
-| Movement, jumping, crouching, quick menu, AI guards | works |
-| Mission scripts (`.osm`, x86 code) | skipped for now |
-| Sound | software mixer over audsrv, not verified in missions |
+| Training mission: 3D world, lightmap shadows, HUD | works; start room 60 fps, other rooms 16-55 fps |
+| Movement, jumping, crouching, climbing, inventory, map, AI | works |
+| Mission scripts (`.osm`, x86 code) | run in an x86 interpreter |
+| Training mission from start to end (voice-overs, doors, sword, bow, items, rope) | plays through |
+| End of a mission (debrief screen) | crashed so far; a fix is built, not yet tested |
+| Sound and speech | works (software mixer over audsrv) |
 | Movies | skipped |
 | Saves to memory card | not yet |
 
-Known problems: low frame rate in missions, thin cracks between polygons
-while moving, and a tight memory budget (the EE has 32 MB for code, data
-and heap).
+Known problems:
+
+- The EE has 32 MB for code, data and heap. After a few minutes in a
+  mission the heap is full and fragmented, so some speech lines are lost.
+  A slow leak of small blocks adds to it.
+- The frame rate drops in rooms with much sky and while sound propagates
+  through many rooms. A faster sky is built, not yet tested.
+- Water textures vanish in rectangular blocks for a moment.
+- Thin cracks between polygons while moving; not rechecked since the new
+  world renderer.
 
 ### How it works
 
 - **Graphics**: `libsrc/lgd3d/ps2/gs_backend.c` implements the engine's
-  render backend directly on the Graphics Synthesizer with gsKit. Textures
-  are stored as 8-bit palettized (PSMT8 + CLUT) and kept in a VRAM cache.
-  Lightmaps are applied in a second pass through their luminance. The
-  frame is drawn into a 32-bit buffer and copied to a dithered 16-bit
-  display buffer. Output is 480p for the Retro GEM, or NTSC/PAL.
+  render backend on the Graphics Synthesizer:
+  - Each frame is one VIF1 DMA chain to VU1. The microprograms
+    (`libsrc/lgd3d/ps2/vu1_lgd3d.vsm`) transform, project and light
+    polygons and kick them to the GS.
+  - World polygons are baked once per cell into records and drawn by
+    reference.
+  - Models are drawn from baked lists; creature meshes take a VU0/VU1
+    path.
+  - Particles are GS sprites.
+  - The cell transform, clip codes and mesh lighting run on VU0.
+  - Textures are stored as 8-bit palettized (PSMT8 + CLUT) and kept in a
+    VRAM cache. Lightmaps are applied in a second pass through their
+    luminance.
+  - The frame is drawn into a 32-bit buffer and copied to a dithered
+    16-bit display buffer. Output is 480p for the Retro GEM, or NTSC/PAL.
+- **Scripts**: the mission logic is the original x86 code in the `.osm`
+  modules. `libsrc/script/osm_emu` runs it in an interpreter, with paged
+  guest memory and the engine's script services bridged to the port.
 - **Platform**: `libsrc/platform/platform_ps2.cpp` covers files on
-  `mass:`/`host:`/`cdrom0:`, timers, user settings and logs.
+  `mass:`/`host:`/`cdrom0:`, timers, user settings and logs. The game's
+  `.crf` archives are read through own block buffers instead of stdio.
   `libsrc/input/ps2_gamepad.cpp` reads the pad, and
-  `libsrc/sound/ps2_audsrv.cpp` mixes sound.
+  `libsrc/sound/ps2_audsrv.cpp` mixes sound. Long sounds play from small
+  ring buffers.
 - **Memory**: `src/entry/ps2_alloc.c` is a small-block allocator. Many
   engine tables were shrunk and caches capped to fit 32 MB.
 - **Packed structures**: the engine stores many structures packed to
@@ -74,6 +98,8 @@ A Windows build recipe is in `tools/ps2/build_ps2.ps1` and
 ## Running on a PS2
 
 1. Format a USB stick as FAT32 or exFAT and create a `THIEF/` folder on it.
+   On a PS2 with an internal drive set up by the PSBBN Definitive Project,
+   the exFAT partition (`OPL`) also works and is found as `mass0:`.
 2. Copy your *Thief Gold* installation into `THIEF/` and add `thief.elf`.
    You can leave out `MOVIES/`, `GOODIES/`, `MAKING/` and the Windows-only
    files (`*.exe`, `*.dll`, `*.ico`, `*.pdf`, `*.txt`, ...). Keep every

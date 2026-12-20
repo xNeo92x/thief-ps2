@@ -8,7 +8,12 @@
 // destination scanline. The original 768-row ceiling corrupts adjacent global
 // data at modern resolutions such as 1920x1080. Keep the workspace at the
 // maximum scanline height accepted by the renderer.
+#ifdef DARK_PLATFORM_PS2
+// The PS2 draws at most 600 lines; 8192 cost ~1 MB of scan and sky buffers.
+#define G2C_MAX_HEIGHT 1024
+#else
 #define G2C_MAX_HEIGHT 8192
+#endif
 
 extern void g2_reset_scan_buffer(void);
 extern void g2_scan_convert(g2s_point *p1, g2s_point *p2);

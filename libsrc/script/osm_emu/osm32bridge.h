@@ -17,6 +17,11 @@ bool ReadStackArgument(const sCpuState &state, const cMemory &memory,
 bool ReturnStdcall(sCpuState *state, cMemory *memory, unsigned argumentBytes,
                    uint32_t result, std::string *error);
 
+// The guest's heap (HeapAlloc, the allocator interface, host-made guest
+// objects). Bookkeeping stays on the host so the guest cannot corrupt it.
+// Blocks are carved in rising address order and never merged, so the block
+// list stays sorted: lookups are a binary search, and freed blocks wait in
+// size-class lists for reuse.
 class cGuestHeap
 {
 public:
@@ -30,23 +35,36 @@ public:
    uint32_t GetSize(uint32_t address) const;
    int DidAlloc(uint32_t address) const;
 
+   size_t BlockCount() const { return m_blocks.size(); }
+   uint32_t BytesCarved() const { return m_next - m_base; }
+
 private:
    struct sBlock
    {
       uint32_t address;
       uint32_t size;
-      uint32_t capacity;
-      bool free;
+      uint32_t capacity;   // multiple of 16; bit 0 set while free
    };
 
-   sBlock *Find(uint32_t address);
-   const sBlock *Find(uint32_t address) const;
+   enum
+   {
+      kExactClasses = 64,                 // capacities 16 .. 1024
+      kClassCount = kExactClasses + 23    // then one class per power of two
+   };
+
+   static unsigned Class(uint32_t capacity);
+   static uint32_t Capacity(const sBlock &block) { return block.capacity & ~15u; }
+   static bool IsFree(const sBlock &block) { return (block.capacity & 1) != 0; }
+
+   size_t FindIndex(uint32_t address) const;
+   void Release(size_t index);
 
    cMemory *m_memory;
    uint32_t m_base;
    uint64_t m_end;
    uint32_t m_next;
    std::vector<sBlock> m_blocks;
+   std::vector<uint32_t> m_free[kClassCount];
 };
 
 } // namespace osm32

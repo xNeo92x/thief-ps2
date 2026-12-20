@@ -797,6 +797,30 @@ IStoreStream* cZipStorage::ReadyStreamAt(long nPos)
 
 ///////////////////////////////////////
 
+// ReadyStreamAt for one entry, positioned nOffset bytes into its data.
+// The local header is read only the first time; then *pDataOffset holds
+// where the data starts (0 = not known yet). A streamed sound reads its
+// entry in many small parts, and every header read cost two seeks and a
+// read through the IOP.
+IStoreStream* cZipStorage::ReadyStreamAtData(long nHeaderPos, uint32* pDataOffset, long nOffset)
+{
+	if (!*pDataOffset)
+	{
+		auto* pStream = ReadyStreamAt(nHeaderPos);
+		*pDataOffset = static_cast<uint32>(m_pZipStream->GetPos());
+		if (nOffset)
+			m_pZipStream->SetPos(static_cast<long>(*pDataOffset) + nOffset);
+		return pStream;
+	}
+
+	m_pZipStream->SetPos(static_cast<long>(*pDataOffset) + nOffset);
+	m_pZipStream->AddRef();
+
+	return m_pZipStream;
+}
+
+///////////////////////////////////////
+
 ulong cZipStorage::LastModified()
 {
 	return m_pZipStream->LastModified();

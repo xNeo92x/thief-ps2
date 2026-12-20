@@ -1,6 +1,7 @@
 // Portable execution and ABI wrapper for legacy 32-bit OSM modules.
 
 #include <osm_emu/osm32rt.h>
+#include <ps2zone.h>
 
 #include <string.h>
 
@@ -69,8 +70,20 @@ bool cModule::Call(uint32_t function, const uint32_t *arguments,
       }
    if (succeeded && !m_cpu.Push32(kStop, error))
       succeeded = false;
+#ifdef DARK_PLATFORM_PS2
+   // TEMP: outermost guest runs (osm:run includes osm:host); a run nested
+   // in a host call counts towards that call's nested time instead.
+   const bool outermost = m_callDepth == 1 && g_hostDepth == 0;
+   PS2_ZONE_BEGIN(zr);
+#endif
    if (succeeded && m_cpu.Run(kStop, 10000000, error) != cCpu::kRunStopped)
       succeeded = false;
+#ifdef DARK_PLATFORM_PS2
+   if (outermost)
+      PS2_ZONE_END(zr, "osm:run");
+   else if (g_hostDepth > 0)
+      g_hostNestedCycles += Ps2ZoneNow() - zr;
+#endif
    const uint32_t returnValue = m_cpu.State().reg[kEax];
    --m_callDepth;
    if (nested)
@@ -442,12 +455,9 @@ bool cModule::Load(const char *path, const char *moduleName,
    m_environment = environment;
    m_cpu.SetHostCalls(environment);
 
-   if (!m_image.Load(path, error) ||
+   // The image goes straight into guest memory (no host copy of it).
+   if (!m_image.Load(path, &m_cpu.Memory(), error) ||
        !environment->Prepare(&m_image, &m_cpu.Memory(), error) ||
-       !m_cpu.Memory().Map(m_image.LoadedBase(), m_image.ImageSize(),
-                           kMemRead | kMemWrite | kMemExecute, error) ||
-       !m_cpu.Memory().Load(m_image.LoadedBase(), m_image.Data(),
-                            m_image.ImageSize(), error) ||
        !m_cpu.Memory().Map(kStackBase, kStackSize,
                            kMemRead | kMemWrite, error))
    {

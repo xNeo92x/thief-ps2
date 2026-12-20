@@ -23,8 +23,15 @@ static tdrv_texture_info g_textureInfo[LGD3D_MAX_TEXTURES];
 static BOOL g_textureInfoValid[LGD3D_MAX_TEXTURES];
 static int g_chromaR = 255, g_chromaG = 0, g_chromaB = 255;
 
+#ifdef DARK_PLATFORM_PS2
+static void ResetTextureBytes(void);
+#endif
+
 extern "C" void LegacyTexturesInit(void)
 {
+#ifdef DARK_PLATFORM_PS2
+   ResetTextureBytes();
+#endif
    std::memset(g_legacyTextures, 0, sizeof(g_legacyTextures));
    std::memset(g_legacyBitmaps, 0, sizeof(g_legacyBitmaps));
    std::memset(g_textureInfoValid, 0, sizeof(g_textureInfoValid));
@@ -131,6 +138,43 @@ static BOOL GetTextureStorageSize(const tdrv_texture_info *info,
   return TRUE;
 }
 
+// RSD8 bitmaps store compressed data: decodes one into *decodedPixels and
+// points *bm and *bits at the flat copy.
+static bool DecodeRsd8(grs_bitmap **bm, const uchar **bits,
+                       grs_bitmap *decodedBitmap,
+                       std::vector<uchar> *decodedPixels) {
+  const grs_bitmap *source = *bm;
+  // RSD8 bitmaps store compressed data, so gr_init_bitmap() gives them a
+  // zero row stride. gd_rsd8_convert() uses row as the decoded output stride
+  // and expects a full flat bitmap buffer in the unpack configuration.
+  if (!*bits || source->w <= 0 || source->h <= 0 ||
+      source->h > INT_MAX / source->w)
+    return false;
+  const size_t decodedSize = (size_t)source->w * source->h;
+  try {
+    decodedPixels->resize(decodedSize);
+  } catch (...) {
+    return false;
+  }
+
+  grs_bitmap encodedBitmap = *source;
+  encodedBitmap.bits = const_cast<uchar *>(*bits);
+  encodedBitmap.row = source->w;
+  gds_rsd_config previousConfig;
+  gd_get_rsd_config(&previousConfig);
+  gds_rsd_config decodedConfig = {
+      decodedPixels->data(), (int)decodedSize, (int)decodedSize, 0};
+  gd_set_rsd_config(&decodedConfig);
+  const int result = gd_rsd8_convert(&encodedBitmap, decodedBitmap);
+  gd_set_rsd_config(&previousConfig);
+  if (result != GR_UNPACK_RSD8_OK)
+    return false;
+  decodedBitmap->bits = decodedPixels->data();
+  *bm = decodedBitmap;
+  *bits = decodedBitmap->bits;
+  return true;
+}
+
 static uchar *ConvertTexture(tdrv_texture_info *info) {
   grs_bitmap *bm = info ? info->bm : NULL;
   size_t outputRowBytes, totalBytes;
@@ -140,35 +184,9 @@ static uchar *ConvertTexture(tdrv_texture_info *info) {
   const uchar *bits = (bm->flags & BMF_LOADED) ? info->bits : bm->bits;
   grs_bitmap decodedBitmap;
   std::vector<uchar> decodedPixels;
-  if (bm->type == BMT_RSD8) {
-    // RSD8 bitmaps store compressed data, so gr_init_bitmap() gives them a
-    // zero row stride. gd_rsd8_convert() uses row as the decoded output stride
-    // and expects a full flat bitmap buffer in the unpack configuration.
-    if (!bits || bm->w <= 0 || bm->h <= 0 || bm->h > INT_MAX / bm->w)
-      return NULL;
-    const size_t decodedSize = (size_t)bm->w * bm->h;
-    try {
-      decodedPixels.resize(decodedSize);
-    } catch (...) {
-      return NULL;
-    }
-
-    grs_bitmap encodedBitmap = *bm;
-    encodedBitmap.bits = const_cast<uchar *>(bits);
-    encodedBitmap.row = bm->w;
-    gds_rsd_config previousConfig;
-    gd_get_rsd_config(&previousConfig);
-    gds_rsd_config decodedConfig = {
-        decodedPixels.data(), (int)decodedSize, (int)decodedSize, 0};
-    gd_set_rsd_config(&decodedConfig);
-    const int result = gd_rsd8_convert(&encodedBitmap, &decodedBitmap);
-    gd_set_rsd_config(&previousConfig);
-    if (result != GR_UNPACK_RSD8_OK)
-      return NULL;
-    decodedBitmap.bits = decodedPixels.data();
-    bm = &decodedBitmap;
-    bits = decodedBitmap.bits;
-  }
+  if (bm->type == BMT_RSD8 &&
+      !DecodeRsd8(&bm, &bits, &decodedBitmap, &decodedPixels))
+    return NULL;
 
   size_t sourcePixelBytes = 0;
   if (bm->type == BMT_FLAT8 || bm->type == BMT_TLUC8)
@@ -285,6 +303,121 @@ extern "C" void LegacyTextureCook(tdrv_texture_info *info) {
   info->cookie ^= (ulong)info->h * 0x85ebca6bu;
 }
 #ifdef DARK_PLATFORM_PS2
+extern "C" void *RenderBackendCreateTextureT8(int width, int height,
+    const uint8_t *src, int srcW, int srcH, int srcRow, int sw, int sh,
+    const uint32_t *pal);
+extern "C" int RenderBackendUpdateTextureT8(void *texture, int width,
+    int height, const uint8_t *src, int srcW, int srcH, int srcRow, int sw,
+    int sh, const uint32_t *pal);
+extern "C" unsigned RenderBackendTextureBytes(const void *texture);
+extern "C" volatile const char *g_ps2Where;
+
+// 8-bit textures reach the backend as indices plus a 256-entry palette
+// instead of a w * h * 4 RGBA image (256 KB for 256x256): at the first
+// outdoor view of the training mission the heap had no such block left.
+struct sIndexedSource {
+  grs_bitmap *bm;            // the bitmap the indices come from
+  const uchar *bits;
+  uint32_t pal[256];         // r | g << 8 | b << 16 | a << 24
+  grs_bitmap decodedBitmap;  // RSD8 only
+  std::vector<uchar> decoded;
+};
+
+// 1: an 8-bit texture with source and palette ready; 0: another format;
+// -1: an 8-bit texture that ConvertTexture() could not read either.
+static int PrepareIndexed(const tdrv_texture_info *info,
+                          sIndexedSource *source) {
+  grs_bitmap *bm = info->bm;
+  if (!bm || (bm->type != BMT_FLAT8 && bm->type != BMT_TLUC8 &&
+              bm->type != BMT_RSD8))
+    return 0;
+  size_t rowBytes, totalBytes;
+  if (!GetTextureStorageSize(info, &rowBytes, &totalBytes))
+    return -1;
+  const uchar *bits = (bm->flags & BMF_LOADED) ? info->bits : bm->bits;
+  if (bm->type == BMT_RSD8) {
+    if (!DecodeRsd8(&bm, &bits, &source->decodedBitmap, &source->decoded))
+      return -1;
+    if (bm->type != BMT_FLAT8 && bm->type != BMT_TLUC8)
+      return 0;
+  }
+  if (!bits || bm->row < bm->w)
+    return -1;
+  source->bm = bm;
+  source->bits = bits;
+  // The value ConvertTexture() writes for each texel value, same steps.
+  const auto *material = ResMaterialGet(info->bm);
+  for (int i = 0; i < 256; ++i) {
+    uchar r = 255, g = 255, b = 255, a = 255;
+    uchar index = (uchar)i;
+    if (g_textureClut && !(info->flags & TF_ALPHA))
+      index = g_textureClut[index];
+    if (info->flags & TF_ALPHA) {
+      ushort p = g_alphaPalette ? g_alphaPalette[index]
+                                : (ushort)((index >> 4) << 12 | 0x0fff);
+      Decode16(p, BMF_RGB_4444, &r, &g, &b, &a);
+    } else {
+      int slot = bm->align;
+      if (slot < 0 || slot >= kPaletteSlots)
+        slot = 0;
+      r = g_palettes[slot][index * 3];
+      g = g_palettes[slot][index * 3 + 1];
+      b = g_palettes[slot][index * 3 + 2];
+      if ((info->flags & TF_TRANS) && index == 0)
+        a = 0;
+    }
+    if (material) {
+      if (material->forceOpaque == 1)
+        a = 255;
+      else if (material->alphaKey == 1)
+        a = a >= 128 ? 255 : 0;
+    }
+    source->pal[i] = (uint32_t)r | (uint32_t)g << 8 | (uint32_t)b << 16 |
+                     (uint32_t)a << 24;
+  }
+  return 1;
+}
+
+static void *CreateIndexed(const tdrv_texture_info *info,
+                           const sIndexedSource &source) {
+  return RenderBackendCreateTextureT8(info->w, info->h, source.bits,
+                                      source.bm->w, source.bm->h,
+                                      source.bm->row, info->scale_w,
+                                      info->scale_h, source.pal);
+}
+
+// EE bytes of the textures loaded through this driver, and the budget for
+// them (!texbudget KB). A load over it fails before allocating; the texture
+// manager then swaps out the least recently used texture of the same size,
+// or dumps all, as it did when VRAM was full. Without it textures took the
+// heap until something else (or a texture) could not be allocated.
+static unsigned g_legacyBytes[LGD3D_MAX_TEXTURES];
+extern "C" {
+unsigned g_ps2TexBudget = 2560u << 10;
+unsigned g_ps2TexBytes;
+unsigned g_ps2TexOverBudget, g_ps2TexFailed;   // TEMP counters, [tex] line
+}
+
+static void ResetTextureBytes(void) {
+  std::memset(g_legacyBytes, 0, sizeof(g_legacyBytes));
+  g_ps2TexBytes = 0;
+}
+
+static void NoteTextureBytes(int id) {
+  const unsigned bytes = g_legacyTextures[id]
+      ? RenderBackendTextureBytes(g_legacyTextures[id]) : 0;
+  g_ps2TexBytes += bytes - g_legacyBytes[id];
+  g_legacyBytes[id] = bytes;
+}
+
+static bool OverTextureBudget(const tdrv_texture_info *info) {
+  if (!g_ps2TexBudget)
+    return false;
+  const unsigned want = (unsigned)info->w * (unsigned)info->h + 2048u;
+  const unsigned have = g_ps2TexBytes - g_legacyBytes[info->id];
+  return have + want > g_ps2TexBudget;
+}
+
 extern "C" int RenderBackendReclaim(void);
 extern "C" unsigned long Ps2PurgeResourceCache(unsigned long nBytes);
 extern "C" int g_ps2TexLumaFallback;
@@ -310,6 +443,46 @@ extern "C" int LegacyTextureLoad(tdrv_texture_info *info) {
 #endif
     return TDRV_FAILURE;
   }
+#ifdef DARK_PLATFORM_PS2
+  g_ps2Where = "texload";
+  if (OverTextureBudget(info)) {
+    ++g_ps2TexOverBudget;
+    return TDRV_FAILURE;
+  }
+  {
+    sIndexedSource source;
+    const int indexed = PrepareIndexed(info, &source);
+    if (indexed < 0) {
+      ++g_ps2TexFailed;
+      if (++g_texFailPrints <= 20)
+        printf("[tex] load failed: source %dx%d type %d\n", info->w, info->h,
+               info->bm ? info->bm->type : -1);
+      return TDRV_FAILURE;
+    }
+    if (indexed > 0) {
+      if (g_legacyTextures[info->id]) {
+        RenderBackendDestroyTexture(g_legacyTextures[info->id]);
+        g_legacyTextures[info->id] = NULL;
+      }
+      void *texture;
+      while (!(texture = CreateIndexed(info, source)) &&
+             ReclaimForTexture(info)) {
+      }
+      g_legacyTextures[info->id] = texture;
+      NoteTextureBytes(info->id);
+      g_legacyBitmaps[info->id] = info->bm;
+      if (!texture) {
+        ++g_ps2TexFailed;
+        if (++g_texFailPrints <= 20)
+          printf("[tex] load failed: t8 %dx%d\n", info->w, info->h);
+        return TDRV_FAILURE;
+      }
+      g_textureInfo[info->id] = *info;
+      g_textureInfoValid[info->id] = TRUE;
+      return TDRV_SUCCESS;
+    }
+  }
+#endif
   pixels = ConvertTexture(info);
 #ifdef DARK_PLATFORM_PS2
   // Textures destroyed while still queued are only freed after the GS queue
@@ -319,6 +492,7 @@ extern "C" int LegacyTextureLoad(tdrv_texture_info *info) {
 #endif
   if (!pixels) {
 #ifdef DARK_PLATFORM_PS2
+    ++g_ps2TexFailed;
     if (++g_texFailPrints <= 20)
       printf("[tex] load failed: convert %dx%d type %d\n", info->w, info->h,
            info->bm ? info->bm->type : -1);
@@ -334,8 +508,12 @@ extern "C" int LegacyTextureLoad(tdrv_texture_info *info) {
   while (!g_legacyTextures[info->id] && ReclaimForTexture(info))
     g_legacyTextures[info->id] =
         RenderBackendCreateTexture(info->w, info->h, pixels, info->w * 4);
-  if (!g_legacyTextures[info->id] && ++g_texFailPrints <= 20)
-    printf("[tex] load failed: backend %dx%d\n", info->w, info->h);
+  NoteTextureBytes(info->id);
+  if (!g_legacyTextures[info->id]) {
+    ++g_ps2TexFailed;
+    if (++g_texFailPrints <= 20)
+      printf("[tex] load failed: backend %dx%d\n", info->w, info->h);
+  }
 #endif
   free(pixels);
   g_legacyBitmaps[info->id] = info->bm;
@@ -347,6 +525,34 @@ extern "C" int LegacyTextureLoad(tdrv_texture_info *info) {
 }
 extern "C" void LegacyTextureReload(tdrv_texture_info *info) {
   lgd3d_render_flush();
+#ifdef DARK_PLATFORM_PS2
+  {
+    sIndexedSource source;
+    const int indexed = PrepareIndexed(info, &source);
+    if (indexed < 0)
+      return;
+    if (indexed > 0) {
+      if (!RenderBackendUpdateTextureT8(g_legacyTextures[info->id], info->w,
+                                        info->h, source.bits, source.bm->w,
+                                        source.bm->h, source.bm->row,
+                                        info->scale_w, info->scale_h,
+                                        source.pal)) {
+        if (g_legacyTextures[info->id]) {
+          UnsetTextureId(info->id);
+          RenderBackendDestroyTexture(g_legacyTextures[info->id]);
+        }
+        g_legacyTextures[info->id] = CreateIndexed(info, source);
+      }
+      NoteTextureBytes(info->id);
+      g_legacyBitmaps[info->id] = info->bm;
+      if (g_legacyTextures[info->id]) {
+        g_textureInfo[info->id] = *info;
+        g_textureInfoValid[info->id] = TRUE;
+      }
+      return;
+    }
+  }
+#endif
   uchar *pixels = ConvertTexture(info);
   if (!pixels)
     return;
@@ -363,6 +569,9 @@ extern "C" void LegacyTextureReload(tdrv_texture_info *info) {
     g_legacyTextures[info->id] =
         RenderBackendCreateTexture(info->w, info->h, pixels, info->w * 4);
   }
+#ifdef DARK_PLATFORM_PS2
+  NoteTextureBytes(info->id);
+#endif
   free(pixels);
   g_legacyBitmaps[info->id] = info->bm;
   if (g_legacyTextures[info->id]) {
@@ -382,6 +591,9 @@ extern "C" void LegacyTextureRelease(int id) {
     if (g_legacyTextures[id])
       RenderBackendDestroyTexture(g_legacyTextures[id]);
     g_legacyTextures[id] = NULL;
+#ifdef DARK_PLATFORM_PS2
+    NoteTextureBytes(id);
+#endif
     g_legacyBitmaps[id] = NULL;
     g_textureInfoValid[id] = FALSE;
   }

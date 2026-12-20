@@ -77,23 +77,43 @@ bool cGuestHeap::Initialize(cMemory *memory, uint32_t base, uint32_t size,
    m_end = end;
    m_next = base;
    m_blocks.clear();
+   for (unsigned i = 0; i < kClassCount; ++i)
+      m_free[i].clear();
    return true;
 }
 
-cGuestHeap::sBlock *cGuestHeap::Find(uint32_t address)
+unsigned cGuestHeap::Class(uint32_t capacity)
 {
-   for (size_t i = 0; i < m_blocks.size(); ++i)
-      if (m_blocks[i].address == address)
-         return &m_blocks[i];
-   return 0;
+   if (capacity <= kExactClasses * 16u)
+      return capacity / 16u - 1u;
+   // 1025..2048 -> 64, 2049..4096 -> 65, ...
+   unsigned c = kExactClasses;
+   for (uint32_t limit = 2048; capacity > limit && c < kClassCount - 1u;
+        limit <<= 1)
+      ++c;
+   return c;
 }
 
-const cGuestHeap::sBlock *cGuestHeap::Find(uint32_t address) const
+size_t cGuestHeap::FindIndex(uint32_t address) const
 {
-   for (size_t i = 0; i < m_blocks.size(); ++i)
-      if (m_blocks[i].address == address)
-         return &m_blocks[i];
-   return 0;
+   size_t low = 0, high = m_blocks.size();
+   while (low < high)
+   {
+      const size_t middle = (low + high) / 2;
+      if (m_blocks[middle].address < address)
+         low = middle + 1;
+      else
+         high = middle;
+   }
+   return low < m_blocks.size() && m_blocks[low].address == address
+      ? low : static_cast<size_t>(-1);
+}
+
+void cGuestHeap::Release(size_t index)
+{
+   sBlock &block = m_blocks[index];
+   block.capacity |= 1;
+   m_free[Class(Capacity(block))].push_back(static_cast<uint32_t>(index));
 }
 
 uint32_t cGuestHeap::Alloc(uint32_t size, std::string *error)
@@ -109,12 +129,19 @@ uint32_t cGuestHeap::Alloc(uint32_t size, std::string *error)
       return 0;
    }
    const uint32_t capacity = Align16(size);
-   for (size_t i = 0; i < m_blocks.size(); ++i)
+
+   // Reuse the most recently freed block of the smallest class that fits.
+   for (unsigned c = Class(capacity); c < kClassCount; ++c)
    {
-      sBlock &block = m_blocks[i];
-      if (block.free && block.capacity >= capacity)
+      std::vector<uint32_t> &list = m_free[c];
+      for (size_t i = list.size(); i != 0; --i)
       {
-         block.free = false;
+         sBlock &block = m_blocks[list[i - 1]];
+         if (Capacity(block) < capacity)
+            continue;   // only in the power-of-two classes
+         list[i - 1] = list.back();
+         list.pop_back();
+         block.capacity &= ~15u;
          block.size = size;
          if (error) error->clear();
          return block.address;
@@ -130,7 +157,6 @@ uint32_t cGuestHeap::Alloc(uint32_t size, std::string *error)
    block.address = m_next;
    block.size = size;
    block.capacity = capacity;
-   block.free = false;
    m_blocks.push_back(block);
    m_next += capacity;
    if (error) error->clear();
@@ -148,31 +174,38 @@ uint32_t cGuestHeap::Realloc(uint32_t address, uint32_t size,
       return 0;
    }
 
-   sBlock *old = Find(address);
-   if (!old || old->free)
+   size_t index = FindIndex(address);
+   if (index == static_cast<size_t>(-1) || IsFree(m_blocks[index]))
    {
       Fail(error, "guest realloc received an invalid pointer");
       return 0;
    }
-   if (size <= old->capacity)
+   if (size <= Capacity(m_blocks[index]))
    {
-      old->size = size;
+      m_blocks[index].size = size;
       if (error) error->clear();
       return address;
    }
 
-   const uint32_t oldSize = old->size;
+   const uint32_t oldSize = m_blocks[index].size;
    const uint32_t replacement = Alloc(size, error);
    if (!replacement)
       return 0;
-   std::vector<uint8_t> copy(oldSize);
-   for (uint32_t i = 0; i < oldSize; ++i)
-      if (!m_memory->Read8(address + i, &copy[i], error))
+   uint8_t chunk[256];
+   for (uint32_t done = 0; done < oldSize; )
+   {
+      const uint32_t n = oldSize - done < sizeof(chunk)
+         ? oldSize - done : static_cast<uint32_t>(sizeof(chunk));
+      for (uint32_t i = 0; i < n; ++i)
+         if (!m_memory->Read8(address + done + i, &chunk[i], error))
+            return 0;
+      if (!m_memory->Load(replacement + done, chunk, n, error))
          return 0;
-   if (!copy.empty() && !m_memory->Load(replacement, &copy[0], copy.size(), error))
-      return 0;
-   old = Find(address);
-   old->free = true;
+      done += n;
+   }
+   // Alloc may have grown the block list; find the old block again.
+   index = FindIndex(address);
+   Release(index);
    if (error) error->clear();
    return replacement;
 }
@@ -181,8 +214,8 @@ bool cGuestHeap::Free(uint32_t address, std::string *error)
 {
    if (!address)
       return true;
-   sBlock *block = Find(address);
-   if (!block || block->free)
+   const size_t index = FindIndex(address);
+   if (index == static_cast<size_t>(-1) || IsFree(m_blocks[index]))
    {
       if (error)
       {
@@ -193,21 +226,22 @@ bool cGuestHeap::Free(uint32_t address, std::string *error)
       }
       return false;
    }
-   block->free = true;
+   Release(index);
    if (error) error->clear();
    return true;
 }
 
 uint32_t cGuestHeap::GetSize(uint32_t address) const
 {
-   const sBlock *block = Find(address);
-   return block && !block->free ? block->size : 0xffffffffu;
+   const size_t index = FindIndex(address);
+   return index != static_cast<size_t>(-1) && !IsFree(m_blocks[index])
+      ? m_blocks[index].size : 0xffffffffu;
 }
 
 int cGuestHeap::DidAlloc(uint32_t address) const
 {
-   const sBlock *block = Find(address);
-   return block && !block->free ? 1 : 0;
+   const size_t index = FindIndex(address);
+   return index != static_cast<size_t>(-1) && !IsFree(m_blocks[index]) ? 1 : 0;
 }
 
 } // namespace osm32

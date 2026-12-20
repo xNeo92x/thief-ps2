@@ -564,6 +564,11 @@ void draw_background_hack(int n, r3s_phandle *vlist)
    ushort *anim_light_index_list = cur_anim_light_index_list;
    void *clip = r_clip;
    uchar *vertex_list = r_vertex_list;
+   // draw_region(MAX_REGIONS) points these at the sky cell's tables; the
+   // rest of this cell's polygons must see its own again.
+   float *u_base = portal_current_wrext_u_base;
+   float *v_base = portal_current_wrext_v_base;
+   unsigned short *flatlm = portal_current_flatlm;
 
    render_background_hack_clipped(n,vlist);
 
@@ -573,6 +578,9 @@ void draw_background_hack(int n, r3s_phandle *vlist)
    cur_anim_light_index_list = anim_light_index_list;
    r_clip = clip;
    r_vertex_list = vertex_list;
+   portal_current_wrext_u_base = u_base;
+   portal_current_wrext_v_base = v_base;
+   portal_current_flatlm = flatlm;
 }
 
 extern int portal_sky_id;

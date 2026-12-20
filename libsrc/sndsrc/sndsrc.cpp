@@ -23,6 +23,15 @@ uint32 cSndSource::mNextSerialNum = 0;
 uint32 cSndSource::mSourcesMade = 0;
 uint32 cSndSource::mSourcesDestroyed = 0;
 
+#ifdef DARK_PLATFORM_PS2
+// TEMP: [mem] snd (Ps2SndCensus, ps2_audsrv.cpp)
+void Ps2SndSrcCounts(uint32* pMade, uint32* pDestroyed)
+{
+   *pMade = cSndSource::mSourcesMade;
+   *pDestroyed = cSndSource::mSourcesDestroyed;
+}
+#endif
+
 ////////////////////////////////////
 // IMPLEMENT_UNAGGREGATABLE
 //

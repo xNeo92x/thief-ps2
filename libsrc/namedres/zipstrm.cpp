@@ -3,6 +3,10 @@
 
 #include <zipstrm.h>
 #include <zlib.h>
+#ifdef DARK_PLATFORM_PS2
+#include <stdlib.h>
+#include <platform_services.h>
+#endif
 
 extern "C"
 {
@@ -20,7 +24,8 @@ cNamedZipStream::cNamedZipStream(const char* pName, uint32 nCompressedSize,
 	m_nCompressedSize{ nCompressedSize },
 	m_nUncompressedSize{ nUncompressedSize },
 	m_nHeaderOffset{ nHeaderOffset },
-	m_nCompressionMethod{ nCompressionMethod }
+	m_nCompressionMethod{ nCompressionMethod },
+	m_nDataOffset{ 0 }
 {
 }
 
@@ -218,6 +223,91 @@ static void* ZipMalloc(size_t nBytes)
 #define ZipMalloc Malloc
 #endif
 
+#ifdef DARK_PLATFORM_PS2
+// Resources in a .crf are deflated. Unpacking one took three buffers: all
+// of its compressed data, a whole unpacked copy in the stream, and the
+// loader's buffer that copy was then copied into (a 600 KB motion needed
+// ~1.7 MB), and the two temporaries left holes between long-lived blocks.
+// Now the compressed data comes through a static buffer, zlib's state and
+// window come from a static arena, and a read of a whole resource from its
+// start unpacks straight into the caller's buffer (cZipStream::Read).
+static const int kZipIn = 16384;
+alignas(64) static unsigned char s_zipIn[kZipIn];
+alignas(16) static unsigned char s_zipArena[64 * 1024];
+static unsigned s_zipArenaUsed;
+static sPlatformMutex s_zipLock;
+
+static voidpf ZipArenaAlloc(voidpf, uInt items, uInt size)
+{
+	const unsigned n = (static_cast<unsigned>(items) * size + 15u) & ~15u;
+	if (s_zipArenaUsed + n <= sizeof(s_zipArena))
+	{
+		void* p = s_zipArena + s_zipArenaUsed;
+		s_zipArenaUsed += n;
+		return p;
+	}
+	printf("[zip] arena full, %u bytes from the heap\n", n);   // TEMP
+	return malloc(n);
+}
+
+static void ZipArenaFree(voidpf, voidpf p)
+{
+	// Arena space is given back as a whole at the next unpack.
+	if (static_cast<unsigned char*>(p) < s_zipArena || static_cast<unsigned char*>(p) >= s_zipArena + sizeof(s_zipArena))
+		free(p);
+}
+
+int ZInflateStreamToMem(IStoreStream* pStream, int nStreamSize, void* pData, int nSize)
+{
+	if (nStreamSize <= 0 || nSize < 0)
+		return 0;
+
+	if (!s_zipLock.implementation)
+		PlatformMutexInit(&s_zipLock);
+	PlatformMutexLock(&s_zipLock);
+	s_zipArenaUsed = 0;
+
+	int actualRead = -1;
+	int result = Z_DATA_ERROR;
+	int nLeft = nStreamSize;
+	z_stream stream{};
+	stream.zalloc = ZipArenaAlloc;
+	stream.zfree = ZipArenaFree;
+	stream.next_out = static_cast<Bytef*>(pData);
+	stream.avail_out = static_cast<uInt>(nSize);
+	if (inflateInit2(&stream, -15) == Z_OK)
+	{
+		result = Z_OK;
+		while (result == Z_OK)
+		{
+			if (stream.avail_in == 0)
+			{
+				if (nLeft <= 0)
+					break;   // the data ended before the deflate stream did
+				const long nRead = pStream->Read(nLeft < kZipIn ? nLeft : kZipIn, reinterpret_cast<char*>(s_zipIn));
+				if (nRead <= 0)
+				{
+					printf("[zip] read failed at %d of %d compressed bytes (pos %ld)\n", nStreamSize - nLeft,
+					       nStreamSize, (long)pStream->GetPos());   // TEMP
+					break;
+				}
+				nLeft -= static_cast<int>(nRead);
+				stream.next_in = s_zipIn;
+				stream.avail_in = static_cast<uInt>(nRead);
+			}
+			result = inflate(&stream, Z_NO_FLUSH);
+		}
+		if (result == Z_STREAM_END)
+			actualRead = static_cast<int>(stream.total_out);
+		else
+			printf("[zip] inflate %d bytes: result %d, out %lu of %d\n", nStreamSize, result,
+			       (unsigned long)stream.total_out, nSize);   // TEMP
+		inflateEnd(&stream);
+	}
+	PlatformMutexUnlock(&s_zipLock);
+	return actualRead;
+}
+#else
 int ZInflateStreamToMem(IStoreStream* pStream, int nStreamSize, void* pData, int nSize)
 {
 	if (nStreamSize <= 0 || nSize < 0)
@@ -264,6 +354,52 @@ int ZInflateStreamToMem(IStoreStream* pStream, int nStreamSize, void* pData, int
 	Free(inputBuffer);
 	return actualRead;
 }
+#endif
+
+#ifdef DARK_PLATFORM_PS2
+// Unpacks the whole resource into pDst (its uncompressed size).
+long cZipStream::Ps2Unpack(char* pDst)
+{
+	IStoreStream* pRealStream = m_pMaster->ReadyStreamAtData(m_pInfo->m_nHeaderOffset,
+		&m_pInfo->m_nDataOffset, 0);
+	if (!pRealStream)
+	{
+		CriticalMsg("Opening zip stream with no real stream!");
+		return -1;
+	}
+
+	long nRealSize = -1;
+	if (m_pInfo->m_nCompressionMethod == 8)
+		nRealSize = ZInflateStreamToMem(pRealStream, m_pInfo->m_nCompressedSize, pDst,
+			m_pInfo->m_nUncompressedSize);
+	else if (m_pInfo->m_nCompressionMethod == 10)
+		nRealSize = PkExplodeStreamToMem(pRealStream, pDst, 0, m_pInfo->m_nUncompressedSize);
+	pRealStream->Release();
+
+	if (nRealSize != static_cast<long>(m_pInfo->m_nUncompressedSize))
+		CriticalMsg2("Zip stream: expected size of %u, got %d", m_pInfo->m_nUncompressedSize, (int)nRealSize);
+	return nRealSize;
+}
+
+// The stream's own unpacked copy, for reads of a part of the resource.
+BOOL cZipStream::Ps2NeedData()
+{
+	if (m_pData)
+		return TRUE;
+	if (!m_nOpenCount)
+		return FALSE;
+	m_pData = static_cast<char*>(ZipMalloc(m_pInfo->m_nUncompressedSize ? m_pInfo->m_nUncompressedSize : 1));
+	if (!m_pData)
+		return FALSE;
+	if (Ps2Unpack(m_pData) != static_cast<long>(m_pInfo->m_nUncompressedSize))
+	{
+		Free(m_pData);
+		m_pData = nullptr;
+		return FALSE;
+	}
+	return TRUE;
+}
+#endif
 
 ///////////////////////////////////////
 
@@ -273,6 +409,13 @@ BOOL cZipStream::Open()
 
 	if (m_pInfo->m_nCompressionMethod)
 	{
+#ifdef DARK_PLATFORM_PS2
+		// Unpacked when it is read (Read, Ps2NeedData).
+		if (!m_nOpenCount)
+			m_nLastPos = 0;
+		++m_nOpenCount;
+		return TRUE;
+#endif
 		if (m_pData)
 		{
 			++m_nOpenCount;
@@ -283,7 +426,8 @@ BOOL cZipStream::Open()
 		if (!m_pData)
 			return FALSE;
 
-		pRealStream = m_pMaster->ReadyStreamAt(m_pInfo->m_nHeaderOffset);
+		pRealStream = m_pMaster->ReadyStreamAtData(m_pInfo->m_nHeaderOffset,
+			&m_pInfo->m_nDataOffset, 0);
 		if (!pRealStream)
 			CriticalMsg("Opening zip stream with no real stream!");
 
@@ -308,7 +452,8 @@ BOOL cZipStream::Open()
 			return TRUE;
 		}
 
-		pRealStream = m_pMaster->ReadyStreamAt(m_pInfo->m_nHeaderOffset);
+		pRealStream = m_pMaster->ReadyStreamAtData(m_pInfo->m_nHeaderOffset,
+			&m_pInfo->m_nDataOffset, 0);
 		if (!pRealStream)
 			CriticalMsg("Opening zip stream with no real stream!");
 	}
@@ -330,7 +475,7 @@ void cZipStream::Close()
 	if (m_pInfo->m_nCompressionMethod)
 	{
 		--m_nOpenCount;
-		if (!m_nOpenCount)
+		if (!m_nOpenCount && m_pData)
 		{
 			Free(m_pData);
 			m_pData = nullptr;
@@ -396,7 +541,9 @@ long cZipStream::GetSize()
 
 long cZipStream::Read(long nNumBytes, char* pBuf)
 {
-	if (!m_nOpenCount)
+	// A caller whose buffer allocation failed (out of memory) must not
+	// make us write through a null pointer.
+	if (!m_nOpenCount || !pBuf)
 		return -1;
 
 	if (nNumBytes < 1)
@@ -411,6 +558,19 @@ long cZipStream::Read(long nNumBytes, char* pBuf)
 
 	if (m_pInfo->m_nCompressionMethod)
 	{
+#ifdef DARK_PLATFORM_PS2
+		// The whole resource from its start (resources loaded by the
+		// default loader): straight into the caller's buffer.
+		if (!m_pData && m_nLastPos == 0 && nNumBytes == static_cast<long>(m_pInfo->m_nUncompressedSize))
+		{
+			if (Ps2Unpack(pBuf) != nNumBytes)
+				return -1;
+			m_nLastPos = nNumBytes;
+			return nNumBytes;
+		}
+		if (!Ps2NeedData())
+			return -1;
+#endif
 		if (!m_pData)
 			return -1;
 
@@ -418,11 +578,13 @@ long cZipStream::Read(long nNumBytes, char* pBuf)
 	}
 	else
 	{
-		auto pRealStream = m_pMaster->ReadyStreamAt(m_pInfo->m_nHeaderOffset);
+		// Positioned at our read position in one seek (none when the
+		// archive is already there, as for a sound streamed in parts).
+		auto pRealStream = m_pMaster->ReadyStreamAtData(m_pInfo->m_nHeaderOffset,
+			&m_pInfo->m_nDataOffset, m_nLastPos);
 		if (!pRealStream)
 			CriticalMsg("Opening zip stream with no real stream!");
 
-		pRealStream->SetPos(m_nLastPos + pRealStream->GetPos());
 		auto size = pRealStream->Read(nNumBytes, pBuf);
 
 		pRealStream->Release();
@@ -440,6 +602,10 @@ short cZipStream::Getc()
 {
 	if (m_pInfo->m_nCompressionMethod)
 	{
+#ifdef DARK_PLATFORM_PS2
+		if (m_nOpenCount && !Ps2NeedData())
+			return -1;
+#endif
 		if (m_pData && m_nOpenCount && m_nLastPos >= 0 &&
 			static_cast<uint32>(m_nLastPos) < m_pInfo->m_nUncompressedSize)
 			return static_cast<unsigned char>(m_pData[m_nLastPos++]);
@@ -459,6 +625,10 @@ short cZipStream::Getc()
 void cZipStream::ReadBlocks(void* pBuf, long nSize, tStoreStreamBlockCallback callback, void* pCallbackData)
 {
 	CriticalMsg("cZipStream::ReadBlocks Not implemented.");
+#ifdef DARK_PLATFORM_PS2
+	if (m_pInfo->m_nCompressionMethod && !Ps2NeedData())
+		return;
+#endif
 	auto nBlockIx = 0;
 	auto* p = &m_pData[m_nLastPos];
 	auto* pEnd = &m_pData[m_pInfo->m_nUncompressedSize];

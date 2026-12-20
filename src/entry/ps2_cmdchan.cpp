@@ -56,12 +56,17 @@
 //   !async3d 0|1                    frames that drew a 3D scene present without vsync wait
 //   !attcache 0|1                   belt/alt attachments per object cached (drkrutil.cpp)
 //   !alphacache 0|1                 the alpha render property per object cached
+//   !osm                            script modules: guest memory, heap blocks, messages
+//   !leakcls bytes                  leak finder for that slab size class (0: off)
+//   !skyz 0|1                       sky: far-z marks + one cube pass (0: per sky polygon)
+//   !census                         memory census now ([mem] lines)
 //   !mlbuf 0|1                      mesh lighting output in a fixed buffer
 //   !mtbatch 0|1                    world polygons batched per texture pair on VU1
 //   !propframe 0|1                  flush the render property cache every frame
 //   !propcache 0|1                  cache ObjHasRefs/ObjRenderType per frame
 //   !pgcache 0|1                    cached particle group list, idle groups every 4th frame
 //   !wbounds 0|1                    object screen bounds from the world bbox
+//   !texbudget KB                   EE memory textures may hold (0 = no limit)
 //   !sndskip 0|1                    skip re-propagating sounds nothing moved for
 //   !sndtone 0|1                    replace the sound mix by a 440 Hz tone
 //   !sleep ms                       block the game thread (DelayThread)
@@ -83,6 +88,12 @@ extern "C" int DelayThread(int microseconds);
 
 extern "C" int Ps2LaunchedFromHost(void);   // ps2_main.cpp
 extern "C" int Ps2PadSetButtons(const char *names);
+extern "C" void Ps2OsmReport(void);   // osm32mod.cpp
+extern "C" void Ps2LeakSetClass(unsigned bytes);   // ps2_alloc.c
+extern "C" int g_ps2SkyZ;                          // ptdrawhw.c
+extern "C" void Ps2MemCensus(void);                // ps2_alloc.c
+extern "C" void *Ps2MallocFrom(size_t n, void *ra);   // ps2_alloc.c
+extern "C" unsigned g_ps2TexBudget, g_ps2TexBytes;   // legacy_textures.cpp
 extern "C" void Ps2PadSetSticks(int on, float lx, float ly, float rx, float ry);
 extern "C" int Ps2GsDumpCanvas(const char *path);
 extern "C" int Ps2GsDumpScreen(const char *path);
@@ -316,6 +327,15 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "attcache")) {
       g_ps2AttCache = std::atoi(p + 9);
       std::printf("[cmd] attachment cache %d\n", g_ps2AttCache);
+   } else if (!std::strcmp(op, "osm")) {
+      Ps2OsmReport();
+   } else if (!std::strcmp(op, "leakcls")) {
+      Ps2LeakSetClass((unsigned)std::atoi(p + 8));
+   } else if (!std::strcmp(op, "census")) {
+      Ps2MemCensus();
+   } else if (!std::strcmp(op, "skyz")) {
+      g_ps2SkyZ = std::atoi(p + 5);
+      std::printf("[cmd] sky far-z pass %d\n", g_ps2SkyZ);
    } else if (!std::strcmp(op, "alphacache")) {
       g_ps2AlphaCache = std::atoi(p + 11);
       std::printf("[cmd] alpha property cache %d\n", g_ps2AlphaCache);
@@ -385,6 +405,10 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "pgcache")) {
       g_ps2PgCache = std::atoi(p + 8);
       std::printf("[cmd] particle group cache %d\n", g_ps2PgCache);
+   } else if (!std::strcmp(op, "texbudget")) {
+      g_ps2TexBudget = static_cast<unsigned>(std::atoi(p + 10)) << 10;
+      std::printf("[cmd] texture budget %u KB (textures hold %u KB)\n",
+                  g_ps2TexBudget >> 10, g_ps2TexBytes >> 10);
    } else if (!std::strcmp(op, "wbounds")) {
       g_ps2WorldBounds = std::atoi(p + 8);
       std::printf("[cmd] world bounds %d\n", g_ps2WorldBounds);
@@ -442,4 +466,30 @@ extern "C" void Ps2CmdPoll(void)
    while (g_next < g_lines.size() && g_now >= g_waitUntil)
       RunLine(g_lines[g_next++]);
    g_busy = false;
+}
+
+// TEMP: operator new passes the code that called it to the allocator, so
+// the leak finder (!leakcls) names the caller instead of operator new.
+// Out of memory ends the program, as the library's operator new did
+// (std::bad_alloc is never caught).
+void *operator new(std::size_t n)
+{
+   void *p = Ps2MallocFrom(n ? n : 1, __builtin_return_address(0));
+   if (!p)
+   {
+      std::printf("[mem] operator new(%u) failed\n", (unsigned)n);
+      std::abort();
+   }
+   return p;
+}
+
+void *operator new[](std::size_t n)
+{
+   void *p = Ps2MallocFrom(n ? n : 1, __builtin_return_address(0));
+   if (!p)
+   {
+      std::printf("[mem] operator new[](%u) failed\n", (unsigned)n);
+      std::abort();
+   }
+   return p;
 }

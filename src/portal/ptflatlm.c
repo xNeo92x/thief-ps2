@@ -8,7 +8,9 @@
 #include <ptflatlm.h>
 
 int portal_flat_lightmaps = 1;
-unsigned short *portal_flatlm[MAX_REGIONS];
+// One slot more than cells: the last is the transient sky cell (portbg.c),
+// which draw_region(MAX_REGIONS) reads; it stays NULL.
+unsigned short *portal_flatlm[MAX_REGIONS + 1];
 unsigned short *portal_current_flatlm;
 sPortalFlatLmStats portal_flatlm_stats;
 

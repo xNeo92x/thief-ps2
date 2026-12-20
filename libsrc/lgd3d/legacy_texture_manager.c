@@ -266,6 +266,18 @@ static void init_bitmap_list(void)
    }
 }
 
+#ifdef DARK_PLATFORM_PS2
+// TEMP counters for the [tex] line (gs_backend.c).
+unsigned g_ps2TexSwaps, g_ps2TexDumps, g_ps2TexGiveUps, g_ps2TexUnbound;
+extern volatile const char *g_ps2Where;
+
+// A texture that could not be loaded is not tried again in the same frame:
+// every polygon using it asked again, and each try dumped all textures.
+#define TMGR_FAILED_SLOTS 64
+static struct { const grs_bitmap *bm; int frame; } failed_loads[TMGR_FAILED_SLOTS];
+#define FAILED_SLOT(bm) ((int)(((uintptr_t)(bm) >> 4) & (TMGR_FAILED_SLOTS - 1)))
+#endif
+
 static void do_set_texture(r3s_texture bm)
 {
    int i;
@@ -278,6 +290,18 @@ static void do_set_texture(r3s_texture bm)
       return;
    }
 
+#ifdef DARK_PLATFORM_PS2
+   // A bitmap whose load failed (out of memory) still holds its pixel
+   // pointer in bm->bits, not a texture id. Indexing texinfo with it wrote
+   // cur_frame somewhere in memory or into hardware registers: the game
+   // froze at the first outdoor view of the training mission. Draw it
+   // untextured instead.
+   if (!(bm->flags & BMF_LOADED) || !is_valid(bm)) {
+      ++g_ps2TexUnbound;
+      SetTextureId(TDRV_ID_SOLID);
+      return;
+   }
+#endif
    validate_bm(bm);
 
    i = bitmap_texture_id(bm);
@@ -386,7 +410,17 @@ static void init_size_table(tmap_size_entry *size_table, int type)
 
    for (i=0,w=1; i<MAX_SIZE * MAX_SIZE; w+=w, i+=MAX_SIZE) {
       for (j=0,h=1; j<MAX_SIZE; h+=h, j++) {
+#ifdef DARK_PLATFORM_PS2
+         // Only the header is read here (flags, type, size): no pixels. The
+         // allocated version asked for up to 128 KB per size on every screen
+         // mode change, and at the end of the training mission the heap had
+         // no such block: gr_alloc_bitmap returned NULL and set_flags crashed.
+         grs_bitmap probe;
+         gr_init_bitmap(&probe, NULL, type, 0, w, h);
+         info.bm = &probe;
+#else
          info.bm = gr_alloc_bitmap(type, 0, w, h);
+#endif
          set_flags(&info);
          info.scale_w = info.scale_h = 0;
          info.w = info.bm->w;
@@ -401,7 +435,11 @@ static void init_size_table(tmap_size_entry *size_table, int type)
          size_table[i + j].size = info.size > 0
             ? info.size : TMGR_INVALID_TEXTURE_SIZE;
          size_table[i + j].chain = NULL;
+#ifdef DARK_PLATFORM_PS2
+         gr_close_bitmap(&probe);
+#else
          gr_free(info.bm);
+#endif
       }
    }
 }
@@ -487,9 +525,14 @@ static int init_size_tables(void)
    return TMGR_SUCCESS;
 }
 
+
 static void dump_all_textures(void)
 {
    int i;
+#ifdef DARK_PLATFORM_PS2
+   ++g_ps2TexDumps;
+   g_ps2Where = "texdump";
+#endif
 
    swapout = FALSE;
    next_id = 0;
@@ -551,6 +594,9 @@ void swapout_bitmap(tdrv_texture_info *info, tmap_chain *chain)
       dump_all_textures();
       info->id = next_id;
    } else {
+#ifdef DARK_PLATFORM_PS2
+      ++g_ps2TexSwaps;
+#endif
       if (!reload)
          release_texture(n);
       else if (texinfo[n].bitmap != NULL)
@@ -615,6 +661,13 @@ static void tmgr_load_texture(r3s_texture bm)
 
    info.bm = bm;
 
+#ifdef DARK_PLATFORM_PS2
+   if (failed_loads[FAILED_SLOT(bm)].bm == bm &&
+       failed_loads[FAILED_SLOT(bm)].frame == cur_frame)
+      return;
+   g_ps2Where = "tmgrload";
+#endif
+
    chain = calc_size(&info);
 
    if (bm->flags & BMF_HACK)
@@ -635,6 +688,11 @@ static void tmgr_load_texture(r3s_texture bm)
       // texture memory empty (out of RAM on the PS2): give up on it instead.
       if (swapout && ++dumps > 2) {
          Warning(("tmgr_load_texture(): can't load %dx%d texture.\n", info.w, info.h));
+#ifdef DARK_PLATFORM_PS2
+         failed_loads[FAILED_SLOT(bm)].bm = bm;
+         failed_loads[FAILED_SLOT(bm)].frame = cur_frame;
+         ++g_ps2TexGiveUps;
+#endif
          return;
       }
 

@@ -147,8 +147,12 @@ BOOL cPhysSphereModel::CheckTerrainCollision(tPhysSubModId i, mxs_real t0, mxs_r
    }
 
    ComputeCellForLocation((Location *)&GetLocation(i));
-   MakeHintedLocationFromVector(&start_loc, &GetLocationVec(i), &GetLocation(i));
-   MakeHintedLocationFromVector(&end_loc, &GetEndLocationVec(i), &GetLocation(i));
+   // Aligned copies: the positions sit in packed structures (unaligned on
+   // the PS2: ~9,000 trapped loads per second outdoors).
+   const mxs_vector start_vec = PhysLoadVecU(GetLocationVec(i));
+   const mxs_vector end_vec = PhysLoadVecU(GetEndLocationVec(i));
+   MakeHintedLocationFromVector(&start_loc, &start_vec, &GetLocation(i));
+   MakeHintedLocationFromVector(&end_loc, &end_vec, &GetLocation(i));
       
    if ((start_loc.hint == CELL_INVALID) && HasObjectWarned(GetObjID()))
    {

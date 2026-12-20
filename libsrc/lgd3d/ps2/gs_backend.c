@@ -280,6 +280,7 @@ static uint32_t g_zFlush, g_zFlushN, g_zUp, g_zUpN, g_zVerts, g_zVertsN, g_zUpBy
 static volatile uint32_t g_vbCalls, g_vbKicks, g_vbBusy;
 static uint32_t g_blitWaited;   // cycles spent in wait_blit since the last present
 static uint32_t g_dbgWorkMs, g_dbgFrames, g_dbgAsync;
+static uint32_t g_dbgMaxMs, g_dbgHitches;   // TEMP: longest frame, frames over 50 ms
 static inline uint32_t gs_cycles(void)
 {
    uint32_t c;
@@ -966,6 +967,50 @@ static int luma_texture(const uint8_t *rgba, int w, int h, int rowBytes,
    return 1;
 }
 
+static int finish_fill(sGsTex *t);
+
+// T8 straight from 8-bit indices and a 256-entry RGBA palette (bytes r, g, b,
+// a): the converter no longer builds a w * h * 4 RGBA image that palettize()
+// would only turn back into indices (256 KB for a 256x256 texture, which a
+// fragmented heap could not provide).  Each source texel is repeated
+// (1 << sw) x (1 << sh) times, as the RGBA converter does.
+static int fill_texture_t8(sGsTex *t, const uint8_t *src, int srcW, int srcH,
+                           int srcRow, int sw, int sh, const uint32_t *pal)
+{
+   const int repX = 1 << sw, repY = 1 << sh;
+   uint8_t *idx;
+   int x, y, r, grey = 1;
+   if ((srcW << sw) != t->w || (srcH << sh) != t->h) return 0;
+   vs_sync();   // t->mem and the CLUTs are DMA sources
+   if (!t->rawPal && !(t->rawPal = (uint32_t *)malloc(1024))) return 0;
+   if (!t->clut && !(t->clut = (uint32_t *)aligned_alloc128(1024))) return 0;
+   idx = aligned_alloc128(t->w * t->h);
+   if (!idx) return 0;
+   for (y = 0; y < srcH; ++y) {
+      const uint8_t *s = src + y * srcRow;
+      uint8_t *d = idx + (y << sh) * t->w;
+      if (repX == 1)
+         memcpy(d, s, srcW);
+      else
+         for (x = 0; x < srcW; ++x)
+            for (r = 0; r < repX; ++r) d[(x << sw) + r] = s[x];
+      for (r = 1; r < repY; ++r) memcpy(d + r * t->w, d, t->w);
+   }
+   for (x = 0; x < 256 && grey; ++x) {
+      const uint32_t c = pal[x];
+      grey = (c & 0xff) == ((c >> 8) & 0xff) && (c & 0xff) == ((c >> 16) & 0xff) &&
+             (c >> 24) == 0xff;
+   }
+   free(t->mem);
+   t->mem = idx;
+   t->psm = GS_PSM_T8;
+   t->grey = grey;            // statistics only
+   memcpy(t->rawPal, pal, 1024);
+   build_cluts(t);
+   t->bytes = (t->w * t->h + 15) & ~15;
+   return finish_fill(t);
+}
+
 static int fill_texture(sGsTex *t, const void *rgba, int rowBytes)
 {
    vs_sync();   // t->mem is a DMA source
@@ -1000,6 +1045,12 @@ static int fill_texture(sGsTex *t, const void *rgba, int rowBytes)
       t->grey = 0;
       t->bytes = t->w * t->h * 4;
    }
+   return finish_fill(t);
+}
+
+// Buffer width, VRAM pages and DMA readiness after the pixels changed.
+static int finish_fill(sGsTex *t)
+{
    // PSMT8 needs an even buffer width; CT32 any.
    t->tbw = (t->w + 63) / 64;
    if (t->psm == GS_PSM_T8 && (t->tbw & 1)) ++t->tbw;
@@ -1297,6 +1348,51 @@ void *RenderBackendCreateTexture(int width, int height, const void *rgba, int ro
    }
    lru_touch(t);
    return t;
+}
+
+void *RenderBackendCreateTextureT8(int width, int height, const uint8_t *src,
+                                   int srcW, int srcH, int srcRow, int sw, int sh,
+                                   const uint32_t *pal)
+{
+   sGsTex *t;
+   if (width <= 0 || height <= 0 || width > 1024 || height > 1024 || !src || !pal)
+      return NULL;
+   t = (sGsTex *)calloc(1, sizeof(*t));
+   if (!t) return NULL;
+   t->w = width; t->h = height;
+   t->tw = ilog2_ceil(width); t->th = ilog2_ceil(height);
+   t->vramPage = t->clutSlot = t->lumaSlot = -1;
+   t->lastBatch = t->uploadBatch = ~0u;
+   if (!fill_texture_t8(t, src, srcW, srcH, srcRow, sw, sh, pal)) {
+      free(t->mem); free(t->rawPal); free(t->clut);
+      free(t);
+      return NULL;
+   }
+   lru_touch(t);
+   return t;
+}
+
+int RenderBackendUpdateTextureT8(void *texture, int width, int height,
+                                 const uint8_t *src, int srcW, int srcH,
+                                 int srcRow, int sw, int sh, const uint32_t *pal)
+{
+   sGsTex *t = (sGsTex *)texture;
+   int oldPages;
+   if (!t || width != t->w || height != t->h || !src || !pal) return 0;
+   if (t->uploadBatch == G.batch || t->lastBatch == G.batch) flush_queue();
+   oldPages = t->pages;
+   if (!fill_texture_t8(t, src, srcW, srcH, srcRow, sw, sh, pal)) return 0;
+   if (t->pages != oldPages) release_vram(t);
+   return 1;
+}
+
+// EE memory held by a texture (pixels and palettes), as the [tex] line counts.
+unsigned RenderBackendTextureBytes(const void *texture)
+{
+   const sGsTex *t = (const sGsTex *)texture;
+   if (!t) return 0;
+   return t->w * t->h * (t->psm == GS_PSM_T8 ? 1 : 4) + (t->rawPal ? 1024 : 0) +
+          (t->clut ? 1024 : 0) + (t->lumaClut ? 1024 : 0);
 }
 
 int RenderBackendUpdateTexture(void *texture, int width, int height,
@@ -3413,9 +3509,9 @@ static void perf_report(void)
    if (!P.start) { P.start = now; return; }
    if (now - P.start < 294912000u) return;
    if (!g_ps2ZoneOn) {   // !diag 0: the frame rate only
-      printf("[gs] frames=%u async=%u avgwork=%ums\n", (unsigned)g_dbgFrames, (unsigned)g_dbgAsync,
-             g_dbgFrames ? (unsigned)(g_dbgWorkMs / g_dbgFrames) : 0u);
-      g_dbgFrames = g_dbgAsync = g_dbgWorkMs = 0;
+      printf("[gs] frames=%u async=%u avgwork=%ums max=%ums hitches=%u\n", (unsigned)g_dbgFrames, (unsigned)g_dbgAsync,
+             g_dbgFrames ? (unsigned)(g_dbgWorkMs / g_dbgFrames) : 0u, (unsigned)g_dbgMaxMs, (unsigned)g_dbgHitches);
+      g_dbgFrames = g_dbgAsync = g_dbgWorkMs = g_dbgMaxMs = g_dbgHitches = 0;
       memset(&P, 0, sizeof(P));
       P.start = now;
       return;
@@ -3426,6 +3522,11 @@ static void perf_report(void)
    { extern void Ps2SndReport(void); Ps2SndReport(); }   // TEMP
    { extern void Ps2RpcReport(void); Ps2RpcReport(); }   // TEMP
    { extern void Ps2AllocStats(unsigned *, unsigned *); unsigned pg, sb; struct mallinfo mi = mallinfo(); Ps2AllocStats(&pg, &sb); printf("[heap] used=%d arena=%d brk=%p slabPages=%u slabUsed=%u ", mi.uordblks, mi.arena, sbrk(0), pg, sb); }
+   {  // TEMP: [mem] census every 10 s (ps2_alloc.c)
+      extern void Ps2MemCensus(void);
+      static unsigned censusSec;
+      if (++censusSec >= 10) { censusSec = 0; printf("\n"); Ps2MemCensus(); }
+   }
    { extern void Ps2UnalignedStats(uint32_t *, uint32_t *, uint32_t *); uint32_t n, pc, c; Ps2UnalignedStats(&n, &pc, &c); if (n) printf("[ua] total=%u top=%08x:%u ", (unsigned)n, (unsigned)pc, (unsigned)c); }
    { extern unsigned Ps2StackUsed(void); printf("[stack] %u ", Ps2StackUsed()); }
    {
@@ -3436,9 +3537,9 @@ static void perf_report(void)
      Ps2ZoneAddN("gs:verts", g_zVerts, g_zVertsN);
      printf("[gs] upload %u KB/s vblank calls=%u kicks=%u busy=%u\n", (unsigned)(g_zUpBytes >> 10),
             (unsigned)g_vbCalls, (unsigned)g_vbKicks, (unsigned)g_vbBusy);
-     printf("[gs] frames=%u async=%u avgwork=%ums\n", (unsigned)g_dbgFrames, (unsigned)g_dbgAsync,
-            g_dbgFrames ? (unsigned)(g_dbgWorkMs / g_dbgFrames) : 0u);
-     g_dbgFrames = g_dbgAsync = g_dbgWorkMs = 0;
+     printf("[gs] frames=%u async=%u avgwork=%ums max=%ums hitches=%u\n", (unsigned)g_dbgFrames, (unsigned)g_dbgAsync,
+            g_dbgFrames ? (unsigned)(g_dbgWorkMs / g_dbgFrames) : 0u, (unsigned)g_dbgMaxMs, (unsigned)g_dbgHitches);
+     g_dbgFrames = g_dbgAsync = g_dbgWorkMs = g_dbgMaxMs = g_dbgHitches = 0;
      g_vbCalls = g_vbKicks = g_vbBusy = 0;
      printf("[vu1] batches=%u verts=%u\n", (unsigned)V.batches, (unsigned)V.verts);
      V.batches = V.verts = 0;
@@ -3453,6 +3554,18 @@ static void perf_report(void)
          grey += t->grey; small += t->w * t->h <= 4096;
       }
       printf("[tex] n=%u bytes=%u grey=%u small=%u ", n, bytes, grey, small);
+   }
+   {  // TEMP: texture manager under memory pressure (legacy_texture*.c*)
+      extern unsigned g_ps2TexBudget, g_ps2TexBytes, g_ps2TexOverBudget, g_ps2TexFailed;
+      extern unsigned g_ps2TexSwaps, g_ps2TexDumps, g_ps2TexGiveUps, g_ps2TexUnbound;
+      if (g_ps2TexOverBudget | g_ps2TexFailed | g_ps2TexSwaps | g_ps2TexDumps |
+          g_ps2TexGiveUps | g_ps2TexUnbound)
+         printf("[tmgr] %u/%u KB over=%u failed=%u swaps=%u dumps=%u giveups=%u unbound=%u ",
+                g_ps2TexBytes >> 10, g_ps2TexBudget >> 10, g_ps2TexOverBudget,
+                g_ps2TexFailed, g_ps2TexSwaps, g_ps2TexDumps, g_ps2TexGiveUps,
+                g_ps2TexUnbound);
+      g_ps2TexOverBudget = g_ps2TexFailed = g_ps2TexSwaps = g_ps2TexDumps = 0;
+      g_ps2TexGiveUps = g_ps2TexUnbound = 0;
    }
    printf("[perf] 1s: presents=%d full=%d rects=%d canvas=%d rectRows=%d | ms conv=%u flush=%u vsync=%u blit=%u\n",
           P.presents, P.full, P.rects, P.canvas, P.rectArea,
@@ -3554,6 +3667,11 @@ static void present_frame(void)
    const int in3d = g_sceneFrame == g_frameNo;   // this frame drew the 3D world
    work = (t0 - lastPresent) - g_blitWaited;
    g_blitWaited = 0;
+   {  // TEMP: stutter: the longest frame and frames over 50 ms per second
+      const uint32_t frameMs = (t0 - lastPresent) / 294912u;
+      if (frameMs > g_dbgMaxMs) g_dbgMaxMs = frameMs;
+      if (frameMs > 50) ++g_dbgHitches;
+   }
    lastPresent = t0;
    g_dbgWorkMs += work / 294912u; ++g_dbgFrames;
    ++P.presents;

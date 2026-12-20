@@ -61,6 +61,14 @@ static volatile unsigned g_sndChunks, g_sndVoiceSum, g_sndVoiceMax, g_sndPeak,
    g_sndActive, g_sndUnderruns, g_sndSamples, g_sndAudible, g_sndSilentGain;
 static volatile int g_sndMaster, g_sndGroup0, g_sndQueued, g_sndAvail;
 static volatile unsigned g_sndFills, g_sndWakes;
+static volatile unsigned g_sndMixCycles;   // EE cycles in MixChunk
+static volatile int g_sndLive, g_sndBufBytes, g_sndBufMax;   // [mem] snd: live samples, buffer bytes
+static inline unsigned SndCycles(void)
+{
+   unsigned c;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(c));
+   return c;
+}
 const int kMixerStackSize = 16 * 1024;
 
 float MillibelsToGain(int32 millibels)
@@ -103,6 +111,7 @@ public:
    STDMETHOD_(eSndError, Init)(sSndSetup *setup, uint32 channels, sSndAttribs *attribs);
    STDMETHOD_(ISndSample *, CreateRawSample)(eSndSampleCreateFlagSet flags, void *data,
                                               uint32 len, uint32 samples, sSndAttribs *attribs);
+   STDMETHOD_(void, Update)(void);
    STDMETHOD_(void, Pause)(void) { mPaused = true; }
    STDMETHOD_(void, Resume)(void) { mPaused = false; }
    STDMETHOD_(void, Set3DPosition)(sSndVector *position) { m3DPosition = *position; Respatialize(); }
@@ -186,6 +195,15 @@ public:
 
    virtual BOOL IsPlaying(void) { return mVoiceActive; }
    virtual BOOL MakeAudible(void);
+   // True once if the last start could not make the sample audible while it
+   // is meant to play (cPs2SndMixer::Update ends it).
+   bool TakeStartFailed(void)
+   {
+      if (!mStartFailed)
+         return false;
+      mStartFailed = false;
+      return !IS_AUDIBLE && mState == kSndStatePlaying;
+   }
 
    void Spatialize(void);
    // Called by the mixer thread with the mixer lock held.  Returns false when
@@ -223,6 +241,7 @@ private:
    int32 mLowpassL, mLowpassR;
    volatile bool mVoiceActive;
    volatile bool mVoicePaused;
+   bool mStartFailed;
 
    uint32 FrameBytes() const { return mBytesPerSample ? mBytesPerSample : 1; }
    void UpdateGains(void);
@@ -377,7 +396,9 @@ void cPs2SndMixer::ThreadLoop()
          // priority thread and would never run.
          while (!mMutex.try_lock())
             DelayThread(1000);
+         const unsigned t0 = SndCycles();   // TEMP
          MixChunk();
+         g_sndMixCycles += SndCycles() - t0;   // TEMP
          mMutex.unlock();
          audsrv_play_audio(reinterpret_cast<const char *>(mOut), kChunkBytes);
       }
@@ -389,12 +410,27 @@ void cPs2SndMixer::ThreadLoop()
 
 // TEMP diagnostics, printed once per second by Ps2SndReport (gs_backend.c).
 
+void Ps2SndSrcCounts(uint32 *pMade, uint32 *pDestroyed);   // sndsrc.cpp
+
+// [mem] snd: samples and sound sources alive, sample buffer bytes now and
+// at most since the last census.
+extern "C" void Ps2SndCensus(void)
+{
+   uint32 made = 0, destroyed = 0;
+   Ps2SndSrcCounts(&made, &destroyed);
+   printf("[mem] snd samples=%d created=%u sources=%u buffers=%dK max=%dK\n", g_sndLive, g_sndSamples,
+          (unsigned)(made - destroyed), g_sndBufBytes >> 10, g_sndBufMax >> 10);
+   g_sndBufMax = g_sndBufBytes;
+}
+
 extern "C" void Ps2SndReport(void)
 {
-   printf("[snd] chunks=%u voices avg=%u max=%u peak=%u audible=%u silentGain=%u created=%u underruns=%u master=%d group0=%d queued=%d avail=%d fills=%u wakes=%u ",
+   printf("[snd] chunks=%u voices avg=%u max=%u peak=%u audible=%u silentGain=%u created=%u underruns=%u master=%d group0=%d queued=%d avail=%d fills=%u wakes=%u mixus=%u ",
           g_sndChunks, g_sndChunks ? g_sndVoiceSum / g_sndChunks : 0, g_sndVoiceMax, g_sndPeak,
           g_sndAudible, g_sndSilentGain, g_sndSamples, g_sndUnderruns, g_sndMaster, g_sndGroup0,
-          g_sndQueued, g_sndAvail, g_sndFills, g_sndWakes);
+          g_sndQueued, g_sndAvail, g_sndFills, g_sndWakes,
+          (unsigned)(g_sndMixCycles / 295u));
+   g_sndMixCycles = 0;
    g_sndChunks = g_sndVoiceSum = g_sndVoiceMax = g_sndPeak = g_sndSilentGain = 0;
    g_sndFills = g_sndWakes = 0;
 }
@@ -452,6 +488,26 @@ STDMETHODIMP_(ISndSample *) cPs2SndMixer::CreateRawSample(
 {
    if (attribs != NULL && attribs->dataType != kSndDataPCM)
       return NULL;   // ADPCM is decoded by sndutil before it reaches the mixer
+   // One-shots that a sound source decodes into the sample (data NULL:
+   // auxsnd's CreateMemSoundSource) were allocated whole, ~650 KB of PCM for
+   // a 15 s voice-over line, on a heap that runs near its limit in missions.
+   // A failed allocation left the line silent and its schema never ended, so
+   // the training's voice-over manager waited forever. Sounds longer than
+   // 2 s play from a 1 s ring like the aux streams: the source refills it
+   // (CheckStream) and ends it with a zero-length load at the playlist end.
+   // Looped ones (CreateMemSoundSourceLooped) already were streams, but with
+   // a ring as long as the whole sound (outdoor ambience: 200-400 KB each).
+   if ((flags == kSndSampleNormal || flags == kSndSampleStream) && data == NULL &&
+       attribs != NULL)
+   {
+      const uint32 fb = (attribs->bitsPerSample / 8) * attribs->nChannels;
+      const uint32 ring = fb * attribs->sampleRate;   // 1 s
+      if (ring >= 4096 && len > 2 * ring)
+      {
+         flags = kSndSampleStream;
+         len = ring;
+      }
+   }
    cPs2SndSample *sample = new cPs2SndSample(this, flags);
    g_sndSamples++;   // TEMP
    if (sample == NULL || !sample->Init(attribs, data, len, samples))
@@ -471,6 +527,27 @@ STDMETHODIMP_(ISndSample *) cPs2SndMixer::CreateRawSample(
    return sample;
 }
 
+STDMETHODIMP_(void) cPs2SndMixer::Update()
+{
+   cSndMixer::Update();
+   // A sample whose start failed (no free voice, or no memory for its
+   // buffer) stays on the inaudible list in the playing state, and
+   // CleanUpFinishedSamples only looks at audible ones: it never ended, so
+   // its schema never finished and scripts waiting for SchemaDone (the
+   // training's voice-over manager) waited forever. End one per update;
+   // Stop() runs its end callback, as for a sound that finished.
+   cMixerAutoLock lock(MutexRef());
+   for (cSndSample *s = mpInaudibleListHead; s != NULL; s = s->Next())
+   {
+      if (static_cast<cPs2SndSample *>(s)->TakeStartFailed())
+      {
+         printf("[snd] start failed, ending %p\n", (void *)s);   // TEMP
+         s->Stop();
+         break;
+      }
+   }
+}
+
 // ---------------------------------------------------------------------------
 // Sample
 
@@ -479,12 +556,14 @@ cPs2SndSample::cPs2SndSample(cPs2SndMixer *mixer, eSndSampleCreateFlagSet flags)
      mWritePos(0), mQueuedBytes(0), mPlayedBytes(0), mFrames(0), mCursor(0),
      mStep(1u << 16), mVolumeMb(0), mGainL(32768), mGainR(32768), mSpatialMb(0),
      mSpatialPan(0), mOcclusion(0), mLowpassCoef(32768), mLowpassL(0), mLowpassR(0),
-     mVoiceActive(false), mVoicePaused(false)
+     mVoiceActive(false), mVoicePaused(false), mStartFailed(false)
 {
+   g_sndLive++;   // TEMP
 }
 
 cPs2SndSample::~cPs2SndSample()
 {
+   g_sndLive--;   // TEMP
    MIXER_MUTEX;
    if (mData != NULL || IS_AUDIBLE)
    {
@@ -501,14 +580,25 @@ BOOL cPs2SndSample::MakeAudible(void)
    if (IS_AUDIBLE)
       return TRUE;
    if (!mpMixer->AllocChannel(this))
+   {
+      printf("[snd] no voice free for %p (%u bytes%s)\n", (void *)this,
+             (unsigned)mBufferLen, IS_STREAM ? ", stream" : "");   // TEMP
+      mStartFailed = true;
       return FALSE;
+   }
    mDataLen = mBufferLen;
    mData = static_cast<uint8 *>(std::malloc(mDataLen ? mDataLen : 1));
    if (mData == NULL)
    {
+      printf("[snd] no memory for %u sample bytes\n", (unsigned)mDataLen);   // TEMP
+      mDataLen = 0;
       mpMixer->FreeChannel();
+      mStartFailed = true;
       return FALSE;
    }
+   mStartFailed = false;
+   g_sndBufBytes += (int)mDataLen;   // TEMP
+   if (g_sndBufBytes > g_sndBufMax) g_sndBufMax = g_sndBufBytes;
    mWritePos = mQueuedBytes = mPlayedBytes = 0;
    mCursor = 0;
    mFrames = 0;
@@ -527,6 +617,8 @@ BOOL cPs2SndSample::MakeAudible(void)
 void cPs2SndSample::LLRelease(void)
 {
    mVoiceActive = false;
+   if (mData != NULL)
+      g_sndBufBytes -= (int)mDataLen;   // TEMP
    std::free(mData);
    mData = NULL;
    mDataLen = mQueuedBytes = mWritePos = 0;
@@ -749,13 +841,25 @@ STDMETHODIMP_(void) cPs2SndSample::CheckStream(void)
 {
    if (!IS_STREAM || mData == NULL)
       return;
-   if ((mStateFlags & kSndFlagEndOfData) && mQueuedBytes < FrameBytes())
+   // Mix interpolates towards the next frame, so it never consumes the
+   // last one: a finished stream ends with one frame queued. Waiting for
+   // less kept every streamed sample (speech) "playing" forever, so its
+   // end callback never ran and the voice-over system dropped every later
+   // line ("Welcome, young Garrett" and then silence).
+   if ((mStateFlags & kSndFlagEndOfData) && mQueuedBytes < 2 * FrameBytes())
    {
+      printf("[snd] stream %p ends, %u bytes played\n", (void *)this,
+             (unsigned)mPlayedBytes);   // TEMP
       DeferredStop();
       return;
    }
    const uint32 available = AvailToWrite();
-   if (!(mStateFlags & kSndFlagEndOfData) && fnFillCB != NULL && available != 0)
+   // Refill once a quarter of the ring is free (0.25 s of the 1 s aux
+   // streams). Each refill of a streamed sound reads its zip entry
+   // through the IOP; topping up a few hundred bytes every frame made
+   // ~150 small reads a second while speech played (stutter).
+   if (!(mStateFlags & kSndFlagEndOfData) && fnFillCB != NULL && available != 0 &&
+       available >= mDataLen / 4)
       fnFillCB(this, mpFillCBData, available);
 }
 

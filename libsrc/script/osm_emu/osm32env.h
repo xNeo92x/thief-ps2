@@ -6,11 +6,30 @@
 #include <osm_emu/osm32rt.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace osm32
 {
+
+// getenv() takes newlib's environment lock (a semaphore on the PS2) on every
+// call, and several ran per host call: read the switches once.
+inline bool TraceEnabled()
+{
+   static const bool enabled = getenv("DARK_OSM32_TRACE") != nullptr;
+   return enabled;
+}
+
+inline bool ScriptDebugEnabled()
+{
+   static const bool enabled = [] {
+      const char *value = getenv("DARK_SCRIPT_DEBUG");
+      return value && *value;
+   }();
+   return enabled;
+}
+
 
 // Implements the platform APIs needed by the VC6 runtime embedded in the
 // original OSMs. Engine-facing script and service calls remain explicit
@@ -27,6 +46,12 @@ public:
    virtual uint32_t AllocatorAddress() const;
    virtual uint32_t AllocGuest(uint32_t size, std::string *error);
    virtual bool FreeGuest(uint32_t address, std::string *error);
+
+   const cGuestHeap &Heap() const { return m_heap; }
+
+   virtual uint32_t ProfileKey(uint32_t address, const sCpuState &state,
+                               const cMemory &memory) const;
+   virtual void Describe(uint32_t key, char *text, size_t size) const;
 
    virtual bool Handles(uint32_t address) const;
    virtual bool Invoke(uint32_t address, sCpuState *state, cMemory *memory,

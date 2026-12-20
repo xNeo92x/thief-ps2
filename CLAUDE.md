@@ -45,6 +45,110 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## 2026-12-21 (training mission plays to its end; scripts run)
+
+Runs 326 and 327 on hardware: the training mission (`miss1`) plays from
+the start room to `FinalDoor` (obj 231). Voice-overs, doors, the sword,
+bow and combat training, the items (apple, key, potion), the rope and the
+jump all work. Both runs then crashed at the switch to the debrief screen.
+Build 370 has the fixes below and is **built, not yet run on hardware**.
+
+- **Original behaviour, not bugs:**
+  - The sparring partner takes no health from the player. The Starting
+    Point (obj 5) has the `DamageRebound` script (MISS01.OSM), which heals
+    every hit right away with a RestoreStim, and `PlayerCreate` copies it
+    to the player through `CloneObject` (plyrloop.cpp).
+  - "The room after the climbing room" is the mission end.
+- **Mission scripts** run in the x86 interpreter (`libsrc/script/osm_emu`,
+  on by default; `ps2_no_osm` turns it off):
+  - Guest memory is paged and backed only once written.
+  - Images load without their debug data, so a module costs ~0.4 MB
+    instead of 1.2-1.4 MB.
+  - Service strings are copied a page at a time.
+  - `getenv` for the trace is read once (`scrptman.cpp`).
+  - `!osm` reports guest memory, heap blocks and host calls.
+- **Memory for them:**
+  - Portal limits cut to 1024 active cells, 4096 clip regions and 1280
+    visible objects (`h/darklimit.h`, ~2.4 MB).
+  - g2 scan buffers cut to 1024 lines (`scancvt.h`, ~1 MB).
+- **Fixed in the mission (on hardware):**
+  - Picked-up items stayed on the table, then floated in the air.
+    `contain.cpp` also listened to Modify, so a link born with its data
+    (Birth|Modify) matched no `switch` case and `kContainAdd` was never
+    sent. It now switches on the masked type.
+  - Unaligned traps in physics: ~17,000/s in `CheckSphereVsOBB` and
+    ~9,000/s in `CheckTerrainCollision`, fixed with `PhysLoadVecU`.
+    Remaining: `UpdateMedium`, `mdb_walk`.
+  - Textures:
+    - A failed load is not retried in the same frame.
+    - A failed bitmap's pixel pointer is no longer used as a texture id;
+      this froze the game at the first outdoor view.
+    - 8-bit textures go to the GS as indices plus a palette, with no
+      256 KB RGBA temporary.
+    - EE texture memory has a budget (`!texbudget`, 2560 KB): over it,
+      the manager swaps or dumps as on a full VRAM.
+  - Allocations that can fail no longer crash:
+    - The selection display keeps its canvas per slot (`drkinvui.cpp`).
+    - A canvas without pixels is NULL (`canvas.c`); callers skip the frame
+      (`statbar.cpp`, `drkldout.cpp`).
+    - The debrief image is skipped when it cannot load (`panlmode.cpp`).
+  - The sky cell `draw_region(MAX_REGIONS)` read past `portal_flatlm` and
+    `portal_wrext_*`; both now have one more slot, and `portdraw.c`
+    restores the cell's own tables afterwards.
+- **Files** (`filestrm.cpp`, `storezip.cpp`, `zipstrm.cpp`):
+  - Resource archives are read through a descriptor and the stream's own
+    block buffers, not stdio. stdio made 1 KB IOP reads plus an `fstat`
+    per seek, ~200 ms of waiting per second in the outdoor fight.
+  - IOP reads start block-aligned and land in 64-byte aligned memory.
+    Unaligned reads came back wrong in build 367.
+  - A zip entry's local header is read only once.
+  - Deflate entries unpack lazily, straight into the loader's buffer. The
+    input is streamed in 16 KB pieces through static buffers, so there is
+    no compressed temporary.
+- **Sound:**
+  - Sounds longer than 2 s play from a 1 s ring (`ps2_audsrv.cpp`).
+  - A sample whose start failed is ended, so its schema finishes. The
+    training's voice-over manager had waited for `SchemaDone` forever.
+  - A sound whose load failed is not tried again for 2 s (`appsfx.cpp`).
+- **Memory, run 327:** ~2 minutes after the load the heap is full and in
+  ~1000 pieces (largest free 18-150 KB). Voice lines failed (KE1TR020,
+  041, 042), and the end-of-mission screen switch crashed.
+  - Small blocks grow ~110-150 KB per minute, mostly the 8-32 byte slab
+    classes. Sound samples, sources and refs do not leak.
+  - `[mem]` lines every 10 s (`Ps2MemCensus` in ps2_alloc.c, also
+    `!census`) give the heap walk, used blocks by size, slab classes,
+    resources by type and sound buffers.
+- **Stutter, run 327:** the rate fell from ~55 fps in the start room to
+  16-27 fps later. `[gs] frames` now also prints `max=` and `hitches=`
+  (frames over 50 ms).
+  - Rooms with sky: each of ~40 sky polygons per frame drew the whole
+    background cube, clipped to it in soft-float doubles (portbg.c): ~15-18
+    ms per frame, 16-18 fps.
+  - 20 s at 19-27 fps with the Room System at 450-670 ms/s (sound
+    propagation and AI hearing). The cause is not known yet.
+- **Build 370 (not yet run):**
+  - Mission end: `init_size_table` probes texture sizes with header-only
+    bitmaps. It had allocated up to 128 KB per size on every screen mode
+    change, `gr_alloc_bitmap` returned NULL, and `set_flags` crashed.
+  - Sky (`ptdrawhw.c`, `!skyz`, default 1): a sky polygon writes only the
+    far z, as the star sky's z mode does. After the cell loop,
+    `ps2_sky_pass` draws the cube once at that z with the z test, through
+    the engine's own clipped path with the screen as the clip polygon.
+  - One-shot sounds over 48 KB play streamed from the archive
+    (`SFXFLG_STREAM`, `CreateNRezStreamedSoundSource`), not loaded whole.
+  - Leak finder `!leakcls 32`: the census lists the callers holding that
+    slab class. `operator new` (ps2_cmdchan.cpp) passes its caller.
+  - Zones for the Room System spike: `snd:resolveP`, `snd:hearloop` and
+    `snd:ainotify` (psndinst.cpp).
+- **Next:**
+  1. Run build 370: sky rooms, mission end, streamed voice lines.
+  2. Find the leak's callers.
+  3. Find the Room System spike.
+  4. Water textures that vanish in rectangular blocks in the stream room
+     (`!wr 0` / `!wdefer 0`).
+  5. A memory layout that does not fragment, e.g. arenas for resources and
+     sound.
+
 ## 2026-12-20, evening (start room at 60 fps; measured on hardware)
 
 - **The start room runs at 60 fps**, also while the guard is in view.

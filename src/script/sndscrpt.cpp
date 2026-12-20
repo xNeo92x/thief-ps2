@@ -40,6 +40,8 @@
 #include <tagfile.h>
 #include <vernum.h>
 
+#include <stdio.h>   // TEMP (PS2 trace)
+
 // Include this last, please
 #include <dbmem.h>
 
@@ -369,6 +371,16 @@ static void ActiveSchemaDoneCallback(int iHandle, int iSchemaID,
                iHandle));
 
    sndSpew(("Schema %s is done (handle %d)\n", ObjWarnName(iSchemaID), iHandle));
+#ifdef DARK_PLATFORM_PS2
+   {   // TEMP: voice-over chain
+      int k;
+      for (k = 0; k < g_ActiveSounds.Size(); ++k)
+         if (g_ActiveSounds[k]->m_iHandle == iHandle)
+            break;
+      printf("[sndscr] done handle %d schema %d: %s\n", iHandle, iSchemaID,
+             k < g_ActiveSounds.Size() ? g_ActiveSounds[k]->m_Name.text : "(not a script sound)");
+   }
+#endif
 
    for (int i = 0; i < g_ActiveSounds.Size(); ++i) {
       if (g_ActiveSounds[i]->m_iHandle == iHandle) {
@@ -564,6 +576,10 @@ static bool PlayAndRememberSchema(ObjID SchemaID,
       
       sndSpew(("Script on %s adding schema %s\n", 
                ObjWarnName(CallObjID), SchemaLabel.text)); 
+#ifdef DARK_PLATFORM_PS2
+      printf("[sndscr] schema '%s' by %d -> handle %d\n", SchemaLabel.text,
+             CallObjID, iHandle);   // TEMP
+#endif
 #ifdef PLAYTEST
       for (int k = 0; k < g_ActiveSounds.Size(); k++)
          Assert_(g_ActiveSounds[k]->m_iHandle != iHandle);
@@ -572,6 +588,10 @@ static bool PlayAndRememberSchema(ObjID SchemaID,
       g_ActiveSounds.Append(t);
       return TRUE;
    } else {
+#ifdef DARK_PLATFORM_PS2
+      printf("[sndscr] schema '%s' by %d failed (sfx %d)\n", SchemaLabel.text,
+             CallObjID, (int)SFXActive());   // TEMP
+#endif
       sndSpew(("Script on %s failed to play schema %s\n", 
                ObjWarnName(CallObjID), SchemaLabel.text)); 
 
@@ -630,6 +650,10 @@ static bool PlayAndRememberEnvSchema(ObjID CallObjID,
 
       g_ActiveSounds.Append(t);
       sndSpew(("Script on %s Obj %s Handle %d\n",label.text,ObjWarnName(SrcObjID),iHandle));
+#ifdef DARK_PLATFORM_PS2
+      printf("[sndscr] env schema '%s' by %d -> handle %d\n", label.text,
+             CallObjID, iHandle);   // TEMP
+#endif
       return TRUE;
    }
    else 
@@ -697,6 +721,10 @@ static int HaltActiveSounds(ObjID TargetObjID,
                   bIsSchema?" (a Schema)":" (a Sound)",
                   ObjWarnName(TargetObjID),ObjWarnName(CallbackObjID),pRecord->m_iHandle));
 
+#ifdef DARK_PLATFORM_PS2
+         printf("[sndscr] halt '%s' handle %d on %d\n", pRecord->m_Name.text,
+                pRecord->m_iHandle, TargetObjID);   // TEMP
+#endif
          if (bIsSchema)
             SchemaPlayHalt(pRecord->m_iHandle);
          else

@@ -210,6 +210,91 @@ static inline unsigned slab_page(const void *ptr)
    return g_pages[pg].cls ? pg : 0;
 }
 
+// TEMP: leak finder (!leakcls N, ps2_cmdchan.cpp). While it is on, every
+// slab block of the size class of N bytes is remembered with the code that
+// allocated it until it is freed; the census lists the callers that hold
+// the most. operator new passes its own caller (Ps2MallocFrom).
+#define kLeakSlots 16384u
+static struct { void *p, *ra; } g_leak[kLeakSlots];
+static unsigned g_leakCls = 0xffffffffu, g_leakLive, g_leakDropped;
+
+static inline unsigned leak_hash(const void *p)
+{
+   return ((unsigned)((uintptr_t)p >> 3) * 2654435761u) >> 18;   // 14 bits
+}
+
+static void leak_add(void *p, void *ra)
+{
+   unsigned i = leak_hash(p);
+   if (g_leakLive >= kLeakSlots * 3u / 4u) { g_leakDropped++; return; }
+   while (g_leak[i].p) i = (i + 1u) & (kLeakSlots - 1u);
+   g_leak[i].p = p;
+   g_leak[i].ra = ra;
+   g_leakLive++;
+}
+
+static void leak_remove(void *p)
+{
+   unsigned i = leak_hash(p), j, k;
+   while (g_leak[i].p != p)
+   {
+      if (!g_leak[i].p) return;   // allocated before the finder was on
+      i = (i + 1u) & (kLeakSlots - 1u);
+   }
+   g_leak[i].p = 0;
+   g_leakLive--;
+   // Linear probing: shift later entries of the cluster back.
+   for (j = (i + 1u) & (kLeakSlots - 1u); g_leak[j].p; j = (j + 1u) & (kLeakSlots - 1u))
+   {
+      k = leak_hash(g_leak[j].p);
+      if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) continue;
+      g_leak[i] = g_leak[j];
+      g_leak[j].p = 0;
+      i = j;
+   }
+}
+
+// bytes: a block size of the class to watch; 0 turns the finder off.
+void Ps2LeakSetClass(unsigned bytes)
+{
+   __malloc_lock(_REENT);
+   memset(g_leak, 0, sizeof(g_leak));
+   g_leakLive = g_leakDropped = 0;
+   g_leakCls = (bytes && bytes <= kMaxSmall) ? (bytes - 1u) >> 3 : 0xffffffffu;
+   __malloc_unlock(_REENT);
+   printf("[mem] leak finder %s (class %u bytes)\n", g_leakCls != 0xffffffffu ? "on" : "off",
+          g_leakCls != 0xffffffffu ? class_size(g_leakCls) : 0u);
+}
+
+static void leak_report(void)
+{
+   enum { kTop = 64 };
+   void *ra[kTop];
+   unsigned n[kTop], used = 0, i, k, other = 0;
+   if (g_leakCls == 0xffffffffu) return;
+   for (i = 0; i < kLeakSlots; ++i)
+   {
+      if (!g_leak[i].p) continue;
+      for (k = 0; k < used && ra[k] != g_leak[i].ra; ++k) ;
+      if (k == used)
+      {
+         if (used == kTop) { other++; continue; }
+         ra[used] = g_leak[i].ra; n[used] = 0; used++;
+      }
+      n[k]++;
+   }
+   printf("[mem] leak cls=%u live=%u dropped=%u other=%u:", class_size(g_leakCls), g_leakLive,
+          g_leakDropped, other);
+   for (i = 0; i < 10 && i < used; ++i)
+   {
+      unsigned best = i;
+      for (k = i + 1; k < used; ++k) if (n[k] > n[best]) best = k;
+      { void *t = ra[i]; unsigned c = n[i]; ra[i] = ra[best]; n[i] = n[best]; ra[best] = t; n[best] = c; }
+      printf(" %p:%u", ra[i], n[i]);
+   }
+   printf("\n");
+}
+
 // Out of heap: let the renderer drop its optional buffers and retry; then
 // release unused cached resources (namedres, defresm.cpp) and retry. In a
 // mission the heap swings between 17.6 and 18 MB of ~20 MB, and a peak made
@@ -230,23 +315,37 @@ static int low_memory(size_t n, int round)
    return ok;
 }
 
-static void *big_malloc(size_t n)
+static void *big_malloc(size_t n, void *ra)
 {
    void *p = __real_malloc(n);
    int round;
    for (round = 0; !p && n && round < 2; ++round)
       if (low_memory(n, round)) p = __real_malloc(n);
+   if (n >= (128u << 10))   // TEMP: who holds the big blocks ([mem] census)
+      printf("[mem] big %u at %p from %p\n", (unsigned)n, p, ra);
    return p;
+}
+
+static void *malloc_from(size_t n, void *ra)
+{
+   void *p;
+   if (n > kMaxSmall) return big_malloc(n, ra);
+   __malloc_lock(_REENT);
+   p = slab_alloc(n);
+   if (p && ((n ? (unsigned)((n - 1) >> 3) : 0u) == g_leakCls)) leak_add(p, ra);
+   __malloc_unlock(_REENT);
+   return p ? p : big_malloc(n, ra);
 }
 
 void *__wrap_malloc(size_t n)
 {
-   void *p;
-   if (n > kMaxSmall) return big_malloc(n);
-   __malloc_lock(_REENT);
-   p = slab_alloc(n);
-   __malloc_unlock(_REENT);
-   return p ? p : big_malloc(n);
+   return malloc_from(n, __builtin_return_address(0));
+}
+
+// operator new (ps2_cmdchan.cpp) passes the code that called it.
+void *Ps2MallocFrom(size_t n, void *ra)
+{
+   return malloc_from(n, ra);
 }
 
 void *__wrap_calloc(size_t a, size_t b)
@@ -262,7 +361,7 @@ void *__wrap_calloc(size_t a, size_t b)
          if (low_memory(n, round)) p = __real_calloc(a, b);
       return p;
    }
-   p = __wrap_malloc(n);
+   p = malloc_from(n, __builtin_return_address(0));
    if (p) memset(p, 0, n);
    return p;
 }
@@ -273,7 +372,13 @@ void __wrap_free(void *ptr)
    if (!ptr) return;
    __malloc_lock(_REENT);
    pg = slab_page(ptr);
-   if (pg) { slab_free(ptr, pg); __malloc_unlock(_REENT); return; }
+   if (pg)
+   {
+      if (g_pages[pg].cls - 1u == g_leakCls) leak_remove(ptr);
+      slab_free(ptr, pg);
+      __malloc_unlock(_REENT);
+      return;
+   }
    __malloc_unlock(_REENT);
    __real_free(ptr);
 }
@@ -302,7 +407,7 @@ void *__wrap_realloc(void *ptr, size_t n)
    }
    old = class_size(g_pages[pg].cls - 1u);
    if (n <= old && n > old - 8) return ptr;   // same class
-   q = __wrap_malloc(n);
+   q = malloc_from(n, __builtin_return_address(0));
    if (!q) return 0;
    memcpy(q, ptr, old < n ? old : n);
    __wrap_free(ptr);
@@ -313,4 +418,109 @@ void Ps2AllocStats(unsigned *pages, unsigned *usedBytes)
 {
    if (pages) *pages = g_slabPages + (g_freePageCount << 16);   // TEMP: free pages in the high half
    if (usedBytes) *usedBytes = g_slabUsedBytes;
+}
+
+// TEMP: [mem] census every 10 s (perf_report, gs_backend.c). newlib's heap
+// is walked chunk by chunk (mallocr.c: prev_size, size with the
+// predecessor's in-use flag in bit 0; 4-byte sizes, 16-byte aligned user
+// data), then the slab classes with their change since the last census,
+// the resource manager's loaded data by type and the sound objects.
+extern char *__malloc_sbrk_base;
+extern void *__malloc_av_[];
+void Ps2ResCensus(void);
+void Ps2SndCensus(void);
+
+static unsigned g_censusPrevUsed[kClasses];
+
+// A slab chunk (memalign'ed pages): its first page is marked in g_pages.
+static int slab_chunk_at(const void *mem)
+{
+   const unsigned pg = page_of((const char *)mem + kPageSize - 1u);   // the aligned start
+   return pg && g_pages[pg].chunk == pg && g_pages[pg].chunkPages;
+}
+
+void Ps2MemCensus(void)
+{
+   static const unsigned kLim[6] = { 1024, 4096, 16384, 65536, 262144, 0xffffffffu };
+   unsigned usedN[6] = { 0 }, usedB[6] = { 0 };
+   unsigned freeB = 0, freeN = 0, largest = 0, second = 0, free64 = 0, topSize = 0, ok = 1;
+   enum { kBig = 12 };
+   char *bigAt[kBig];
+   unsigned bigSz[kBig], nBig = 0;
+   unsigned clsPages[kClasses] = { 0 }, clsUsed[kClasses] = { 0 };
+   char *p, *top, *end;
+   unsigned i, b, t0, t1;
+
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
+   __malloc_lock(_REENT);
+   top = (char *)__malloc_av_[2];
+   end = (char *)sbrk(0);
+   p = __malloc_sbrk_base;
+   if (!p || p == (char *)-1 || !top)
+      ok = 0;
+   else
+   {
+      while (((uintptr_t)p + 8) & 15) ++p;   // first chunk: user data 16-byte aligned
+      while (p < top)
+      {
+         const unsigned sz = *(unsigned *)(p + 4) & ~3u;
+         char *next = p + sz;
+         if (sz < 16 || next > top) { ok = 0; break; }
+         if (*(unsigned *)(next + 4) & 1u)
+         {
+            for (b = 0; sz > kLim[b]; ++b) ;
+            usedN[b]++; usedB[b] += sz;
+            if (sz >= (96u << 10) && !(g_pages[page_of(p + 8)].cls) && !slab_chunk_at(p + 8))
+            {
+               unsigned at = nBig < kBig ? nBig++ : kBig;
+               if (at == kBig)   // replace the smallest kept
+               {
+                  unsigned m = 0, q;
+                  for (q = 1; q < kBig; ++q) if (bigSz[q] < bigSz[m]) m = q;
+                  if (bigSz[m] < sz) at = m;
+               }
+               if (at < kBig) { bigAt[at] = p + 8; bigSz[at] = sz; }
+            }
+         }
+         else
+         {
+            freeN++; freeB += sz;
+            if (sz >= 65536) free64++;
+            if (sz > largest) { second = largest; largest = sz; }
+            else if (sz > second) second = sz;
+         }
+         p = next;
+      }
+      if (top < end) topSize = *(unsigned *)(top + 4) & ~3u;
+   }
+   for (i = 1; i < kRamPages; ++i)
+      if (g_pages[i].cls)
+      {
+         clsPages[g_pages[i].cls - 1u]++;
+         clsUsed[g_pages[i].cls - 1u] += g_pages[i].used;
+      }
+   __malloc_unlock(_REENT);
+
+   printf("[mem] heap walk=%s free=%uK in %u (>=64K: %u) largest=%uK second=%uK top=%uK end=%p\n",
+          ok ? "ok" : "BROKEN", freeB >> 10, freeN, free64, largest >> 10, second >> 10, topSize >> 10, end);
+   printf("[mem] used <1K %u/%uK <4K %u/%uK <16K %u/%uK <64K %u/%uK <256K %u/%uK big %u/%uK\n",
+          usedN[0], usedB[0] >> 10, usedN[1], usedB[1] >> 10, usedN[2], usedB[2] >> 10,
+          usedN[3], usedB[3] >> 10, usedN[4], usedB[4] >> 10, usedN[5], usedB[5] >> 10);
+   printf("[mem] slab");
+   for (i = 0; i < kClasses; ++i)
+   {
+      const int d = (int)clsUsed[i] - (int)g_censusPrevUsed[i];
+      if (clsUsed[i] * class_size(i) >= (64u << 10) || d > 64 || d < -64)
+         printf(" %u:%u%+d", class_size(i), clsUsed[i], d);
+      g_censusPrevUsed[i] = clsUsed[i];
+   }
+   printf(" freePages=%u\n", g_freePageCount);
+   printf("[mem] biggest (not slab):");
+   for (i = 0; i < nBig; ++i) printf(" %p:%uK", bigAt[i], bigSz[i] >> 10);
+   printf("\n");
+   leak_report();
+   Ps2ResCensus();
+   Ps2SndCensus();
+   __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   printf("[mem] census took %u us\n", (t1 - t0) / 295u);
 }

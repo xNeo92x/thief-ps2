@@ -246,8 +246,10 @@ static int gExtendedLightmapFormat = 0;
 static int gExtendedLightmapScale = 1;
 static uchar gExtendedCellZones[MAX_REGIONS] = { 0 };
 float portal_worldrep_texture_scale = 1.0f;
-float *portal_wrext_u_base[MAX_REGIONS] = { NULL };
-float *portal_wrext_v_base[MAX_REGIONS] = { NULL };
+// One slot more than cells: draw_region(MAX_REGIONS) draws the transient
+// sky cell (portbg.c) and reads its slot, which stays NULL.
+float *portal_wrext_u_base[MAX_REGIONS + 1] = { NULL };
+float *portal_wrext_v_base[MAX_REGIONS + 1] = { NULL };
 #ifdef RGB_LIGHTING
 static TagFileTag WRExtTag = { "WREXT" };
 #endif

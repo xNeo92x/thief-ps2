@@ -6,6 +6,7 @@
 // $Header: r:/t2repos/thief2/src/sound/vocore.cpp,v 1.3 2000/02/02 15:18:05 adurant Exp $
 
 #include <vocore.h>
+#include <stdio.h>
 #include <appagg.h>
 #include <aggmemb.h>
 
@@ -84,6 +85,9 @@ protected:
    //
    void OnSchema(int handle, ObjID schema)
    {
+#ifdef DARK_PLATFORM_PS2
+      printf("[vo] schema %d done (handle %d, playing %d)\n", schema, handle, mPlaying);   // TEMP
+#endif
       if (handle == mPlaying)
          mPlaying = SCH_HANDLE_NULL; 
    }
@@ -113,6 +117,11 @@ protected:
    
    STDMETHOD_(int,Play)(int schema)
    {
+#ifdef DARK_PLATFORM_PS2
+      printf("[vo] play schema %d (%s)%s\n", schema,
+             mpObjSys->GetName(schema) ? mpObjSys->GetName(schema) : "?",
+             mPlaying != SCH_HANDLE_NULL ? " refused: another line is playing" : "");   // TEMP
+#endif
       if (mPlaying != SCH_HANDLE_NULL)
          return SCH_HANDLE_NULL; 
 

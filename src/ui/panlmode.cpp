@@ -146,12 +146,17 @@ void cPanelLoopClient::DrawImage(ePanelModeImage which, BOOL center)
       int x = 0, y = 0;
       grs_bitmap* bm = (grs_bitmap*)image->Lock(); 
 
-      if (center)
+      // A picture that could not be loaded (out of memory: the debriefing
+      // at the end of a mission) is left out instead of crashing gr_bitmap.
+      if (bm)
       {
-         x = (grd_canvas->bm.w - bm->w)/2;
-         y = (grd_canvas->bm.h - bm->h)/2; 
+         if (center)
+         {
+            x = (grd_canvas->bm.w - bm->w)/2;
+            y = (grd_canvas->bm.h - bm->h)/2; 
+         }
+         gr_bitmap(bm,x,y);
       }
-      gr_bitmap(bm,x,y);
       image->Unlock(); 
       SafeRelease(image); 
    }

@@ -207,6 +207,7 @@ extern void draw_region(int);
 extern void draw_region_lgd3d(int);
 #ifdef DARK_PLATFORM_PS2
 extern void ps2_world_flush(void);
+extern void ps2_sky_pass(void);   // ptdrawhw.c
 #endif
 extern void draw_region_lightmap_only(int);
 extern int  pick_region(PortalCell *, int x, int y);
@@ -2118,6 +2119,7 @@ void portal_render_scene(Position *pos, float zoom)
          }
 #ifdef DARK_PLATFORM_PS2
          ps2_world_flush();   // deferred world polygons (ptdrawhw.c)
+         ps2_sky_pass();      // the sky where sky polygons left the far z
 #endif
          // now render lightmaps if we're z buffering
          if (g_zbuffer && !portal_multitexture && (!punt_hardware_lighting)) {
@@ -2150,6 +2152,10 @@ void portal_render_scene(Position *pos, float zoom)
             draw_region(active_regions[i]);
             free_cell(WR_CELL(active_regions[i]));
          }
+#ifdef DARK_PLATFORM_PS2
+         ps2_world_flush();
+         ps2_sky_pass();
+#endif
       }
    } else {
       for(i=0; i < r_sorted_count; ++i) {

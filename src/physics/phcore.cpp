@@ -2807,8 +2807,10 @@ static BOOL CheckSphereVsOBB(sClsnCheckParms *pParms, cPhysClsn **ppClsn)
    mxs_real   start_dist, end_dist;
    mxs_real   max_entry_time = -1000000.0;
    mxs_real   min_exit_time = 1000000.0;
-   mxs_vector start_sphere = pSphereModel->GetLocationVec(submodel);
-   mxs_vector end_sphere = pSphereModel->GetEndLocationVec(submodel);
+   // The end location sits in a packed structure (unaligned on the PS2:
+   // ~17,000 trapped loads per second outdoors).
+   mxs_vector start_sphere = PhysLoadVecU(pSphereModel->GetLocationVec(submodel));
+   mxs_vector end_sphere = PhysLoadVecU(pSphereModel->GetEndLocationVec(submodel));
    int i;
 
    // Useful for AI's pathing onto objects. TRUE if is sphere model that

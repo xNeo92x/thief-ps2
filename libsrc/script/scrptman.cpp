@@ -15,6 +15,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <filespec.h>
+
+// getenv() takes newlib's environment lock on every call (a semaphore on the
+// PS2), and one ran per script message and service request: read it once.
+static bool Osm32TraceEnabled()
+{
+   static const bool enabled = getenv("DARK_OSM32_TRACE") != NULL;
+   return enabled;
+}
 #include <scrptman.h>
 #include <script_module_query.h>
 #include <scrptsrv.h>
@@ -74,7 +82,7 @@ void ScriptDebugLogDispatch(IScript* script, const sScrMsg* message)
    if (!script || !message)
       return;
 
-   if (getenv("DARK_OSM32_TRACE"))
+   if (Osm32TraceEnabled())
    {
       fprintf(stderr, "Script dispatch %s.%s object=%d\n",
               script->GetClassName() ? script->GetClassName() : "(unknown)",
@@ -226,7 +234,7 @@ void cScriptMan::LoadClasses()
 {
    tScrIter              iter;
    const sScrClassDesc * pDesc;
-   const BOOL traceModules = getenv("DARK_OSM32_TRACE") != NULL;
+   const BOOL traceModules = Osm32TraceEnabled();
 
    for (int i = 0; i < m_Modules.Size(); i++)
    {
@@ -377,7 +385,7 @@ STDMETHODIMP_(IUnknown *) cScriptMan::GetService(const GUID * pGuid)
 {
    sServiceTableEntry * pEntry = m_Services.Search(pGuid);
 
-   if (getenv("DARK_OSM32_TRACE"))
+   if (Osm32TraceEnabled())
    {
       fprintf(stderr,
               "Script service request %08lx-%04x-%04x: %s\n",

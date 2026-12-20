@@ -29,7 +29,13 @@ const uint32_t kEnvironment = kProxyBase + 0x840;
 const uint32_t kImportDataBase = kProxyBase + 0x900;
 const uint32_t kThreadEnvironmentBlock = kProxyBase + 0xa00;
 const uint32_t kHeapBase = 0x40000000;
+#ifdef DARK_PLATFORM_PS2
+// Guest pages are only backed once used, but each reserved 4 MB costs a
+// page table (5 KB); the scripts need far less than this.
+const uint32_t kHeapSize = 0x00400000;
+#else
 const uint32_t kHeapSize = 0x02000000;
+#endif
 const uint32_t kGuestHeapHandle = kProxyBase + 0xb00;
 
 void Write32(uint8_t *target, uint32_t value)
@@ -50,17 +56,35 @@ bool Fail(std::string *error, const std::string &message)
 bool ReadCString(const osm32::cMemory &memory, uint32_t address,
                  std::string *value, std::string *error)
 {
-   value->clear();
    if (!address)
-      return Fail(error, "null guest string");
-   for (uint32_t i = 0; i < 0x00100000; ++i)
    {
-      uint8_t character;
-      if (!memory.Read8(address + i, &character, error))
-         return false;
-      if (!character)
+      value->clear();
+      return Fail(error, "null guest string");
+   }
+   value->clear();
+   // Whole pages at a time: services read several strings per call, and a
+   // byte-wise copy cost tens of cycles per character.
+   for (uint32_t done = 0; done < 0x00100000;)
+   {
+      uint32_t length;
+      const uint8_t *bytes = memory.ReadSpan(address + done, &length);
+      if (!bytes)
+      {
+         uint8_t character;   // reports the read fault
+         return memory.Read8(address + done, &character, error) &&
+                Fail(error, "unreadable guest string");
+      }
+      if (length > 0x00100000 - done)
+         length = 0x00100000 - done;
+      const void *end = memchr(bytes, 0, length);
+      if (end)
+      {
+         value->append(reinterpret_cast<const char *>(bytes),
+                       static_cast<const uint8_t *>(end) - bytes);
          return true;
-      value->push_back(static_cast<char>(character));
+      }
+      value->append(reinterpret_cast<const char *>(bytes), length);
+      done += length;
    }
    return Fail(error, "unterminated guest string");
 }
@@ -162,16 +186,18 @@ bool cEnvironment::Prepare(cImage *image, cMemory *memory,
    m_moduleHandle = image->LoadedBase();
    for (size_t i = 0; i < m_imports->size(); ++i)
    {
-      if (getenv("DARK_OSM32_TRACE") &&
+      if (TraceEnabled() &&
           !IsSupportedImport((*m_imports)[i]))
          fprintf(stderr, "OSM32 preflight unsupported import %s!%s\n",
                  (*m_imports)[i].module.c_str(),
                  (*m_imports)[i].byOrdinal ? "<ordinal>" :
                                              (*m_imports)[i].name.c_str());
-      Write32(image->Data() + (*m_imports)[i].iatRva,
-              IsCrtDataImport((*m_imports)[i]) ?
-                 kImportDataBase + static_cast<uint32_t>(i) * 4 :
-                 kImportTrap + static_cast<uint32_t>(i) * kTrapStride);
+      if (!image->Patch32((*m_imports)[i].iatRva,
+                          IsCrtDataImport((*m_imports)[i]) ?
+                             kImportDataBase + static_cast<uint32_t>(i) * 4 :
+                             kImportTrap + static_cast<uint32_t>(i) * kTrapStride,
+                          error))
+         return false;
    }
 
    uint8_t proxies[0x1000] = {};
@@ -200,6 +226,52 @@ bool cEnvironment::Prepare(cImage *image, cMemory *memory,
                       error) &&
           memory->Load(kProxyBase, proxies, sizeof(proxies), error) &&
           m_heap.Initialize(memory, kHeapBase, kHeapSize, error);
+}
+
+uint32_t cEnvironment::ProfileKey(uint32_t address, const sCpuState &state,
+                                  const cMemory &memory) const
+{
+   // Service methods share their trap slots; tell services apart.
+   if (address >= kServiceTrap && address < kServiceTrap + 0x1000)
+   {
+      uint32_t object;
+      uint16_t id;
+      if (ReadStackArgument(state, memory, 0, &object, 0) &&
+          GetScriptServiceId(object, &id))
+         return 0xe0000000u | (static_cast<uint32_t>(id) << 8) |
+                ((address - kServiceTrap) / kTrapStride);
+   }
+   return address;
+}
+
+void cEnvironment::Describe(uint32_t key, char *text, size_t size) const
+{
+   if ((key & 0xf0000000u) == 0xe0000000u)
+      snprintf(text, size, "service 0x%04x slot %u",
+               static_cast<unsigned>((key >> 8) & 0xffff),
+               static_cast<unsigned>(key & 0xff));
+   else if (key == kPrintTrap)
+      snprintf(text, size, "print");
+   else if (key == kInitializerTrap)
+      snprintf(text, size, "CRT initializers");
+   else if (key >= kScriptManTrap && key < kAllocatorTrap)
+      snprintf(text, size, "IScriptMan slot %u",
+               static_cast<unsigned>((key - kScriptManTrap) / kTrapStride));
+   else if (key >= kAllocatorTrap && key < kServiceTrap)
+      snprintf(text, size, "IMalloc slot %u",
+               static_cast<unsigned>((key - kAllocatorTrap) / kTrapStride));
+   else if (key >= kServiceTrap && key < kServiceTrap + 0x1000)
+      snprintf(text, size, "service slot %u",
+               static_cast<unsigned>((key - kServiceTrap) / kTrapStride));
+   else if (m_imports && key >= kImportTrap &&
+            (key - kImportTrap) / kTrapStride < m_imports->size())
+   {
+      const sImport &item = (*m_imports)[(key - kImportTrap) / kTrapStride];
+      snprintf(text, size, "%s!%s", item.module.c_str(),
+               item.byOrdinal ? "<ordinal>" : item.name.c_str());
+   }
+   else
+      iHostCalls::Describe(key, text, size);
 }
 
 bool cEnvironment::Handles(uint32_t address) const
@@ -242,7 +314,7 @@ bool cEnvironment::InvokeAllocator(unsigned slot, sCpuState *state,
       case 3:
          if (!ReadStackArgument(*state, *memory, 1, &value, error)) return false;
          value2 = m_heap.Alloc(value, error);
-         if (getenv("DARK_OSM32_TRACE"))
+         if (TraceEnabled())
          {
             uint32_t returnAddress = 0;
             memory->Read32(state->reg[kEsp], &returnAddress, 0);
@@ -388,8 +460,7 @@ bool cEnvironment::InvokeScriptService(unsigned slot, sCpuState *state,
 
 void cEnvironment::DebugOutput(const std::string &text)
 {
-   const char *enabled = getenv("DARK_SCRIPT_DEBUG");
-   if (enabled && *enabled)
+   if (ScriptDebugEnabled())
       fputs(text.c_str(), stderr);
 }
 

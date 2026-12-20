@@ -173,6 +173,55 @@ void MissionDiagnosticsIssue(const char* severity, const char* subsystem,
 // CLASS: cResMan
 //
 
+#ifdef DARK_PLATFORM_PS2
+// TEMP: [mem] res: per resource type, how many are loaded and how many
+// bytes are locked (in use) and cached (unlocked, purgeable).
+static cResMan* s_ps2ResMan;
+extern "C" void Ps2MemCensus(void);   // ps2_alloc.c
+
+void cResMan::Ps2Census()
+{
+	cAutoResThreadLock lock{};
+	struct sTypeSum { const char* name; unsigned n, locked, cached; } sums[12] = {};
+	int nTypes = 0;
+	tHashSetHandle NameHandle, TypeHandle;
+	for (auto* pNameData = m_ResTable.GetFirst(NameHandle); pNameData != nullptr; pNameData = m_ResTable.GetNext(NameHandle))
+		for (auto* pData = pNameData->m_pFirstStream; pData != nullptr; pData = pData->m_pNext)
+			for (auto* pTypeData = pData->m_ResourceTypeHash.GetFirst(TypeHandle);
+				pTypeData != nullptr; pTypeData = pData->m_ResourceTypeHash.GetNext(TypeHandle))
+			{
+				if (!pTypeData->m_pData || pTypeData->m_pProxiedRes)
+					continue;
+				const char* name = pTypeData->m_pType ? pTypeData->m_pType->GetName() : "?";
+				int i = 0;
+				while (i < nTypes && strcmp(sums[i].name, name))
+					++i;
+				if (i == nTypes)
+				{
+					if (nTypes < 12)
+						sums[nTypes++].name = name;
+					else
+						i = 11;
+				}
+				sums[i].n++;
+				if (pTypeData->m_nUserLockCount)
+					sums[i].locked += pTypeData->m_nSize;
+				else
+					sums[i].cached += pTypeData->m_nSize;
+			}
+	printf("[mem] res (n/lockedK+cachedK)");
+	for (int i = 0; i < nTypes; ++i)
+		printf(" %s:%u/%uK+%uK", sums[i].name, sums[i].n, sums[i].locked >> 10, sums[i].cached >> 10);
+	printf("\n");
+}
+
+extern "C" void Ps2ResCensus(void)
+{
+	if (s_ps2ResMan)
+		s_ps2ResMan->Ps2Census();
+}
+#endif
+
 cResMan::cResMan(IUnknown* pOuter)
 	:
 	m_pStoreMan{ nullptr },
@@ -193,12 +242,19 @@ cResMan::cResMan(IUnknown* pOuter)
 	m_DefResMem{}
 {
 	MI_INIT_AGGREGATION_4(pOuter, IResMan, IResStats, IResMem, IResManHelper, kPriorityLibrary, nullptr);
+#ifdef DARK_PLATFORM_PS2
+	s_ps2ResMan = this;
+#endif
 }
 
 ///////////////////////////////////////
 
 cResMan::~cResMan()
 {
+#ifdef DARK_PLATFORM_PS2
+	if (s_ps2ResMan == this)
+		s_ps2ResMan = nullptr;
+#endif
 }
 
 ///////////////////////////////////////
@@ -1327,14 +1383,13 @@ void* cResMan::DoLockResource(IRes* pResource, cResourceTypeData* pData)
 				if (!pData->m_pData)
 				{
 #ifdef DARK_PLATFORM_PS2
-					// TEMP: is the heap exhausted?
+					// TEMP: is the heap exhausted or cut up? (The old probe's
+					// malloc/free pair was removed by the compiler.)
 					{
 						struct mallinfo mi = mallinfo();
-						size_t big = 0;
-						for (size_t sz = 16u << 20; sz >= 4096; sz /= 2)
-							if (void* t = malloc(sz)) { free(t); big = sz; break; }
-						printf("[res] fail %s arena=%d free=%d largest>=%u brk=%p\n", pData->GetName(),
-						       mi.arena, mi.fordblks, (unsigned)big, sbrk(0));
+						printf("[res] fail %s arena=%d free=%d brk=%p\n", pData->GetName(),
+						       mi.arena, mi.fordblks, sbrk(0));
+						Ps2MemCensus();
 					}
 #endif
 					CriticalMsg1("Failed to load resource data %s", pData->GetName());

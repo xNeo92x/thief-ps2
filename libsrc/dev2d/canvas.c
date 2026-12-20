@@ -235,6 +235,12 @@ grs_canvas *gr_alloc_canvas (uint type, int w, int h)
          default:
             Warning(("gr_alloc_canvas(): unsupported bitmap type requested.\n"));
       }
+      // No pixels (out of memory): a canvas without bits crashes its first
+      // draw (gd_urect -> memset at 0), so callers get NULL instead.
+      if (*p == NULL) {
+         gr_free (c);
+         return NULL;
+      }
    }
 
    return c;

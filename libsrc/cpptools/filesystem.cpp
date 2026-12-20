@@ -4,6 +4,7 @@
 #include <platform_services.h>
 #include <str.h>
 
+#include <ps2zone.h>   // TEMP
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -560,7 +561,10 @@ BOOL cFileSpec::MakeAnchoredPath(const cFilePath &base)
 BOOL cFileSpec::FileExists() const
 {
     std::error_code error;
-    return pName && fs::is_regular_file(NativePath(pName), error) && !error;
+    PS2_ZONE_BEGIN(zf);   // TEMP
+    const BOOL exists = pName && fs::is_regular_file(NativePath(pName), error) && !error;
+    PS2_ZONE_END(zf, "fs:exists");   // TEMP
+    return exists;
 }
 
 BOOL cFileSpec::UnlinkFile() const
@@ -572,7 +576,9 @@ BOOL cFileSpec::UnlinkFile() const
 ulong cFileSpec::GetModificationTime() const
 {
     std::error_code error;
+    PS2_ZONE_BEGIN(zm);   // TEMP
     const auto time = fs::last_write_time(NativePath(pName), error);
+    PS2_ZONE_END(zm, "fs:mtime");   // TEMP
     if (error)
         return 0;
     const auto systemTime = std::chrono::time_point_cast<std::chrono::seconds>(

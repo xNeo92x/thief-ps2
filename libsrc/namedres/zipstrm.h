@@ -21,6 +21,9 @@ private:
 	uint32 m_nUncompressedSize;
 	uint32 m_nHeaderOffset;
 	uint16 m_nCompressionMethod;
+	// Offset of the entry's data in the archive, 0 until its local header
+	// has been read once (data never starts at 0).
+	uint32 m_nDataOffset;
 };
 
 class cZipStream : public cCTUnaggregated<IStoreStream, &IID_IStoreStream, kCTU_NoSelfDelete>
@@ -50,4 +53,8 @@ private:
 	 long m_nLastPos;
 	 char* m_pData;
 	 int m_nOpenCount;
+#ifdef DARK_PLATFORM_PS2
+	 long Ps2Unpack(char* pDst);
+	 BOOL Ps2NeedData();
+#endif
 };

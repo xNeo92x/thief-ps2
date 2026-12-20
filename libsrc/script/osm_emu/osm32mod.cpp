@@ -7,6 +7,7 @@
 #ifdef DARK_PLATFORM_PS2
 #include <config.h>
 #include <stdio.h>
+#include <ps2zone.h>
 #endif
 #include <bintrait.h>
 #include <linkman.h>
@@ -34,6 +35,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <cstdint>
 #include <vector>
@@ -588,14 +590,32 @@ bool ReadGuestString(osm32::cMemory *memory, uint32_t address,
                      std::string *value, std::string *error)
 {
    value->clear();
-   for (unsigned i = 0; i < 0x00100000; ++i)
+   // Whole pages at a time: services read several strings per call, and a
+   // byte-wise copy cost tens of cycles per character.
+   for (uint32_t done = 0; done < 0x00100000;)
    {
-      uint8_t character;
-      if (!memory->Read8(address + i, &character, error))
+      uint32_t length;
+      const uint8_t *bytes = memory->ReadSpan(address + done, &length);
+      if (!bytes)
+      {
+         uint8_t character;   // reports the read fault
+         if (!memory->Read8(address + done, &character, error))
+            return false;
+         if (error)
+            *error = "unreadable guest service string";
          return false;
-      if (!character)
+      }
+      if (length > 0x00100000 - done)
+         length = 0x00100000 - done;
+      const void *end = memchr(bytes, 0, length);
+      if (end)
+      {
+         value->append(reinterpret_cast<const char *>(bytes),
+                       static_cast<const uint8_t *>(end) - bytes);
          return true;
-      value->push_back(static_cast<char>(character));
+      }
+      value->append(reinterpret_cast<const char *>(bytes), length);
+      done += length;
    }
    if (error)
       *error = "unterminated guest service string";
@@ -873,7 +893,7 @@ protected:
 
       GUID guid;
       MAKE_LG_GUID(&guid, serviceId);
-      if (getenv("DARK_OSM32_TRACE"))
+      if (osm32::TraceEnabled())
       {
          fprintf(stderr, "OSM32 service 0x%04x slot %u eip=%08x\n",
                  static_cast<unsigned>(serviceId), slot, state->eip);
@@ -1469,7 +1489,7 @@ private:
              !StringArgument(*state, memory, 3, &property, error) ||
              !Argument(*state, *memory, 4, &fieldAddress, error))
             return false;
-         if (getenv("DARK_OSM32_TRACE"))
+         if (osm32::TraceEnabled())
          {
             uint32_t args[7] = { 0 };
             for (unsigned i = 0; i < 7; ++i)
@@ -1511,7 +1531,7 @@ private:
               !ReadGuestString(memory, fieldAddress, &field, error)) ||
              !Argument(*state, *memory, 4, &fourth, error))
             return false;
-         if (getenv("DARK_OSM32_TRACE") && slot == 8)
+         if (osm32::TraceEnabled() && slot == 8)
          {
             uint32_t args[7] = { 0 };
             uint32_t returnAddress = 0;
@@ -3236,6 +3256,11 @@ private:
                static_cast<eSoundSpecial>(args[3]),
                !hasNetwork ? kSoundNetDefault :
                         static_cast<eSoundNetwork>(args[4]));
+#ifdef DARK_PLATFORM_PS2
+         printf("[osm] Sound.Play%s '%s' from %d -> %d\n",
+                slot == 8 ? "Ambient" : "", text.c_str(),
+                static_cast<int>(args[1]), static_cast<int>(result));   // TEMP
+#endif
          return ReturnBoolean(state, memory, args[0], 4 + count * 4,
                               result, error);
       }
@@ -3275,6 +3300,11 @@ private:
                callback, schema,
                !hasNetwork ? kSoundNetDefault :
                         static_cast<eSoundNetwork>(args[3]));
+#ifdef DARK_PLATFORM_PS2
+         printf("[osm] Sound.PlaySchema%s %d from %d -> %d\n",
+                slot == 12 ? "Ambient" : "", static_cast<int>(args[2]),
+                static_cast<int>(args[1]), static_cast<int>(result));   // TEMP
+#endif
          return ReturnBoolean(state, memory, args[0], 4 + count * 4,
                               result, error);
       }
@@ -3362,6 +3392,10 @@ private:
          if (error) *error = "unsupported Debug service method";
          return false;
       }
+      // The native MPrint prints only with DARK_SCRIPT_DEBUG set; reading
+      // its eight strings cost ~140 us per call.
+      if (slot == 5 && !osm32::ScriptDebugEnabled())
+         return Return(state, memory, 36, S_OK, error);
       std::string values[8];
       for (unsigned i = 0; i < 8; ++i)
          if (!ScriptStringArgument(*state, memory, i + 1, &values[i],
@@ -3399,6 +3433,31 @@ private:
 class cOsm32Module;
 std::vector<cOsm32Module *> g_Modules;
 
+#ifdef DARK_PLATFORM_PS2
+// TEMP: script messages by name since the last "!osm" report.
+struct sMessageCount
+{
+   std::string name;
+   unsigned count;
+};
+std::vector<sMessageCount> g_messageCounts;
+
+void Ps2OsmCountMessage(const char *name)
+{
+   for (size_t i = 0; i < g_messageCounts.size(); ++i)
+      if (g_messageCounts[i].name == name)
+      {
+         ++g_messageCounts[i].count;
+         return;
+      }
+   sMessageCount entry;
+   entry.name = name;
+   entry.count = 1;
+   g_messageCounts.push_back(entry);
+   printf("[osm] first '%s' message\n", name);   // TEMP
+}
+#endif
+
 class cOsm32Script : public cCTUnaggregated<IScript, &IID_IScript,
                                              kCTU_Default>
 {
@@ -3434,7 +3493,7 @@ public:
 
    bool Load(const char *path, const char *moduleName, std::string *error)
    {
-      if (getenv("DARK_OSM32_TRACE"))
+      if (osm32::TraceEnabled())
       {
          fprintf(stderr, "OSM32 load '%s' from '%s' ABI=%s\n",
                  moduleName ? moduleName : "", path ? path : "",
@@ -3461,7 +3520,7 @@ public:
          m_classes[i].descriptor.pfnFactory = 0;
       }
       g_Modules.push_back(this);
-      if (getenv("DARK_OSM32_TRACE"))
+      if (osm32::TraceEnabled())
       {
          fprintf(stderr, "OSM32 loaded '%s' classes=%u\n",
                  m_runtime.Name().c_str(),
@@ -3504,13 +3563,38 @@ public:
       return false;
    }
 
+   unsigned ClassCount() const
+   {
+      return static_cast<unsigned>(m_classes.size());
+   }
+
+   unsigned GuestBytes() const
+   {
+      return static_cast<unsigned>(m_runtime.Memory().CommittedBytes());
+   }
+
+   void DescribeHost(uint32_t key, char *text, size_t size) const
+   {
+      m_environment.Describe(key, text, size);
+   }
+
+   unsigned HeapBlocks() const
+   {
+      return static_cast<unsigned>(m_environment.Heap().BlockCount());
+   }
+
+   unsigned HeapBytes() const
+   {
+      return m_environment.Heap().BytesCarved();
+   }
+
    IScript *Create(size_t index, const char *className, ObjID objectId)
    {
       if (index >= m_runtime.Classes().size())
          return 0;
       uint32_t guest;
       std::string error;
-      if (getenv("DARK_OSM32_TRACE"))
+      if (osm32::TraceEnabled())
       {
          fprintf(stderr, "OSM32 '%s' create '%s' object=%d\n",
                  m_runtime.Name().c_str(), className ? className : "",
@@ -3524,7 +3608,12 @@ public:
                  m_runtime.Name().c_str(), className ? className : "",
                  objectId, error.empty() ? "unknown guest failure" :
                                            error.c_str());
-         if (getenv("DARK_OSM32_TRACE"))
+#ifdef DARK_PLATFORM_PS2
+         printf("[osm] could not create '%s' on object %d: %s\n",
+                className ? className : "", objectId,
+                error.empty() ? "unknown guest failure" : error.c_str());
+#endif
+         if (osm32::TraceEnabled())
          {
             fprintf(stderr,
                     "OSM32 '%s' could not create '%s' on object %d: %s\n",
@@ -3558,13 +3647,36 @@ public:
       guestMessage.name = message->message ? message->message : "";
       guestMessage.time = static_cast<uint32_t>(message->time);
       guestMessage.flags = message->flags;
-      if (getenv("DARK_OSM32_TRACE"))
+      if (osm32::TraceEnabled())
       {
          fprintf(stderr, "OSM32 '%s' begin message '%s' to=%d\n",
                  m_runtime.Name().c_str(), guestMessage.name.c_str(),
                  guestMessage.to);
          fflush(stderr);
       }
+#ifdef DARK_PLATFORM_PS2
+      Ps2OsmCountMessage(guestMessage.name.c_str());
+      {   // TEMP: voice-over chain
+         const char *n = guestMessage.name.c_str();
+         if (!strcmp(n, "VoiceOver") || !strcmp(n, "VODone") ||
+             !strcmp(n, "SchemaDone") || !strcmp(n, "TurnOn") ||
+             !strcmp(n, "TurnOff"))
+         {
+            const sMultiParm &d = message->data;
+            if (!strcmp(n, "SchemaDone"))
+               printf("[osm] msg 'SchemaDone' -> %d ('%s')\n", message->to,
+                      (const char *)static_cast<const sSchemaDoneMsg *>(message)->name);
+            else if (d.type == kMT_String && d.psz)
+               printf("[osm] msg '%s' %d -> %d ('%s')\n", n, message->from,
+                      message->to, d.psz);
+            else if (d.type == kMT_Int || d.type == kMT_Obj)
+               printf("[osm] msg '%s' %d -> %d (%d)\n", n, message->from,
+                      message->to, d.i);
+            else
+               printf("[osm] msg '%s' %d -> %d\n", n, message->from, message->to);
+         }
+      }
+#endif
       MarshalMessageExtension(message, &guestMessage);
       if (!ToGuestValue(message->data, &guestMessage.data[0]) ||
           !ToGuestValue(message->data2, &guestMessage.data[1]) ||
@@ -3591,13 +3703,18 @@ public:
             mprintf("OSM32 '%s' message '%s' failed: %s\n",
                     m_runtime.Name().c_str(), guestMessage.name.c_str(),
                     error.empty() ? "reply conversion failed" : error.c_str());
+#ifdef DARK_PLATFORM_PS2
+            printf("[osm] message '%s' to %d failed: %s\n",
+                   guestMessage.name.c_str(), guestMessage.to,
+                   error.empty() ? "reply conversion failed" : error.c_str());
+#endif
             fprintf(stderr, "OSM32 '%s' message '%s' failed: %s\n",
                     m_runtime.Name().c_str(), guestMessage.name.c_str(),
                     error.empty() ? "reply conversion failed" : error.c_str());
          }
          return E_FAIL;
       }
-      if (getenv("DARK_OSM32_TRACE"))
+      if (osm32::TraceEnabled())
       {
          fprintf(stderr, "OSM32 '%s' end message '%s' result=%08x\n",
                  m_runtime.Name().c_str(), guestMessage.name.c_str(), result);
@@ -3647,7 +3764,11 @@ STDMETHODIMP cOsm32Script::ReceiveMessage(sScrMsg *message,
                                           sMultiParm *reply,
                                           eScrTraceAction debugAction)
 {
-   return m_module->ReceiveMessage(m_guest, message, reply, debugAction);
+   PS2_ZONE_BEGIN(zm);
+   const HRESULT result =
+      m_module->ReceiveMessage(m_guest, message, reply, debugAction);
+   PS2_ZONE_END(zm, "osm:msg");
+   return result;
 }
 
 } // namespace
@@ -3660,27 +3781,94 @@ BOOL LoadOsm32Module(const char *path, const char *moduleName,
       return FALSE;
    *module = 0;
 #ifdef DARK_PLATFORM_PS2
-   // Each module is a ~1.2 MB x86 image loaded whole for the interpreter;
-   // a mission needs three (3.7 MB) and does not fit in the PS2's 32 MB.
-   // Scripts are to be recompiled to native code (P4 in docs/ps2-port.md).
-   // Until then they are off unless "ps2_osm_interpreter" is set.
-   if (!config_is_defined("ps2_osm_interpreter"))
+   // Guest memory is paged and the image is loaded without its debug data,
+   // so a module costs ~0.4 MB instead of its 1.2-1.4 MB file. "ps2_no_osm"
+   // still turns scripts off.
+   if (config_is_defined("ps2_no_osm"))
    {
       if (error)
-         *error = "script modules are disabled on the PS2 (ps2_osm_interpreter)";
+         *error = "script modules are disabled on the PS2 (ps2_no_osm)";
       printf("[osm] skipping %s\n", moduleName ? moduleName : path);
       return FALSE;
    }
+   const unsigned loadStart = Ps2ZoneNow();
 #endif
    cOsm32Module *adapter = new cOsm32Module(scriptManager, guestAbi);
    if (!adapter->Load(path, moduleName, error))
    {
+#ifdef DARK_PLATFORM_PS2
+      printf("[osm] %s failed to load: %s\n", moduleName ? moduleName : path,
+             error && !error->empty() ? error->c_str() : "unknown error");
+#endif
       adapter->Release();
       return FALSE;
    }
+#ifdef DARK_PLATFORM_PS2
+   printf("[osm] loaded %s (%s): %u classes, guest memory %u KB "
+          "(heap %u KB in %u blocks), %u ms\n",
+          moduleName ? moduleName : "", path ? path : "",
+          adapter->ClassCount(), adapter->GuestBytes() >> 10,
+          adapter->HeapBytes() >> 10, adapter->HeapBlocks(),
+          (Ps2ZoneNow() - loadStart) / 294912u);
+#endif
    *module = adapter;
    return TRUE;
 }
+
+#ifdef DARK_PLATFORM_PS2
+// TEMP (command channel "!osm"): guest memory per loaded script module.
+extern "C" void Ps2OsmReport(void)
+{
+   for (size_t i = 0; i < g_Modules.size(); ++i)
+      printf("[osm] %s: guest memory %u KB, heap %u KB in %u blocks\n",
+             g_Modules[i]->GetName(), g_Modules[i]->GuestBytes() >> 10,
+             g_Modules[i]->HeapBytes() >> 10, g_Modules[i]->HeapBlocks());
+   if (g_Modules.empty())
+   {
+      printf("[osm] no script modules loaded\n");
+      return;
+   }
+   // Host calls since the last report, most expensive first.
+   osm32::sHostProfile sorted[osm32::kHostProfileSize];
+   unsigned count = 0;
+   uint64_t total = 0;
+   for (unsigned i = 0; i < osm32::kHostProfileSize; ++i)
+      if (osm32::g_hostProfile[i].calls)
+      {
+         sorted[count++] = osm32::g_hostProfile[i];
+         total += osm32::g_hostProfile[i].cycles;
+      }
+   std::sort(sorted, sorted + count,
+             [](const osm32::sHostProfile &a, const osm32::sHostProfile &b) {
+                return a.self > b.self;
+             });
+   uint64_t self = 0;
+   for (unsigned i = 0; i < count; ++i)
+      self += sorted[i].self;
+   printf("[osm] host calls since last report: %u kinds, %u ms own time "
+          "(without scripts run from inside them)\n", count,
+          static_cast<unsigned>(self / 294912u));
+   for (unsigned i = 0; i < count && i < 25; ++i)
+   {
+      char name[96];
+      g_Modules[0]->DescribeHost(sorted[i].key, name, sizeof(name));
+      printf("[osm]   %-36s %6u calls own %7u us %5u us/call max %6u us, with scripts %7u us\n",
+             name, sorted[i].calls,
+             static_cast<unsigned>(sorted[i].self / 295u),
+             static_cast<unsigned>(sorted[i].self / 295u / sorted[i].calls),
+             sorted[i].maxSelf / 295u,
+             static_cast<unsigned>(sorted[i].cycles / 295u));
+   }
+   memset(osm32::g_hostProfile, 0, sizeof(osm32::g_hostProfile));
+   printf("[osm] messages since last report:");
+   for (size_t i = 0; i < g_messageCounts.size(); ++i)
+      if (g_messageCounts[i].count)
+         printf(" %s=%u", g_messageCounts[i].name.c_str(), g_messageCounts[i].count);
+   printf("\n");
+   for (size_t i = 0; i < g_messageCounts.size(); ++i)
+      g_messageCounts[i].count = 0;
+}
+#endif
 
 IScript *CreateOsm32Script(const sScrClassDesc *descriptor,
                            const char *className, ObjID objectId,
@@ -3694,7 +3882,10 @@ IScript *CreateOsm32Script(const sScrClassDesc *descriptor,
       if (g_Modules[i]->Owns(descriptor, &classIndex))
       {
          if (handled) *handled = TRUE;
-         return g_Modules[i]->Create(classIndex, className, objectId);
+         PS2_ZONE_BEGIN(zc);
+         IScript *script = g_Modules[i]->Create(classIndex, className, objectId);
+         PS2_ZONE_END(zc, "osm:create");
+         return script;
       }
    }
    return 0;

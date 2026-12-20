@@ -513,11 +513,19 @@ void cPropSndInst::ApplySoundInfo()
    // gets to the other players -- that way, they'll be able to set NetSent on it
    // if necessary.
 
+#ifdef DARK_PLATFORM_PS2
+   __asm__ volatile("mfc0 %0, $9" : "=r"(ps2T0));
+#endif
    if (PlayerObjectExists() && (m_InfoTable.Lookup(PlayerObject(), &pSoundInfoList)))
    {
       ResolveActiveSounds(PlayerObject());
       ResolveDeferredSounds(PlayerObject());
    }
+#ifdef DARK_PLATFORM_PS2
+   __asm__ volatile("mfc0 %0, $9" : "=r"(ps2T1));
+   Ps2ZoneAdd("snd:resolveP", ps2T1 - ps2T0);   // TEMP
+   unsigned ps2Ai = 0, ps2AiN = 0;
+#endif
 
    for (int i=0; i<m_InfoList.Size(); i++)
    {
@@ -540,7 +548,17 @@ void cPropSndInst::ApplySoundInfo()
                // AI that is currently hearing the sound.
                //
                if (m_pAIManager)
+               {
+#ifdef DARK_PLATFORM_PS2
+                  unsigned a0, a1;
+                  __asm__ volatile("mfc0 %0, $9" : "=r"(a0));
                   m_pAIManager->NotifySound(pSoundInfo);
+                  __asm__ volatile("mfc0 %0, $9" : "=r"(a1));
+                  ps2Ai += a1 - a0; ++ps2AiN;
+#else
+                  m_pAIManager->NotifySound(pSoundInfo);
+#endif
+               }
 
                #ifndef SHIP
                if (m_SoundFullAISpew && (pSoundInfo->SrcObject != pSoundInfo->Object))
@@ -669,6 +687,11 @@ void cPropSndInst::ApplySoundInfo()
          i--;
       }
    }
+#ifdef DARK_PLATFORM_PS2
+   __asm__ volatile("mfc0 %0, $9" : "=r"(ps2T0));
+   Ps2ZoneAdd("snd:hearloop", ps2T0 - ps2T1 - ps2Ai);   // TEMP: without the AI part
+   if (ps2AiN) Ps2ZoneAddN("snd:ainotify", ps2Ai, ps2AiN);   // TEMP
+#endif
 }
 
 ////////////////////////////////////////

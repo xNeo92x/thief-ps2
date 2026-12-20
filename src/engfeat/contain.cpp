@@ -791,12 +791,20 @@ public:
    {
 #ifdef DARK_PLATFORM_PS2
       ++g_ps2ContainGen;
-      if (!(msg->type & (kListenLinkPostMortem | kListenLinkBirth)))
-         return;   // kListenLinkModify: only the generation above
+      // A link born with its data comes as one Birth|Modify message (the
+      // contain type is always given): only the Birth and PostMortem bits
+      // decide, as for the listener's original interests. Switching on
+      // the whole type dropped every pickup (kContainAdd never sent: the
+      // object kept its world refs and physics and floated along).
+      const ulong type = msg->type & (kListenLinkPostMortem | kListenLinkBirth);
+      if (!type)
+         return;   // kListenLinkModify alone: only the generation above
+#else
+      const ulong type = msg->type;
 #endif
       eContainType ctype = *(eContainType*)pRelContains->GetData(msg->id); 
 
-      switch(msg->type)
+      switch(type)
       {
          case kListenLinkPostMortem:
             SendLinkMsg(kContainRemove,msg->link,ctype); 

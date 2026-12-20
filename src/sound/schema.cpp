@@ -48,6 +48,7 @@
 #ifdef PLAYTEST
 #include <config.h>
 #include <mprintf.h>
+#include <stdio.h>   // TEMP (PS2 trace)
 #endif
 
 #ifndef SHIP
@@ -590,6 +591,10 @@ static void SchemaSampleEndCallOut(int hSound, void *data)
       }
       pSchemaPlay = pSchemaPlay->GetNext();
    }
+#ifdef DARK_PLATFORM_PS2
+   printf("[schema] sample %d of schema %d ended without a record\n",
+          hSound, (int)(intptr_t)data);   // TEMP
+#endif
    Warning(("SchemaSampleEndCallOut: no record of sample %d (schema %s)\n",
             hSound, OBJ_NAME((ObjID)data)));
 }

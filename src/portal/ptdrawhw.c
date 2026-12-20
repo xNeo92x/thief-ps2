@@ -515,6 +515,83 @@ bool portal_is_star_sky_texture(ushort texture_id)
 }
 
 
+#ifdef DARK_PLATFORM_PS2
+// The sky (background hack, portbg.c) the PS2 way. The engine draws the
+// whole background cube for every sky polygon, clipped to that polygon in
+// screen space with soft-float doubles: ~6 faces at ~60 us per sky polygon,
+// ~15 ms per frame where ~40 sky polygons are in view (the training's
+// open rooms, 2026-12-20). Here a sky polygon only writes the far z (as
+// the star sky's z mode does) in black, and after the cell loop
+// ps2_sky_pass draws the cube once, at the same far z, with the z test: it
+// shows exactly where sky polygons left the far z. The world draws back to
+// front and overwrites farther cells, so a sky polygon still hides what lies
+// behind it. !skyz 0 = the engine's way.
+int g_ps2SkyZ = 1;
+static int g_ps2SkyMarked, g_ps2SkyPassOn;
+extern void render_background_hack_clipped(int n, r3s_phandle *vlist);   // portbg.c
+void ps2_world_flush(void);
+
+static void ps2_sky_mark(int n, r3s_phandle *vl)
+{
+   float zw[2 * 64];
+   int i;
+   if (!g_ps2SkyZ || !g_zbuffer || portal_clip_num || n > 64) {
+      draw_background_hack(n, vl);
+      return;
+   }
+   ps2_world_flush();
+   for (i = 0; i < n; ++i) {
+      zw[i] = vl[i]->p.z;
+      zw[i + n] = vl[i]->grp.w;
+      vl[i]->p.z = portal_z_max;
+      vl[i]->grp.w = portal_w_min;
+   }
+   r3_set_polygon_context(R3_PL_POLYGON | R3_PL_UNLIT | R3_PL_SOLID);
+   r3_set_color(0);
+   r3_draw_poly(n, vl);
+   r3_set_polygon_context(R3_PL_POLYGON | R3_PL_TEXTURE | R3_PL_UNLIT);
+   for (i = 0; i < n; ++i) {
+      vl[i]->p.z = zw[i];
+      vl[i]->grp.w = zw[i + n];
+   }
+   g_ps2SkyMarked = 1;
+   PS2_ZONE_COUNT("sky:mark", 1);   // TEMP
+}
+
+// After the cell loop (portal.c): the background cube once, where the sky
+// polygons left the far z. The clip polygon is the whole screen, so the
+// cube's faces take the engine's own clipped path (portbg_clip_sky,
+// post-clip u/v with the half-texel inset) unchanged.
+void ps2_sky_pass(void)
+{
+   r3s_point pts[4];
+   r3s_phandle ph[4];
+   const fix w = fix_make(grd_bm.w + 2, 0), h = fix_make(grd_bm.h + 2, 0), o = fix_make(-2, 0);
+   int z_was, i;
+   if (!g_ps2SkyMarked) return;
+   g_ps2SkyMarked = 0;
+   PS2_ZONE_BEGIN(zs);   // TEMP
+   memset(pts, 0, sizeof pts);
+   for (i = 0; i < 4; ++i) ph[i] = &pts[i];
+   // clockwise on screen, as visible polygons (portbg_clip_sky's inside test)
+   pts[0].grp.sx = o; pts[0].grp.sy = o;
+   pts[1].grp.sx = w; pts[1].grp.sy = o;
+   pts[2].grp.sx = w; pts[2].grp.sy = h;
+   pts[3].grp.sx = o; pts[3].grp.sy = h;
+   z_was = lgd3d_is_zcompare_on();
+   lgd3d_set_zcompare(TRUE);
+   lgd3d_set_zwrite(FALSE);
+   g_ps2SkyPassOn = 1;
+   r3_start_block();   // render_background_hack ends and restarts a block
+   render_background_hack_clipped(4, ph);
+   r3_end_block();
+   g_ps2SkyPassOn = 0;
+   lgd3d_set_zwrite(TRUE);
+   lgd3d_set_zcompare(z_was);
+   PS2_ZONE_END(zs, "sky:pass");   // TEMP
+}
+#endif
+
 void draw_surface_lgd3d(PortalPolygonCore *poly, PortalPolygonRenderInfo *render,
                         PortalLightMap *lt, int voff, void *clip)
 {
@@ -630,10 +707,17 @@ void draw_surface_lgd3d(PortalPolygonCore *poly, PortalPolygonRenderInfo *render
       { END_PROF; return; }
 
    if (!hw.tex) {
+#ifdef DARK_PLATFORM_PS2
+      ps2_sky_mark(n, final);
+#else
       draw_background_hack(n, final);
+#endif
       END_PROF;
       return;  // an invisible portal, or background hack
    }
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2SkyPassOn) zsky = TRUE;   // the cube in ps2_sky_pass: at the far z
+#endif
 
    if (portal_clip_num) { // only true if it's the sky
       n = portbg_clip_sky(n, final, &final);
@@ -1344,11 +1428,16 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
    if (!hw.tex) {
 #ifdef DARK_PLATFORM_PS2
       ps2_world_flush();
-#endif
+      ps2_sky_mark(n, final);
+#else
       draw_background_hack(n, final);
+#endif
       END_PROF;
       return;  // an invisible portal, or background hack
    }
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2SkyPassOn) zsky = TRUE;   // the cube in ps2_sky_pass: at the far z
+#endif
 
    if (portal_clip_num) { // only true if it's the sky
       n = portbg_clip_sky(n, final, &final);
@@ -1718,10 +1807,17 @@ void draw_surface_texture_only(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       { END_PROF; return; }
 
    if (!hw.tex) {
+#ifdef DARK_PLATFORM_PS2
+      ps2_sky_mark(n, final);
+#else
       draw_background_hack(n, final);
+#endif
       END_PROF;
       return;  // an invisible portal, or background hack
    }
+#ifdef DARK_PLATFORM_PS2
+   if (g_ps2SkyPassOn) zsky = TRUE;   // the cube in ps2_sky_pass: at the far z
+#endif
 
    if (portal_clip_num) { // only true if it's the sky
       n = portbg_clip_sky(n, final, &final);

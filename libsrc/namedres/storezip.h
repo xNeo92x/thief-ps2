@@ -108,6 +108,7 @@ public:
 	~cZipStorage();
 
 	IStoreStream* ReadyStreamAt(long nPos);
+	IStoreStream* ReadyStreamAtData(long nHeaderPos, uint32* pDataOffset, long nOffset);
 	ulong LastModified();
 
 private:
