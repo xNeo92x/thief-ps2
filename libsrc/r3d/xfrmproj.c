@@ -68,22 +68,74 @@ void r3_project_block_proj(int n, r3s_point *p_list)
 // VU0 (macro mode) version of the loop below: o2c * v + t with VMULA/VMADD,
 // 1/z through Q, the screen x/y truncated by VFTOI0 like cvt.w.s.  About
 // 30 instructions per point instead of ~340 cycles on the FPU path (cell
-// vertices, models, particles all come through here).  Uses vf1-vf7, ACC
-// and Q; nothing else on the EE uses VU0.  g_ps2Vu0Xform 0 (!vu0 0) selects
+// vertices, models, particles all come through here).  Uses vf1-vf7,
+// vf12-vf15, ACC, Q and the CLIP flags; nothing else on the EE uses VU0.  g_ps2Vu0Xform 0 (!vu0 0) selects
 // the FPU loop for comparison.
 int g_ps2Vu0Xform = 1;
 // Clip codes in the same loop (r3_projectspace_code_points' tests on the
 // values just written, still in the cache) instead of a second pass over
 // the points.  !vu0code 0: the separate pass.
 int g_ps2Vu0Code = 1;
+// Clip codes from the VU0 CLIP instruction (vu0_point_code) instead of
+// four float compares; !vu0clip 0: the compares, 2: both, mismatches
+// counted in x:clipbad.
+int g_ps2Vu0Clip = 1;
 extern float r3d_fast_z;
+
+// The clip codes of a point the VU0 loop just wrote, as
+// r3_projectspace_code_points: fl holds the two CLIP judgements of the
+// point (x against z * x_clip in bits 6-11, y against z * y_clip in bits
+// 0-5; exact while z >= 0); the screen test (z > near_limit) and points
+// behind the camera read the stored values.
+typedef struct {
+   float near_limit, near_plane, xclip, yclip;
+   fix cw, ch;
+   int vu0clip;
+} sVu0Code;
+
+static const uchar g_vu0ClipTab[16] = {
+#define CT(i) ((i & 1 ? R3C_OFF_RIGHT : 0) | (i & 2 ? R3C_OFF_LEFT : 0) | \
+               (i & 4 ? R3C_OFF_BOTTOM : 0) | (i & 8 ? R3C_OFF_TOP : 0))
+   CT(0), CT(1), CT(2), CT(3), CT(4), CT(5), CT(6), CT(7),
+   CT(8), CT(9), CT(10), CT(11), CT(12), CT(13), CT(14), CT(15)
+#undef CT
+};
+
+static inline __attribute__((always_inline)) ulong vu0_point_code(r3s_point *p, float z, uint32_t fl, const sVu0Code *k)
+{
+   ulong c;
+   if (z > k->near_limit) {
+      c = p->grp.sx < 0 ? R3C_OFF_LEFT : (p->grp.sx > k->cw ? R3C_OFF_RIGHT : 0);
+      if (p->grp.sy < 0) c |= R3C_OFF_TOP;
+      else if (p->grp.sy > k->ch) c |= R3C_OFF_BOTTOM;
+   } else if (z >= 0.0f && k->vu0clip) {
+      c = g_vu0ClipTab[((fl >> 6) & 3) | (fl & 0xc)];
+      if (z < k->near_plane) c |= R3C_BEHIND;
+      if (k->vu0clip == 2) {   // TEMP: check against the C tests
+         const float iz = z * k->xclip, jz = z * k->yclip;
+         ulong t = z < k->near_plane ? R3C_BEHIND : 0;
+         if (p->p.x < -iz) t |= R3C_OFF_LEFT;
+         if (p->p.x > iz) t |= R3C_OFF_RIGHT;
+         if (p->p.y < -jz) t |= R3C_OFF_TOP;
+         if (p->p.y > jz) t |= R3C_OFF_BOTTOM;
+         if (t != c) PS2_ZONE_COUNT("x:clipbad", 1);
+         PS2_ZONE_COUNT("x:clipchk", 1);
+      }
+   } else {
+      const float iz = z * k->xclip, jz = z * k->yclip;
+      c = z < k->near_plane ? R3C_BEHIND : 0;
+      if (p->p.x < -iz) c |= R3C_OFF_LEFT;
+      if (p->p.x > iz) c |= R3C_OFF_RIGHT;
+      if (p->p.y < -jz) c |= R3C_OFF_TOP;
+      if (p->p.y > jz) c |= R3C_OFF_BOTTOM;
+   }
+   p->ccodes = c;
+   return c;
+}
 
 static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src, int code)
 {
-   const float near_limit = r3d_fast_z * 256, near_plane = r3d_near_plane;
-   const float xclip = r3d_glob.x_clip, yclip = r3d_glob.y_clip;
-   const fix cw = fix_make(r3d_state.cur_con->cnv->bm.w, 0);
-   const fix ch = fix_make(r3d_state.cur_con->cnv->bm.h, 0);
+   sVu0Code k;
    ulong c_or = 0;
    float m[4][4] __attribute__((aligned(16)));
    const mxs_trans *t = X2TRANS(&cx.o2c);
@@ -92,6 +144,11 @@ static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src, in
    uchar *d = (uchar *)dest;
    const uchar *s = (const uchar *)src;
    int i;
+   k.near_limit = r3d_fast_z * 256; k.near_plane = r3d_near_plane;
+   k.xclip = r3d_glob.x_clip; k.yclip = r3d_glob.y_clip;
+   k.cw = fix_make(r3d_state.cur_con->cnv->bm.w, 0);
+   k.ch = fix_make(r3d_state.cur_con->cnv->bm.h, 0);
+   k.vu0clip = g_ps2Vu0Clip;
    for (i = 0; i < 3; ++i) {
       m[i][0] = t->mat.vec[i].x; m[i][1] = t->mat.vec[i].y; m[i][2] = t->mat.vec[i].z; m[i][3] = 0.0f;
    }
@@ -102,8 +159,13 @@ static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src, in
       "lqc2  $vf6, 0x20(%0)\n"
       "lqc2  $vf7, 0x30(%0)\n"
       : : "r"(m) : "memory");
+   {
+      float cl[8] __attribute__((aligned(16))) = { 0, 0, 0, k.xclip, 0, 0, 0, k.yclip };
+      __asm__ volatile("lqc2 $vf14, 0(%0)\n lqc2 $vf15, 16(%0)\n" : : "r"(cl) : "memory");
+   }
    for (i = 0; i < n; ++i, d += stride, s += 12) {
-      uint64_t t0, t1, t2;
+      uint64_t t0, t1;
+      uint32_t f;
       __asm__ volatile(
          // prefetch: the destination lines (a write miss otherwise
          // stalls) and the source a few points ahead
@@ -122,6 +184,11 @@ static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src, in
          "vmaddaz.xyz $ACC, $vf6, $vf1z\n"
          "vmaddw.xyz  $vf2, $vf7, $vf0w\n"
          "vdiv    $Q, $vf0w, $vf2z\n"
+         // CLIP judgements: x against z * x_clip, y against z * y_clip
+         "vmulz.w $vf12, $vf14, $vf2z\n"
+         "vmulz.w $vf13, $vf15, $vf2z\n"
+         "vclipw.xyz $vf2, $vf12\n"
+         "vclipw.xyz $vf2, $vf13\n"
          "vwaitq\n"
          "vmulq.w  $vf2, $vf0, $Q\n"      // w = 1/z
          "vmulq.xy $vf3, $vf2, $Q\n"      // x/z, y/z
@@ -142,27 +209,13 @@ static void transform_block_proj_vu0(int n, r3s_point *dest, mxs_vector *src, in
          "dsrl32  %0, %0, 0\n"
          "addu    %0, %0, %6\n"
          "usw     %0, 20(%4)\n"
-         : "=&r"(t0), "=&r"(t1), "=&r"(t2)
+         "cfc2    %2, $vi18\n"
+         : "=&r"(t0), "=&r"(t1), "=&r"(f)
          : "r"(s), "r"(d), "r"(xoff), "r"(yoff)
          : "memory");
-      if (code) {   // as r3_projectspace_code_points
+      if (code) {
          r3s_point *p = (r3s_point *)d;
-         const float z = p->p.z;
-         int c;
-         if (z > near_limit) {
-            c = p->grp.sx < 0 ? R3C_OFF_LEFT : (p->grp.sx > cw ? R3C_OFF_RIGHT : 0);
-            if (p->grp.sy < 0) c |= R3C_OFF_TOP;
-            else if (p->grp.sy > ch) c |= R3C_OFF_BOTTOM;
-         } else {
-            const float iz = z * xclip, jz = z * yclip;
-            c = z < near_plane ? R3C_BEHIND : 0;
-            if (p->p.x < -iz) c |= R3C_OFF_LEFT;
-            if (p->p.x > iz) c |= R3C_OFF_RIGHT;
-            if (p->p.y < -jz) c |= R3C_OFF_TOP;
-            if (p->p.y > jz) c |= R3C_OFF_BOTTOM;
-         }
-         p->ccodes = c;
-         c_or |= c;
+         c_or |= vu0_point_code(p, p->p.z, f & 0xfff, &k);
       }
    }
    r3d_ccodes_or |= c_or;

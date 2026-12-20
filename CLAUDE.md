@@ -82,6 +82,23 @@ Last Windows build: it links with 0 errors.
   was cheap).
 - Objects in the start room cost ~3 ms per frame (3 torches and a door at
   ~0.45-0.5 ms each); a visible guard ~2.8 ms.
+- **Clip codes from the VU0 CLIP instruction** (`xfrmproj.c`
+  `vu0_point_code`, `!vu0clip`, default 1): nearly every point has
+  z < `near_limit` (128), so r3's codes took four branching float compares
+  per point. CLIP judges x against |w| = z * x_clip and y against
+  z * y_clip, exactly r3's strict tests while z >= 0 (points behind the
+  camera and the screen test for z > 128 keep the C code). `!vu0clip 2`
+  computes both: 0 mismatches in ~72,000 points per second. Image
+  identical; `x:vu0` ~46 -> ~40 ms/s (~0.1 ms per frame).
+- **Traversal is compute bound, not memory bound** (TEMP experiment,
+  removed): each cell's transform, portal summaries and `examine` run a
+  second time right after the first (warm caches): cellxform 31 -> 28,
+  psum 29 -> 25, examine 15 -> 10 ms/s. A compact per-cell layout would
+  therefore save little. The VU0 transform costs ~150 cycles per point
+  (~73,000 points in ~3,500 calls per second, setup per call included).
+  Two points per loop pass (B's transform and both CLIP judgements during
+  A's division) was slower (~165 cycles): the loop is not bound by the
+  division wait (tried and removed).
 
 ## 2026-12-19, late (start room 54-55 fps; measured on hardware)
 
