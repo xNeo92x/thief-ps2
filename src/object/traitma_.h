@@ -66,6 +66,7 @@ public:
    STDMETHOD_(ObjID,RootMetaProperty)() { return MetaPropArchetype;};
 
 protected:
+   void FlushDonors(ObjID obj); 
    void SendListenMessage(int kind, ObjID obj, ObjID donor);
    static void LGAPI MetaPropListener(sRelationListenMsg* msg, RelationListenerData data); 
 

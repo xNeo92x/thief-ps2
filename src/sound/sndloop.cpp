@@ -277,7 +277,9 @@ static eLoopMessageResult LGAPI _LoopFunc(void* data, eLoopMessage msg, tLoopMes
       {
          int vol = SFX_GetMasterVolume();
          config_set_int("master_volume",vol);
+#ifndef DARK_PLATFORM_PS2   // only its option menu sets the PS2's value (SFXInit)
          config_set_int("sfx_channels",SFX_GetNumChannels());
+#endif
 
          SNDFrameTerm();
          SoundPropsClose();

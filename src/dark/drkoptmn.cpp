@@ -2258,27 +2258,21 @@ protected:
             {  //4, 8, 12
                SFXClose ();
                sfx_use_channels += 4;
+#ifdef DARK_PLATFORM_PS2
+#define AUDIO_CHANNEL_LIMIT SFX_PS2_CHANNELS
+#define AUDIO_CHANNEL_VAR "ps2_sfx_channels"   // see SFXInit
+#else
 #define AUDIO_CHANNEL_LIMIT SFX_MAX_MODE_COUNT
+#define AUDIO_CHANNEL_VAR "sfx_channels"
+#endif
                if (sfx_use_channels > AUDIO_CHANNEL_LIMIT)
                   sfx_use_channels = 4;
-               config_set_int("sfx_channels", sfx_use_channels);
+               config_set_int(AUDIO_CHANNEL_VAR, sfx_use_channels);
 
                // evil hack - modify the caps on the different types of sounds
                //   based on number of channels - patmc
-               extern int gSoundTypeCaps[];
-               for ( i = 0; i < kNumSchemaTypes; i++ ) {
-                  gSoundTypeCaps[i] = 4;
-               }
-               if ( sfx_use_channels > 8 ) {
-                  if ( sfx_use_channels > 12 ) {
-                     for ( i = 0; i < kNumSchemaTypes; i++ ) {
-                        gSoundTypeCaps[i] = 6;
-                     }
-                     gSoundTypeCaps[kSchemaTypeAmbient] = 10;
-                  } else {
-                     gSoundTypeCaps[kSchemaTypeAmbient] = 8;
-                  }
-               }
+               extern void SndSetTypeCaps(int channels);
+               SndSetTypeCaps(sfx_use_channels);
 
                SFXInit ();
                

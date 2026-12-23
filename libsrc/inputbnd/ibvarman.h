@@ -40,7 +40,7 @@ public:
 	const char* LoadBnd(const char* bnd_filename, const char* prefix);
 	char** Tokenize(const char* cmd, int* num_tokens, int expand_alias);
 	
-	void GlueTokens(char* dest, const char* const* tokens, int num_tokens);
+	void GlueTokens(char* dest, size_t size, const char* const* tokens, int num_tokens);
 	void FreeTokens(char** tokens, int num_tokens);
 	void TokensToStr(char* str, unsigned int str_len, const char** tokens, int num_tokens);
 

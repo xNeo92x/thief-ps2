@@ -257,6 +257,9 @@
 #define DARK_LIMIT_RUNTIME_PORTAL_CLIP_REGIONS          4096
 #undef DARK_LIMIT_RUNTIME_VISIBLE_OBJECTS
 #define DARK_LIMIT_RUNTIME_VISIBLE_OBJECTS              1280
+/* Sound slots per mode; at most SFX_PS2_CHANNELS (appsfx.h) are used. */
+#undef DARK_LIMIT_RUNTIME_SOUND_CHANNELS
+#define DARK_LIMIT_RUNTIME_SOUND_CHANNELS               32
 #endif
 
 #endif /* __DARKLIMIT_H */

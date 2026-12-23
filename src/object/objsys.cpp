@@ -48,6 +48,7 @@
 #include <mprintf.h>
 
 #include <allocapi.h>
+#include <ps2zone.h>   // TEMP
 
 // Must be last header
 #include <dbmem.h>
@@ -432,6 +433,7 @@ STDMETHODIMP_(ObjID) cObjectSystem::BeginCreate(ObjID exemplar, eObjConcreteness
 
    BOOL clone = archetype != OBJ_NULL && OBJ_IS_CONCRETE(archetype) && !TraitMan->ObjIsDonor(archetype);
 
+   PS2_ZONE_BEGIN(zc);   // TEMP
    ObjID obj = get_next_obj(concrete);
 
    if (obj == OBJ_NULL)
@@ -458,15 +460,20 @@ STDMETHODIMP_(ObjID) cObjectSystem::BeginCreate(ObjID exemplar, eObjConcreteness
 #endif
 
    TraitMan->AddObject(obj,archetype);
+   PS2_ZONE_LAP(zc, "oc:archetype");   // TEMP
 
 #ifdef NEW_NETWORK_ENABLED
    ObjNet->FinishBeginCreate(obj);
 #endif
 
    notify_obj(obj,kObjNotifyBeginCreate);
+   PS2_ZONE_LAP(zc, "oc:begin");   // TEMP
 
    if (clone)
+   {
       CloneObject(obj,exemplar);
+      PS2_ZONE_END(zc, "oc:clone");   // TEMP
+   }
 
    StopTimer();
 
@@ -487,7 +494,9 @@ STDMETHODIMP cObjectSystem::EndCreate(ObjID obj)
 
    if (obj != OBJ_NULL)
    {
+      PS2_ZONE_BEGIN(zc);   // TEMP
       notify_obj(obj,kObjNotifyCreate);
+      PS2_ZONE_END(zc, "oc:end");   // TEMP
       ConfigSpew("objsys",("Done creating %d\n",obj));
       retval = S_OK;
       gObjCount++;
@@ -575,7 +584,9 @@ void cObjectSystem::remove_obj(ObjID id)
 
    BaseActiveElem(id) &= ~BaseActiveMask(id);
 
+   PS2_ZONE_BEGIN(zd);   // TEMP
    notify_obj(id,kObjNotifyDelete);
+   PS2_ZONE_END(zd, "oc:delete");   // TEMP
    if (OBJ_IS_CONCRETE(id))
    {
       gObjCount--;
@@ -584,11 +595,13 @@ void cObjectSystem::remove_obj(ObjID id)
       // I guess we grovel through the list...
       // @OPTIMIZE: Perhaps a binary tree or hashtable is in order.
       //            this would help scalability as well as speed.
-      cObjList::cIter iter;
-      for (iter = mActiveObjs.Iter(); !iter.Done(); iter.Next())
-         if (iter.Value() == id)
+      //
+      // From the back: what comes and goes during play was added last.  
+      cObjList::cNode* node; 
+      for (node = mActiveObjs.GetLast(); node != NULL; node = node->GetPrevious())
+         if (node->Value() == id)
          {
-            mActiveObjs.Delete(iter.Node());
+            mActiveObjs.Delete(*node);
 
             break;
          }
@@ -1111,23 +1124,33 @@ void cObjectSystem::notify_obj(ObjID obj, ulong msg)
 
    if (forward)
    {
+      PS2_ZONE_BEGIN(zn);   // TEMP
       PropMan->Notify(msg,(ObjNotifyData)(intptr_t)obj);
+      PS2_ZONE_LAP(zn, "on:props");
       LinkMan->Notify(msg,(ObjNotifyData)(intptr_t)obj);
       TraitMan->Notify(msg,(ObjNotifyData)(intptr_t)obj);
+      PS2_ZONE_END(zn, "on:links");
    }
 
    for (int i = 0; i < mListeners.Size(); i++)
    {
       sObjListenerDesc& listen = mListeners[i];
       if (listen.func)
+      {
+         PS2_ZONE_BEGIN(zl);   // TEMP
          listen.func(obj,msg,listen.data);
+         PS2_ZONE_SLOW(zl, 0, listen.func);   // TEMP
+      }
    }
 
    if (!forward)
    {
+      PS2_ZONE_BEGIN(zn);   // TEMP
       PropMan->Notify(msg,(ObjNotifyData)(intptr_t)obj);
+      PS2_ZONE_LAP(zn, "od:props");
       LinkMan->Notify(msg,(ObjNotifyData)(intptr_t)obj);
       TraitMan->Notify(msg,(ObjNotifyData)(intptr_t)obj);
+      PS2_ZONE_END(zn, "od:links");
    }
 }
 

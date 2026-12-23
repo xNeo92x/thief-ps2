@@ -86,6 +86,13 @@ void* cStringResource::LoadData(ulong* pSize, ulong* pTimestamp, IResMemOverride
 	auto* pTable = reinterpret_cast<sStringTable*>(pResMem->ResMalloc(sizeof(sStringTable)));
 	LGALLOC_POP_CREDIT();
 
+	if (!pTable)
+	{
+		pStream->Close();
+		pStream->Release();
+		return nullptr;
+	}
+
 	pTable->LookupTable = new cStringResIndexHash{};
 
 	auto finished = false;
@@ -175,23 +182,32 @@ void* cStringResource::LoadData(ulong* pSize, ulong* pTimestamp, IResMemOverride
 		pBlock.Append('\0');
 
 		auto* pEntry = new cStringResEntry{ name, stringStart };
-		pTable->LookupTable->Insert(pEntry);
+		if (pTable->LookupTable->Insert(pEntry) != pEntry)
+			delete pEntry;   // a second string of the same name: the first one counts
 	}
 
 	auto finalSize = pBlock.GetSize();
 
 
 	LGALLOC_PUSH_CREDIT();
-	pTable->pStringData = static_cast<char*>(pResMem->ResMalloc(finalSize));
+	pTable->pStringData = static_cast<char*>(pResMem->ResMalloc(finalSize > 0 ? finalSize : 1));
 	LGALLOC_POP_CREDIT();
-
-	memcpy(pTable->pStringData, pBlock.GetBlock(), finalSize);
 
 	if (pTimestamp)
 		*pTimestamp = pStream->LastModified();
 
 	pStream->Close();
 	pStream->Release();
+
+	if (!pTable->pStringData)
+	{
+		pTable->LookupTable->DestroyAll();
+		delete pTable->LookupTable;
+		pResMem->ResFree(pTable);
+		return nullptr;
+	}
+
+	memcpy(pTable->pStringData, pBlock.GetBlock(), finalSize);
 
 	if (pSize)
 		*pSize = finalSize;
@@ -209,7 +225,14 @@ BOOL cStringResource::FreeData(void* pUntypedData, ulong nSize, IResMemOverride*
 	auto* pData = reinterpret_cast<sStringTable*>(pUntypedData);
 
 	pResMem->ResFree(pData->pStringData);
-	// if (pData->LookupTable) TODO ???
+
+	// The table only holds pointers: the entries (with their names) are
+	// ours. They used to stay behind each time a string file was dropped.
+	if (pData->LookupTable)
+	{
+		pData->LookupTable->DestroyAll();
+		delete pData->LookupTable;
+	}
 
 	pResMem->ResFree(pData);
 

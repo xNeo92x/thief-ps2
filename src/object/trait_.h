@@ -121,8 +121,6 @@ class cCachedTrait : public cInheritedTrait
 
    IDonorCache* pCache;
 
-   BOOL get_cached_donor(ObjID obj, ObjID* donor);
-
 public:
    cCachedTrait(const sTraitDesc& desc, const sTraitPredicate& pred);
    virtual ~cCachedTrait();

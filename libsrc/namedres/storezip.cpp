@@ -303,6 +303,7 @@ IStoreStream* cZipSubstorage::OpenStream(const char* pName, uint)
 	if (pStream->Open())
 		return pStream;
 
+	pStream->Release();
 	return nullptr;
 }
 

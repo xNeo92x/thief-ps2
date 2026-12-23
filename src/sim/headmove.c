@@ -189,10 +189,19 @@ int headmoveComputeKeyboardTurn(int ms)
    return (int)(turn / scale);
 }
 
+#ifdef DARK_PLATFORM_PS2
+// from dark/ps2aim.cpp: with the bow up it turns the view itself
+extern BOOL Ps2AimLook(int ms, float turn, float look, float *yaw, float *pitch);
+#endif
+
 // simple "look around w/the mouse" code
 bool headmoveLookAround(Camera *cam, int ms)
 {
    bool ret = FALSE;
+#ifdef DARK_PLATFORM_PS2
+   float aim_yaw, aim_pitch;
+   static float rest_yaw, rest_pitch;   // less than one angle unit, kept
+#endif
    mxs_angvec ang;
    short centerx, centery;
 
@@ -217,6 +226,27 @@ bool headmoveLookAround(Camera *cam, int ms)
    // Unlike mouse motion, a stick is a sustained angular velocity. Apply it
    // using real frame time so maximum deflection has a predictable turn time
    // at every resolution and frame rate.
+#ifdef DARK_PLATFORM_PS2
+   if (cam == PlayerCamera() && CameraGetMode(cam) != REMOTE_CAM &&
+       Ps2AimLook(ms, gamepad_turn_rate, gamepad_look_rate, &aim_yaw, &aim_pitch))
+   {
+      const float yaw = aim_yaw * 65536.0f + rest_yaw;
+      const float up = aim_pitch * 65536.0f + rest_pitch;
+      int pitch = (short)ang.ty - (int)up;
+
+      rest_yaw = yaw - (float)(int)yaw;
+      rest_pitch = up - (float)(int)up;
+      if (pitch > 0x3c00)
+         pitch = 0x3c00;
+      else if (pitch < -0x3c00)
+         pitch = -0x3c00;
+      ang.tz = (mxs_ang)(ang.tz + (int)yaw);
+      ang.ty = (mxs_ang)pitch;
+      if (gamepad_turn_rate != 0.0f || gamepad_look_rate != 0.0f)
+         ret = TRUE;
+   }
+   else
+#endif
    if (gamepad_turn_rate != 0.0f || gamepad_look_rate != 0.0f)
    {
       const float angle_per_turn = 65536.0f;

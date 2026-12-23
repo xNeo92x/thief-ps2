@@ -66,8 +66,46 @@ static struct sMemBuffer
 } MemBuf; 
 
 
+#ifdef DARK_PLATFORM_PS2
+// The world lives in chunks of 64 KB, taken as they are needed.  One block
+// for all of it (1.5 MB in the training mission, and 0.9 MB of lightmaps
+// that did not fit into it) found no place when the mission was started a
+// second time: 9 MB of the heap were free, but in pieces.
+#define WR_CHUNK_SIZE  (64u << 10)
+#define WR_CHUNK_MAX   256             // 16 MB
+static struct
+{
+   uchar* chunk[WR_CHUNK_MAX];
+   int    n;
+   uchar* next;       // rest of the newest chunk
+   ulong  left;
+   ulong  used;       // bytes handed out
+   BOOL   active;     // between AllocMemBuf and ClearMemBuf
+} WrChunks;
+
+static void ClearWrChunks()
+{
+   while (WrChunks.n > 0)
+      delete [] WrChunks.chunk[--WrChunks.n];
+   WrChunks.next = NULL;
+   WrChunks.left = WrChunks.used = 0;
+   WrChunks.active = FALSE;
+}
+
+static BOOL InWrChunks(const void* ptr)
+{
+   for (int i = WrChunks.n; --i >= 0; )
+      if ((ulong)((const uchar*)ptr - WrChunks.chunk[i]) < WR_CHUNK_SIZE)
+         return TRUE;
+   return FALSE;
+}
+#endif
+
 static void ClearMemBuf()
 {
+#ifdef DARK_PLATFORM_PS2
+   ClearWrChunks();
+#endif
    delete [] MemBuf.buf; 
    MemBuf.buf = NULL; 
    MemBuf.size = 0; 
@@ -87,11 +125,14 @@ static void AllocMemBuf(ulong n)
    n += n / 2;
 #endif
 #ifdef DARK_PLATFORM_PS2
-   // Headroom for the alignment padding wrAlloc adds.
-   n += n / 8;
-#endif
+   ClearWrChunks();
+   WrChunks.active = TRUE;
+   MemBuf.buf = NULL;
+   MemBuf.size = 0;
+#else
    MemBuf.buf = new uchar[n]; 
    MemBuf.size = n; 
+#endif
 #endif
    MemBuf.next = MemBuf.buf; 
    MemBuf.overflow = 0;
@@ -106,7 +147,24 @@ static void* wrAlloc(ulong size)
    // The arena hands out blocks back to back. Byte lists (vertex_list) left
    // the next PortalCell/polygon arrays at odd addresses, which x86
    // tolerates and the EE faults on (address store exception).
-   size = (size + 7) & ~(ulong)7;
+   size = size ? (size + 7) & ~(ulong)7 : 8;
+   if (WrChunks.active && size <= WR_CHUNK_SIZE / 4)
+   {
+      if (size > WrChunks.left && WrChunks.n < WR_CHUNK_MAX)
+      {
+         WrChunks.next = new uchar[WR_CHUNK_SIZE];
+         WrChunks.left = WR_CHUNK_SIZE;
+         WrChunks.chunk[WrChunks.n++] = WrChunks.next;
+      }
+      if (size <= WrChunks.left)
+      {
+         void* p = WrChunks.next;
+         WrChunks.next += size;
+         WrChunks.left -= size;
+         WrChunks.used += size;
+         return p;
+      }
+   }
 #endif
    if (MemBuf.next == NULL || MemBuf.buf == NULL)
       return DoMalloc(size);
@@ -132,6 +190,10 @@ extern "C" void ps2wr_world_freed(void);
 #endif
 static void wrFree(void* ptr)
 {
+#ifdef DARK_PLATFORM_PS2
+   if (InWrChunks(ptr))
+      return;
+#endif
    if (ptr < MemBuf.buf || ptr >= MemBuf.buf + MemBuf.size)
       DoFree(ptr); 
 }
@@ -1578,6 +1640,10 @@ static void db_message(DispatchData* msg)
                gReadScalarWorldRep = FALSE;
                gReadExtendedWorldRep = FALSE;
 
+#ifdef DARK_PLATFORM_PS2
+               printf("[wr] %d cells, %lu KB in %d chunks\n", wr_num_cells,   // TEMP
+                      WrChunks.used >> 10, WrChunks.n);
+#endif
                ConfigSpew("wr_load_spew",("Wr is %d bytes, %d bytes unused\n",MemBuf.next- MemBuf.buf,MemBuf.size - (MemBuf.next - MemBuf.buf))); 
             }
             else 

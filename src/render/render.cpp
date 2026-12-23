@@ -61,7 +61,15 @@ EXTERN BOOL g_lgd3d; //zb
 //zb static double znear=0.25;
 static double znear = 1.0;
 
+#ifdef DARK_PLATFORM_PS2
+// Everything beyond zfar gets the depth of the sky, and the sky is drawn
+// after the world with the z test (ptdrawhw.c ps2_sky_pass): at 256 it would
+// cover buildings farther away than that. The depth is linear with 24 bits,
+// so 2048 still resolves 0.0001 units.
+static double zfar=2048.0;
+#else
 static double zfar=256.0;
+#endif
 
 EXTERN void lgd3d_set_znearfar(double z_near, double z_far);
 

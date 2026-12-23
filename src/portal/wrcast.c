@@ -248,6 +248,16 @@ bool debug_raycast;
 # define Complain(x) mprintf(x);
 #endif
 
+/* The EE's FPU has no double precision: each comparison and division of the
+ * two ray tests below went through software (~30 us per cell, ~0.1 ms per
+ * ray). Planes, points and all sums that reach these variables are single
+ * precision anyway, so the PS2 also compares and divides in it. */
+#ifdef DARK_PLATFORM_PS2
+typedef float raycast_real;
+#else
+typedef double raycast_real;
+#endif
+
 #define RAYCAST_EPSILON 0.001
 #define EXTENDED_TIME_RAYCAST_EPSILON (RAYCAST_EPSILON / 3.0)
 #define HULL_TEST_EPSILON 0.00025
@@ -667,7 +677,7 @@ bool PortalRaycast(Location *start_loc, Location *end_loc,
    // ray and associated error terms
    mxs_vector *plane_norm, start_point, end_point;
    mxs_vector ray_vector, early_point;
-   double time_epsilon, space_epsilon, ray_length, end_time;
+   raycast_real time_epsilon, space_epsilon, ray_length, end_time;
 
    // used in deciding what surface we've reached in a cell
    int num_nonportals_in_cell;
@@ -749,7 +759,7 @@ if (use_old_raycast)
    // We advance through the cells until the next plane ahead is at
    // least as far along the ray as our endpoint.
    while (1) {
-      double start_dist, end_dist, time;
+      raycast_real start_dist, end_dist, time;
       int plane_index, vertex_offset;
       int cur_plane_index;
       PortalCell *cell = wr_cell[cur_cell];
@@ -903,7 +913,7 @@ bool PortalRaycastRefs(Location *start_loc, Location *end_loc,
    // ray and associated error terms
    mxs_vector *plane_norm, start_point, end_point;
    mxs_vector ray_vector, early_point;
-   double time_epsilon, space_epsilon, ray_length, end_time;
+   raycast_real time_epsilon, space_epsilon, ray_length, end_time;
 
    // used in deciding what surface we've reached in a cell
    int num_nonportals_in_cell;
@@ -970,7 +980,7 @@ bool PortalRaycastRefs(Location *start_loc, Location *end_loc,
    // We advance through the cells until the next plane ahead is at
    // least as far along the ray as our endpoint.
    while (1) {
-      double start_dist, end_dist, time;
+      raycast_real start_dist, end_dist, time;
       int plane_index, vertex_offset;
       int cur_plane_index;
       PortalCell *cell = wr_cell[cur_cell];

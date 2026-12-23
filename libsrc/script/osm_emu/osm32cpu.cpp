@@ -80,6 +80,7 @@ sCpuState::sCpuState()
    x87Control(0x037f)
 {
    memset(reg, 0, sizeof(reg));
+   memset(scratch, 0, sizeof(scratch));
    memset(x87, 0, sizeof(x87));
 }
 
@@ -91,7 +92,7 @@ sCpuState::sCpuState()
 namespace
 {
 // What a page reads as before it is first written.
-const uint8_t g_zeroPage[4096] = {};
+alignas(16) const uint8_t g_zeroPage[4096] = {};
 
 bool AllZero(const uint8_t *bytes, size_t size)
 {
@@ -105,9 +106,11 @@ bool AllZero(const uint8_t *bytes, size_t size)
 cMemory::cMemory()
  : m_committed(0),
    m_fetchPage(~0u),
-   m_fetchBase(0)
+   m_fetchBase(0),
+   m_codeId(0)
 {
    memset(m_tables, 0, sizeof(m_tables));
+   ForgetPages();
 }
 
 cMemory::~cMemory()
@@ -118,13 +121,16 @@ cMemory::~cMemory()
 cMemory::cMemory(cMemory &&other)
  : m_committed(other.m_committed),
    m_fetchPage(~0u),
-   m_fetchBase(0)
+   m_fetchBase(0),
+   m_codeId(0)
 {
    memcpy(m_tables, other.m_tables, sizeof(m_tables));
    memset(other.m_tables, 0, sizeof(other.m_tables));
    other.m_committed = 0;
    other.m_fetchPage = ~0u;
    other.m_fetchBase = 0;
+   other.ForgetPages();
+   ForgetPages();
 }
 
 cMemory &cMemory::operator=(cMemory &&other)
@@ -138,12 +144,23 @@ cMemory &cMemory::operator=(cMemory &&other)
       other.m_committed = 0;
       other.m_fetchPage = ~0u;
       other.m_fetchBase = 0;
+      other.ForgetPages();
    }
    return *this;
 }
 
+void cMemory::ForgetPages()
+{
+   for (unsigned i = 0; i < 2 * kLookSize; ++i)
+      m_look[i].tag = kNoTag;
+   if (m_codeId)
+      FreeCodeId(m_codeId);
+   m_codeId = 0;
+}
+
 void cMemory::Reset()
 {
+   ForgetPages();
    for (unsigned t = 0; t < kDirectorySize; ++t)
    {
       sTable *table = m_tables[t];
@@ -215,6 +232,11 @@ const uint8_t *cMemory::ReadSpan(uint32_t address, uint32_t *length) const
    return bytes;
 }
 
+const uint8_t *cMemory::CodePage(uint32_t address) const
+{
+   return ReadPointer(address, kMemExecute);
+}
+
 uint8_t *cMemory::WritePointer(uint32_t address, unsigned access,
                                std::string *error)
 {
@@ -228,6 +250,8 @@ uint8_t *cMemory::WritePointer(uint32_t address, unsigned access,
                   address);
       return 0;
    }
+   if (flags & kDecoded)
+      DropDecodedBlocks();
    uint8_t *page = table->page[index];
    if (!page)
    {
@@ -239,8 +263,66 @@ uint8_t *cMemory::WritePointer(uint32_t address, unsigned access,
       }
       table->page[index] = page;
       m_committed += kPageSize;
+      // reads of it went to the page of zeros
+      m_look[(address >> kPageBits) & (kLookSize - 1)].tag = kNoTag;
    }
    return page + (address & (kPageSize - 1));
+}
+
+bool cMemory::ReadMiss(uint32_t address, unsigned size, uint32_t *value)
+{
+   const uint8_t *p = ReadPointer(address, kMemRead);
+   if (!p)
+      return false;
+   sLook &look = m_look[(address >> kPageBits) & (kLookSize - 1)];
+   look.tag = address & ~(kPageSize - 1u);
+   look.add = reinterpret_cast<uintptr_t>(p) - address;
+
+   if (size == 4)
+      return Read32(address, value, 0);
+   if (size == 2)
+   {
+      uint16_t half;
+      if (!Read16(address, &half, 0))
+         return false;
+      *value = half;
+      return true;
+   }
+   *value = *p;
+   return true;
+}
+
+bool cMemory::WriteMiss(uint32_t address, unsigned size, uint32_t value)
+{
+   // both ends: the access may cross into another page
+   for (uint32_t at = address;; at = address + size - 1)
+   {
+      const sTable *table = m_tables[at >> (kPageBits + kTableBits)];
+      const unsigned flags =
+         table ? table->access[(at >> kPageBits) & (kTableSize - 1)] : 0;
+      if (!(flags & kMapped) || !(flags & kMemWrite) || (flags & kDecoded))
+         return false;
+      if (at != address || size == 1)
+         break;
+   }
+   if (size == 4 ? !Write32(address, value, 0)
+                 : size == 2 ? !Write16(address, static_cast<uint16_t>(value), 0)
+                             : !Write8(address, static_cast<uint8_t>(value), 0))
+      return false;
+   const uint8_t *p = ReadPointer(address, kMemWrite);
+   sLook &look = m_look[kLookSize + ((address >> kPageBits) & (kLookSize - 1))];
+   look.tag = address & ~(kPageSize - 1u);
+   look.add = reinterpret_cast<uintptr_t>(p) - address;
+   return true;
+}
+
+void cMemory::MarkDecoded(uint32_t address)
+{
+   sTable *table = m_tables[address >> (kPageBits + kTableBits)];
+   const unsigned index = (address >> kPageBits) & (kTableSize - 1);
+   if (table && (table->access[index] & kMapped))
+      table->access[index] |= kDecoded;
+   m_look[kLookSize + ((address >> kPageBits) & (kLookSize - 1))].tag = kNoTag;
 }
 
 bool cMemory::ReadSlow(uint32_t address, uint8_t *bytes, unsigned size,
@@ -3055,8 +3137,43 @@ bool cCpu::Step(std::string *error)
                      opcode);
 }
 
+// Where a fault happened, for the log.
+void cCpu::AddFaultContext(uint32_t instructionAddress, std::string *error) const
+{
+   if (!error || error->find("guest eip") != std::string::npos)
+      return;
+   char context[192];
+   uint32_t frame = m_state.reg[kEbp];
+   uint32_t callers[4] = { 0, 0, 0, 0 };
+   unsigned callerCount = 0;
+   while (frame && callerCount < 4)
+   {
+      uint32_t next, caller;
+      if (!m_memory.Read32(frame, &next, 0) ||
+          !m_memory.Read32(frame + 4, &caller, 0))
+         break;
+      callers[callerCount++] = caller;
+      if (next <= frame) break;
+      frame = next;
+   }
+   snprintf(context, sizeof(context),
+            " at guest eip 0x%08x (eax=%08x ecx=%08x "
+            "ebp=%08x callers=%08x,%08x,%08x,%08x)",
+            instructionAddress, m_state.reg[kEax],
+            m_state.reg[kEcx], m_state.reg[kEbp], callers[0],
+            callers[1], callers[2], callers[3]);
+   *error += context;
+}
+
 cCpu::eRunResult cCpu::Run(uint32_t stopAddress, uint64_t instructionLimit,
                            std::string *error)
+{
+   return g_osmFast ? RunFast(stopAddress, instructionLimit, error)
+                    : RunPlain(stopAddress, instructionLimit, error);
+}
+
+cCpu::eRunResult cCpu::RunPlain(uint32_t stopAddress, uint64_t instructionLimit,
+                                std::string *error)
 {
    for (uint64_t count = 0; count < instructionLimit; ++count)
    {
@@ -3069,30 +3186,7 @@ cCpu::eRunResult cCpu::Run(uint32_t stopAddress, uint64_t instructionLimit,
       const uint32_t instructionAddress = m_state.eip;
       if (!Step(error))
       {
-         if (error && error->find("guest eip") == std::string::npos)
-         {
-            char context[192];
-            uint32_t frame = m_state.reg[kEbp];
-            uint32_t callers[4] = { 0, 0, 0, 0 };
-            unsigned callerCount = 0;
-            while (frame && callerCount < 4)
-            {
-               uint32_t next, caller;
-               if (!m_memory.Read32(frame, &next, 0) ||
-                   !m_memory.Read32(frame + 4, &caller, 0))
-                  break;
-               callers[callerCount++] = caller;
-               if (next <= frame) break;
-               frame = next;
-            }
-            snprintf(context, sizeof(context),
-                     " at guest eip 0x%08x (eax=%08x ecx=%08x "
-                     "ebp=%08x callers=%08x,%08x,%08x,%08x)",
-                     instructionAddress, m_state.reg[kEax],
-                     m_state.reg[kEcx], m_state.reg[kEbp], callers[0],
-                     callers[1], callers[2], callers[3]);
-            *error += context;
-         }
+         AddFaultContext(instructionAddress, error);
          return kRunFault;
       }
    }

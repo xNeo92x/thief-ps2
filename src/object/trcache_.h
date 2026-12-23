@@ -12,59 +12,30 @@
 #include <aggmemb.h>
 #include <trcache.h>
 
-#include <hashset.h>
-#include <hashpp.h>
-#include <dlist.h>
-#include <linktype.h>
 #include <dynarray.h>
 
 
 ////////////////////////////////////////////////////////////
 // DONOR CACHE IMPLEMENTATION
 //
+// A table of eight-byte entries in sets of eight, one set to a 64-byte cache 
+// line.  The entry used last is the first of its set; a full set loses its 
+// last one. 
+//
+// The traits of an object lie in consecutive sets, so flushing an object
+// looks at one set per trait and not at the whole table. 
+//
 
 //------------------------------------------------------------
 // Internal types
 //
 
-//
-// Cache key type
-//
-
-struct sCacheKey 
+struct alignas(8) sDonorEntry
 {
-   ObjID obj;
-   TraitID trait;
-
-   sCacheKey(ObjID o, TraitID t) :obj(o),trait(t) {}; 
-   BOOL operator == (const struct sCacheKey& other) const
-   {
-      return memcmp(this,&other,sizeof(*this)) == 0; 
-   }
-
+   uint  key;       // the object above, the trait below; 0 is a free entry
+   short donor; 
+   short through; 
 };
-
-
-//
-// Least-recently-used (LRU) list
-//
-
-class cDonorCacheEntry;
-typedef cDList<cDonorCacheEntry, 1> cDonorLRU;
-typedef cDListNode<cDonorCacheEntry, 1> cDonorLRUNode; 
-
-//
-// List of traits by object
-//
-
-typedef cDList<cDonorCacheEntry, 2> cObjEntryList; 
-typedef cDListNode<cDonorCacheEntry, 2> cObjEntryListNode; 
-
-//
-// Hash of above lists
-// 
-typedef cScalarHashFunctions<ObjID> cObjIDFuncs; 
-typedef cHashTable<ObjID,cObjEntryList*,cObjIDFuncs> cEntriesByObj; 
 
 //
 // Trait descriptions and cache accumulations
@@ -73,87 +44,6 @@ typedef cHashTable<ObjID,cObjEntryList*,cObjIDFuncs> cEntriesByObj;
 typedef cDynArray<sDonorCacheStats> DonorStats;
 // Dynamic array of sTraitDescs structures type definition.
 typedef cDynArray<const sTraitDesc*> TraitDescriptions;
-
-//
-// Cache entry
-//
-
-class cDonorCacheEntry : public cDonorLRUNode, public cObjEntryListNode
-{
-public:
-   sCacheKey key;
-   ObjID donor;
-   ObjID through;
-
-   cDonorCacheEntry(ObjID o, TraitID t, ObjID d, ObjID thru)
-      : key(o,t),
-        donor(d),   
-        through(thru)
-   {};
-};
-
-//
-// Hash functions
-//
-struct cCacheKeyHashFns
-{
-   static unsigned Hash(const sCacheKey* p)
-   {
-      return (p->trait << 16) + p->obj; 
-   }
-
-   static BOOL IsEqual(const sCacheKey* p1, const sCacheKey* p2)
-   {
-      return *p1 == *p2;
-   }
-};
-
-//
-// Cache entry hash set
-//
-
-//#define USE_HASHPP
-#ifdef USE_HASHPP
-typedef cHashTable<sCacheKey*,cDonorCacheEntry*,cCacheKeyHashFns> cDonorTableBase;
-#else
-typedef cHashSet<cDonorCacheEntry*,sCacheKey*,cCacheKeyHashFns> cDonorTableBase; 
-#endif 
-
-class cDonorTable : public cDonorTableBase
-{
-public:
-
-#ifdef USE_HASHPP 
-   void Insert(cDonorCacheEntry* e)
-   {
-      cDonorTableBase::Insert(&e->key,e); 
-   }
-
-   void Remove(cDonorCacheEntry* e)
-   {
-      Delete(&e->key); 
-   }
-
-#else
-
-   void Clear(int size)
-   {
-      SetEmpty(); 
-      Resize(size); 
-   }
-
-   tHashSetKey GetKey(tHashSetNode p) const
-   {
-      return (tHashSetKey)&((cDonorCacheEntry*)p)->key;
-   }
-
-
-#endif 
-
-};
-
-#undef USE_HASHPP
-
 
 //------------------------------------------------------------
 // IMPLEMENTATION CLASS
@@ -196,24 +86,49 @@ protected:
    //
    // Internals
    //
-   
-   void Add(cDonorCacheEntry* e);
-   void Drop(cDonorCacheEntry* e); // drop an entry
-   void Touch(cDonorCacheEntry* e);
+
+   enum { kWays = 8 };                  // entries in a set
+
+   static uint Key(ObjID obj, TraitID trait) 
+   { 
+      return (uint)(ushort)obj << 16 | (ushort)trait; 
+   }
+
+   uint NumSets() const { return Table ? SetMask + 1 : 0; }
+
+   sDonorEntry* Set(uint num) { return Table + (num & SetMask) * kWays; }
+   sDonorEntry* Set(ObjID obj, TraitID trait) 
+   { 
+      return Set((uint)obj * 97 + (uint)trait); 
+   }
+
+   BOOL Usable(ObjID obj) const;
+   void Resize(ulong entries); 
+   void Drop(sDonorEntry* set, int i); 
+   void DropAll(); 
+
+   //
+   // Objects that may have entries, so that flushing any other costs nothing.  
+   // Those outside the range always may.  
+   //
+   enum { kMinFlag = -8192, kMaxFlag = 8192 }; 
+
+   static BOOL HasFlag(ObjID obj) { return obj >= kMinFlag && obj < kMaxFlag; }
+   uint& FlagWord(ObjID obj) { return Flags[(obj - kMinFlag) / 32]; }
+   static uint FlagBit(ObjID obj) { return 1u << ((obj - kMinFlag) % 32); }
 
 private:
-   cDonorLRU LRU;
-   cDonorTable Table;
-   cEntriesByObj ByObj; 
+   sDonorEntry* Table;                  // aligned to a cache line
+   char* Memory;                        // the block it is in
+   uint SetMask;                        // the number of sets is a power of two
 
-   sDonorCacheStats Stats;
+   uint Flags[(kMaxFlag - kMinFlag) / 32]; 
+
    sDonorCacheParams Params;
-   TraitID NextID;
    // Donor statistics dynamic array of sDonorCacheStats structures.
    DonorStats  StatsByID;
    // Trait descriptions dynamic array of STraitDesc structures.
    TraitDescriptions TraitDescs;
-   ulong StatEntries;
 };
 
 

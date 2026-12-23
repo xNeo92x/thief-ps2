@@ -80,6 +80,25 @@ std::string FoldAscii(std::string text)
 
 std::string NativePath(const char *path)
 {
+#if defined(DARK_PLATFORM_PS2)
+    // Only the text is wanted here, but PlatformResolvePath also asks the
+    // device whether the path exists: 3 ms per question on the SSD, four of
+    // them for every file name the resource manager looks up (166 ms in one
+    // frame when three new sounds started, 2026-12-22). The text of a path
+    // that exists is the same without asking. Drive letters still go the
+    // old way: they are mapped onto the data root by what exists there.
+    if (!path)
+        return {};
+    const bool drive = std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':';
+    if (!drive && path[0] != '\\')
+    {
+        if (path[0] == '.' && (path[1] == '/' || path[1] == '\\'))
+            path += 2;
+        std::string text(path);
+        std::replace(text.begin(), text.end(), '\\', '/');
+        return text;
+    }
+#endif
     char resolved[4096];
     if (!path || !PlatformResolvePath(path, resolved, sizeof(resolved)))
     {

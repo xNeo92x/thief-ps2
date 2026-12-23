@@ -82,7 +82,11 @@ int gSphrContactDataCount;
 
 // time and error terms--epsilon is relative to time rather than world
 // space (for space we use SPHR_EPSILON)
+#ifdef DARK_PLATFORM_PS2
+static mxs_real epsilon;   // no double-precision FPU on the EE
+#else
 static double epsilon;
+#endif
 
 // a time we can ignore
 #define REALLY_JUST_AMAZINGLY_BIG 100000000.0
@@ -691,6 +695,90 @@ static double ClosestApproach(mxds_vector *v1, mxds_vector *v2,
 }
 
 
+#ifdef DARK_PLATFORM_PS2
+/* PS2: the exact edge test below works in double precision, which the EE only
+ * has in software: ~40 us per edge, ~100 us if the edge is in reach. Nearly
+ * every edge then turns out to be too far away, or the sphere would pass the
+ * edge's line beyond its ends, or later than the contact already known.
+ *
+ * This finds those edges in single precision. Its margins lie far above its
+ * own errors, and what it cannot judge (edges nearly parallel to the cast)
+ * gets the exact test, so the contacts are the same as before.
+ *
+ * With c the direction of the cast, e the edge from v1, b = start - v1:
+ *   cross  = c x e, |cross| = |e| sin
+ *   h      = b . cross / |cross|, the distance between the two lines
+ *   rest   = sqrt(radius^2 - h^2)
+ *   along  = b . (cross / |cross| x c) - rest cos, on the scale 0..|cross|
+ *   travel = -b . c + along cos / sin - rest sin, the way to the contact
+ * `!sphfar 0` = every edge gets the exact test. */
+extern "C" { int g_ps2SphFar = 1; }
+#include <ps2zone.h>
+
+#define EDGE_REACH_MARGIN   0.02f
+#define EDGE_MARGIN         0.1f
+#define EDGE_PARALLEL_SIN2  0.00000025f // the exact test misses below sin 0.001
+#define EDGE_REACH_SIN2     0.0004f     // from here on the distance is reliable
+#define EDGE_CONTACT_SIN2   0.01f       // from here on the contact point is
+#define EDGE_CONTACT_BASE2  40000.0f    // and for vertices within 200 units
+
+static bool EdgeCannotMatter(const mxs_vector *v1, const mxs_vector *v2,
+                             bool solid)
+{
+   const mxs_real cx = cast_unit_direction.x, cy = cast_unit_direction.y,
+                  cz = cast_unit_direction.z;
+   const mxs_real ex = v2->x - v1->x, ey = v2->y - v1->y, ez = v2->z - v1->z;
+   const mxs_real xx = cy * ez - cz * ey;
+   const mxs_real xy = cz * ex - cx * ez;
+   const mxs_real xz = cx * ey - cy * ex;
+   const mxs_real cross2 = xx * xx + xy * xy + xz * xz;
+   const mxs_real edge2 = ex * ex + ey * ey + ez * ez;
+
+   if (cross2 < edge2 * EDGE_REACH_SIN2)
+      return cross2 < edge2 * EDGE_PARALLEL_SIN2;
+
+   const mxs_real bx = start_point.x - v1->x, by = start_point.y - v1->y,
+                  bz = start_point.z - v1->z;
+   const mxs_real dot = bx * xx + by * xy + bz * xz;
+   const mxs_real reach = radius + EDGE_REACH_MARGIN;
+
+   if (dot * dot > reach * reach * cross2)
+      return TRUE;
+
+   if (cross2 < edge2 * EDGE_CONTACT_SIN2
+    || bx * bx + by * by + bz * bz > EDGE_CONTACT_BASE2)
+      return FALSE;
+
+   const mxs_real cross_len = sqrtf(cross2);
+   const mxs_real over_cross = 1.0f / cross_len;
+   const mxs_real over_edge = 1.0f / sqrtf(edge2);
+   const mxs_real h = dot * over_cross;
+   const mxs_real rest2 = radius_squared - h * h;
+   const mxs_real rest = (rest2 > 0.0f) ? sqrtf(rest2) : 0.0f;
+   const mxs_real edge_dot_cast = ex * cx + ey * cy + ez * cz;
+   const mxs_real sine = cross_len * over_edge;
+   const mxs_real along = (bx * (xy * cz - xz * cy)
+                         + by * (xz * cx - xx * cz)
+                         + bz * (xx * cy - xy * cx)) * over_cross
+                        - rest * edge_dot_cast * over_edge;
+
+   // beyond the ends of the edge?
+   if (along < -EDGE_MARGIN || along > cross_len + EDGE_MARGIN)
+      return TRUE;
+
+   // Later than the earliest contact, or, where that would register one,
+   // before the start?  (The error of the way grows with 1 / sine.)
+   const mxs_real travel = along * over_cross * edge_dot_cast - rest * sine
+                         - (bx * cx + by * cy + bz * cz);
+
+   if ((travel - earliest_time * cast_length - SPHR_EPSILON) * sine > EDGE_MARGIN)
+      return TRUE;
+
+   return solid && travel * sine < -EDGE_MARGIN;
+}
+#endif
+
+
 /* ----- /-/-/-/-/-/-/-/-/ <<< (((((( /\ )))))) >>> \-\-\-\-\-\-\-\-\ ----- *\
 
    We iterate over all polygons and test every edge, filtering each
@@ -730,6 +818,20 @@ static bool TestEdgesInPlane(int cell_index, int current_plane_index,
    for (polygon_index = 0; polygon_index < num_polys; ++polygon_index) {
       num_sides = polygon->num_vertices;
 
+#ifdef DARK_PLATFORM_PS2
+      const bool solid = polygon_index < num_solid_polys
+                      || (polygon->flags & portal_flags) != 0;
+
+      // The edges of an open portal only add the cell behind it, and
+      // usually that is already on the list.
+      if (g_ps2SphFar && !solid
+       && (WR_CELL(polygon->destination)->flags & CELL_TRAVERSED)) {
+         vertex_offset += num_sides;
+         ++polygon;
+         continue;
+      }
+#endif
+
       if (polygon->planeid == current_plane_index) {
          mxds_vector start_vertex, end_vertex;
          mxds_vector edge_direction, edge_unit_direction;
@@ -755,6 +857,13 @@ static bool TestEdgesInPlane(int cell_index, int current_plane_index,
                & vertex_flags[end_offset]
                & VERTEX_BBOX) != 0)
                goto next_edge;
+
+#ifdef DARK_PLATFORM_PS2
+            if (g_ps2SphFar
+             && EdgeCannotMatter(vpool + start_offset, vpool + end_offset, solid))
+               goto next_edge;
+            PS2_ZONE_COUNT("sph:exact", 1);   // TEMP
+#endif
 
             TO_MXDS_VECTOR(&start_vertex, vpool + start_offset);
             TO_MXDS_VECTOR(&end_vertex, vpool + end_offset);
@@ -1279,7 +1388,9 @@ static int FindPolygonWithEdgeContact(sSphrContactData *contact_data,
       mprintf("@");
 #endif // DBG_ON
 
-   memset(&plane_near_point[0], 0, num_planes);
+   // (All of it: BOOL is an int, and the stack's leftovers in the other three
+   // quarters could make any plane count as near.)
+   memset(&plane_near_point[0], 0, num_planes * sizeof(plane_near_point[0]));
 
    // First, we need to find the plane this point is closest to.
    for (plane_index = 0; plane_index < num_planes; ++plane_index) {
@@ -1524,8 +1635,15 @@ static void FinalizeContacts(void)
    int i;
 
    // Mi-issed!  Mi-issed!  Nyanny-nyah-de-boo-boo!
+#ifdef DARK_PLATFORM_PS2
+   // With epsilon in double precision the first half of the original test was
+   // practically never true, and contacts in the last epsilon do count.
+   if (gSphrContactCount == 0)
+      return;
+#else
    if ((earliest_time == (NO_CONTACT - epsilon)) || (gSphrContactCount == 0))
       return;
+#endif
 
    // Let's waste any contact which is later than our earliest by more
    // than epsilon--we do this now, instead of in the next loop, so

@@ -45,13 +45,215 @@ Last Windows build: it links with 0 errors.
 - About 1,500 `-Wdouble-promotion` warnings. Doubles are soft-float on
   the EE, so they are worth cleaning up in hot paths later.
 
+## 2026-12-23, evening (the console died; build 376 untested)
+
+**The owner's PS2 failed at 15:56:15 in run 334 (build 376)**, in the main
+menu, 1:43 min after the start. The output stops in normal work (56 fps, 11 ms
+per frame, no error line). Most likely the power supply: a click, a short
+spark, a faint burnt smell. Nothing in the port controls power, clocks or the
+disc drive. Until a working console is there nothing can be tested on hardware:
+ask the user before preparing a run or starting `run_ps2link.sh`.
+
+Build 376 links without errors (text 5.4 MB, data 0.5 MB, bss 5.5 MB) and
+reached only the main menu. Its fixes are **checked on the PC only**.
+
+- **Run 333 (build 375):** 54-60 fps in most rooms, 42 at the archery range
+  (24 ms of work), 49 in the sword fight (7 frames over 50 ms, longest 78 ms;
+  run 332: 128 in 3 minutes, longest 265 ms). Bow and aim assist confirmed by
+  the user; the arrow hit the small target 0.0 ft off.
+- **Crash when the mission was restarted from the in-game menu (run 333):**
+  - `wrloop.cpp` wanted the level's 1.5 MB in one piece; ~9 MB were free, but
+    in pieces. The level now lives in 64 KB chunks (`[wr]` line per load).
+  - `abort` -> `_exit` called the engine's `Exit()` instead of the SDK's and
+    recursed until the stack ran through the heap. The engine's function has
+    the symbol `lg_Exit` on the PS2 (`dbg.h`). Before, quitting never worked.
+  - Out of memory in `operator new` shows a text for 30 s (`Ps2FatalScreen`).
+- **Bright edges while moving, mostly in dark rooms:** two causes found.
+  - 60-88 % of the lit polygons end exactly on the border of their lightmap,
+    where the GS filter mixes in 1/16 of the neighbour on the page. Lightmaps
+    are now read from 1/16 texel inside (`lm_inset`, `!lminset`).
+  - Single-pixel gaps between a polygon clipped by the CPU and its unclipped
+    neighbour: polygons drawn by the CPU are widened by 2/16 pixel
+    (`ps2_widen`, `!widen`).
+- **Water lightmaps over 64 texels** (miss4, 6, 14, 16, 17) were written
+  through an unset index in `porthw_preload_lightmap`; fixed.
+- **Speed:** single-precision ray and collision tests (`wrcast.c`,
+  `wrfunc.c`, `sphrcst.cpp`, `!sphfar`), the second light ray only if an object
+  shadow property exists (`objlight.c`). `[dbl]` counts the software doubles
+  left (TEMP, `ps2_dblcount.c`).
+- **Next on hardware:** restart from the in-game menu, quitting, the edges with
+  `!lminset`/`!widen` 0 and 1, `[wr]`, `[dbl]`, `o:shadowrays`, `sph:exact`.
+- **Next on the PC:**
+  - 8-bit lightmaps, ~1.4 MB more heap. The files hold 8 bits, the engine keeps
+    32 because of `RGB_LIGHTING`, and the GS uses the brightness only. An own
+    macro for the lightmap code (`LightmapEntry` = `uchar`); object lighting
+    stays RGB. Places: `wrdbrend.h`, `porthw.c` (`BMT_FLAT8` pages),
+    `portsurf.c`, `portlit.c`, `ptflatlm.c`, `csgemit.c`, `wrloop.cpp`,
+    `drkgame.cpp` and every `hw.lm->wlog - 2` in `ptdrawhw.c`.
+  - Deleting an object costs ~7 ms and creating one ~8 ms (every relation and
+    ~250 properties are searched): a quick "has any" test first.
+
+## 2026-12-23 (build 375: aim fix, fast interpreter, object creation)
+
+Build 375 ran as run 333 (see above). Run 332
+(build 374) ran for over an hour without a crash. The user stood at the
+archery range most of the time (36-41 fps there), then played the sword
+training: 128 frames over 50 ms in ~3 minutes, the longest 265 ms, nearly
+all of it scripts and donor searches. Free heap steady at ~400 KB (range)
+and ~1.1 MB (afterwards), in ~560-630 pieces.
+
+- **Confirmed by the user:** L2 raises the bow, R2 draws and shoots.
+  `fastfile` works (`snd.crf` and `intrface.crf` are read `fast`).
+- **Arrows stuck ~2.3 ft right of and ~2.9 ft above the target.** Two errors
+  in the aim assist (`ps2aim.cpp`), fixed and confirmed in run 333:
+  - A box (`kPMT_OBB`) keeps the middles of its six faces as sub-models, so
+    `GetLocationVec(0)` is the middle of its +x face. The model's own place
+    is `GetLocationVec()` plus the rotated `GetOffset()`.
+  - `PhysAttr` is not inherited: the arrow's gravity (66 %) has to be read
+    from its archetypes. The assist reckoned with 100 %.
+  - TEMP `[aim] flight` lines say how far each arrow passed from the point
+    aimed at. `!aim 0 1` switches the assist off.
+- **Black border around the small middle target: original data.** The wall's
+  lightmap (cell 430) has the shadow of each board baked in, and only the
+  small board does not cover it.
+- **Script interpreter** (`osm_emu/osm32fast.cpp`, `!osmfast`, default 1):
+  - It decodes guest code once into blocks of 8-byte operations and runs
+    them with computed goto. Rare instructions and failing accesses go
+    through the old `cCpu::Step`.
+  - On the PC: ~8x fewer host instructions than the old loop. All 16 OSM
+    modules (~620,000 messages) and 1.5 million random programs give the
+    same results. Not measured on the PS2.
+  - ~68 KB of bss. `osm:decode` is the time spent decoding, `!osm` prints
+    the counters.
+- **Donor cache** (`src/object/trcache.cpp`, `trait.cpp`):
+  - 8192 entries of 8 bytes in sets of 8 (64 KB; before 2048 entries in
+    ~130 KB). `GetDonor` is a direct recursion that caches every level.
+  - A property change queries the heirs only if the object can have any
+    (`ObjMayHaveHeirs`).
+  - Reason: creating an object of another type needed ~100 full searches
+    (16-29 ms), because every new object pushed the archetypes' entries out.
+  - On the PC against a plain search: 57 million donors, 0 wrong.
+- **Sound start** (`ps2_audsrv.cpp`, `FillNow`): a stream first gets a
+  quarter second, not its whole ring (~6 ms); the next frames do the rest.
+- **Measuring:**
+  - `[hitch]` also names the parts of creating and deleting an object
+    (`oc:*`, `on:*`, `od:*`), property and listener calls over 0.25 ms (the
+    property's name, or `cb:<address>` for addr2line) and of starting a
+    sound (`sch:*`, `sfx:*`).
+  - The report made hitches of its own: each write to stdout is an IOP call
+    of ~0.76 ms, 25-38 ms in one frame every 5 s. It now leaves in packets
+    of 1400 bytes.
+  - `host:ps2cmd.txt` is read every 2 s only in the 30 s after a batch, else
+    every 10 s. `[pc]`/`[pcz]`/`[zdm]` need `!pc 1`.
+- **A bow shot in run 332 took three long frames:** drawing 33 ms (scripts
+  22, donors 3, the rest of creating the arrow ~8), release 24-34 ms
+  (`FinishBowAttack`), impact 16-55 ms (donor searches up to 29, scripts 13).
+- **Next:**
+  1. Still to measure: `osm:run`/`osm:insn` with `!osmfast 1` and `0`,
+     `tc:miss`.
+  2. SPU2: an own IOP module that reads and plays the ADPCM itself. It also
+     removes the reads and the 6-12 ms per sound start from the game thread.
+     `ata_bd` has no lock: two threads must never read at once.
+  3. `o:shadowrays` (`objlight.c`): a moving object re-tests all ~20 lights
+     at once, 4-6 ms, and several in one frame took 29 ms. Spread the tests
+     over the frames; a new object or cell can start with the last result.
+     Then `pf:unlock` (24 ms when objects are deleted after a hit) and a
+     bow's first model load (20-24 ms).
+  4. Water textures that vanished in rectangular blocks in the stream room
+     (`!wr 0` / `!wdefer 0`); not reported again since run 326.
+  5. Unaligned traps left in `UpdateMedium` and `mdb_walk`.
+
+## 2026-12-22 (training mission completed on hardware)
+
+Runs 329 (build 371) and 331 (build 373) played the whole training mission
+from the start room to the debrief screen, without a crash and without a
+failed load. Build 374 ran as run 332 (see 2026-12-23).
+
+| whole mission | run 328 (370) | run 329 (371) | run 331 (373) |
+|---|---|---|---|
+| average | 34 fps | 49 fps | 51 fps |
+| seconds under 30 fps | 108 of 266 | 5 of 341 | 1 |
+| frames over 50 ms | 254 per minute | 50 per minute | 26 per minute |
+| longest frame | 366 ms | 255 ms | 166 ms |
+
+- **Build 374 (run 332):**
+  - Bow: the block button (L2) raises it with an arrow and holds it there
+    (`BowAim`, `kPBS_Ready` in `drkwbow.cpp`/`drkwbow_.c`), the attack
+    button (R2) draws, its release shoots. L2 released in a draw cancels it
+    after 150 ms. R2 alone works as before.
+  - Aim assist (`src/dark/ps2aim.h` arithmetic, tested on the PC with
+    200,000 shots; `ps2aim.cpp` engine side, called from `headmove.c` and
+    before `launchProjectile`). Config `ps2_aim_assist` (0..2) and
+    `ps2_aim_speed`, `!aim strength speed`, one `[aim]` line per shot.
+  - `fastfile` IOP module (`src/entry/iop/`): reads the big archives by
+    their sector list, so seeks cost nothing (~21 ms each before). Look for
+    `module fastfile ok` and `fast` in the `[fs]` line; on any mismatch the
+    normal path is used.
+  - The memory census runs once a minute, `host:ps2cmd.txt` is read every
+    2 s.
+- **Left of the hitches in run 331:** script interpreter (~370 cycles per
+  x86 instruction, 26 messages in one frame at a room change), object
+  creation (~100 donor searches, 11-30 ms per object), two script services
+  (12-60 ms per call).
+
+- **Run 328** crashed at the jump training: a streamed sound allocated a
+  44 KB buffer nobody used, on a full and fragmented heap (`auxsnd.cpp`).
+- **Leaks and memory (371):**
+  - Main leak: `cIBVariableManager::Cmd` never freed its command string.
+  - The donor cache (`trcache.cpp`) keeps at most 2048 entries (replaced in
+    build 375).
+  - Config values are heap strings instead of fixed 1 KB (~400 KB).
+  - Archive streams delete themselves on the last `Release`; string tables
+    are freed (`zipstrm.h`, `filestrm.h`, `resstr.cpp`).
+  - `ps2_alloc.c`: small classes up to 1 KB, page chunks of 32/4/1.
+  - A failed resource load resets its lock count and returns NULL.
+- **Sound (371):**
+  - 16 channels by default (`ps2_sfx_channels`); the EE still mixes, the
+    SPU2 only plays the result.
+  - New mixing loops (`ps2_mix.h`) and a table ADPCM decoder: ~4-9 ms/s.
+  - Sounds over 24 KB stream from the archive, loops too. `snd.crf` has 10
+    read cursors, so streams do not seek against each other.
+  - The old ADPCM decoder read a stray address when a fetch took exactly
+    one sample at a block start.
+- **Causes of the remaining hitches, measured in run 329:**
+  - File existence queries: 3.3 ms each through the IOP, up to 50 in one
+    frame when a new sound starts.
+  - The stick bindings: 74-104 ms/s while the stick moves (text variables,
+    `sprintf`, one heap block per token).
+  - Seeks in `snd.crf`: FatFs follows the cluster chain from the file's
+    start, ~22 ms per 100 MB. Fixed by `fastfile` (build 374).
+- **Build 372/373 (hitches; on hardware in run 331):**
+  - `storedir.cpp` keeps each folder's file list (`[dir]` lines), so a
+    missing name costs no query; `NativePath` (`filesystem.cpp`) is a pure
+    text conversion.
+  - Input binder: one block per token list, no `sprintf` for the axes, no
+    command parser for `freelook`. Never free or replace a single token.
+    Random inputs also found endless alias recursion and overruns of fixed
+    fields; both fixed.
+  - `[hitch]` line for every frame of 50 ms and more (`!hitch ms`): zones,
+    IOP calls and file names of that frame.
+- **Black sky (run 329; gone in run 331, the cause in the engine's path was
+  not found).** Build 372 draws the sky
+  cube itself after the cell loop (`ps2sky.h`, `ps2_sky_pass` in
+  `ptdrawhw.c`, `lgd3d_ps2_sky_poly`) and sets the whole draw state, so
+  nothing left over from other drawing can matter. `!skyz 1` = own cube
+  (default), 2 = the engine's cube as in build 371, 0 = the engine's way.
+  - `[sky]` lines: draw state before the pass, faces drawn, covered area.
+  - A camera in no cell is drawn from its last cell if it is less than 8
+    units away (`[view]` lines); before, the whole level was drawn without
+    sky or objects.
+  - `zfar` is 2048 on PS2: everything beyond it gets the sky's depth, and
+    with 256 the sky would cover far buildings.
+- **Debrief screen:** its colours are right. The picture in GS memory equals
+  `DEBRIEF.PCX`; the pink in the user's photo is not in it (camera or TV).
+
 ## 2026-12-21 (training mission plays to its end; scripts run)
 
 Runs 326 and 327 on hardware: the training mission (`miss1`) plays from
 the start room to `FinalDoor` (obj 231). Voice-overs, doors, the sword,
 bow and combat training, the items (apple, key, potion), the rope and the
 jump all work. Both runs then crashed at the switch to the debrief screen.
-Build 370 has the fixes below and is **built, not yet run on hardware**.
+Build 370 has the fixes below; it ran as run 328 (see 2026-12-22).
 
 - **Original behaviour, not bugs:**
   - The sparring partner takes no health from the player. The Starting
@@ -126,7 +328,7 @@ Build 370 has the fixes below and is **built, not yet run on hardware**.
     ms per frame, 16-18 fps.
   - 20 s at 19-27 fps with the Room System at 450-670 ms/s (sound
     propagation and AI hearing). The cause is not known yet.
-- **Build 370 (not yet run):**
+- **Build 370 (run 328):**
   - Mission end: `init_size_table` probes texture sizes with header-only
     bitmaps. It had allocated up to 128 KB per size on every screen mode
     change, `gr_alloc_bitmap` returned NULL, and `set_flags` crashed.
@@ -140,14 +342,6 @@ Build 370 has the fixes below and is **built, not yet run on hardware**.
     slab class. `operator new` (ps2_cmdchan.cpp) passes its caller.
   - Zones for the Room System spike: `snd:resolveP`, `snd:hearloop` and
     `snd:ainotify` (psndinst.cpp).
-- **Next:**
-  1. Run build 370: sky rooms, mission end, streamed voice lines.
-  2. Find the leak's callers.
-  3. Find the Room System spike.
-  4. Water textures that vanish in rectangular blocks in the stream room
-     (`!wr 0` / `!wdefer 0`).
-  5. A memory layout that does not fragment, e.g. arenas for resources and
-     sound.
 
 ## 2026-12-20, evening (start room at 60 fps; measured on hardware)
 

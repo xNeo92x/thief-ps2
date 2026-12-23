@@ -3816,9 +3816,21 @@ BOOL LoadOsm32Module(const char *path, const char *moduleName,
 }
 
 #ifdef DARK_PLATFORM_PS2
+// TEMP (command channel "!osmfast"): 0 = the plain interpreter.
+extern "C" void Ps2OsmFast(int on)
+{
+   osm32::g_osmFast = on;
+   printf("[osm] fast interpreter %d\n", on);
+}
+
 // TEMP (command channel "!osm"): guest memory per loaded script module.
 extern "C" void Ps2OsmReport(void)
 {
+   printf("[osm] fast interpreter %d: decoded %u instructions in %u blocks, "
+          "dropped %u times, most room used %u operations\n",
+          osm32::g_osmFast, osm32::g_osmFastStats.instructions,
+          osm32::g_osmFastStats.blocks, osm32::g_osmFastStats.drops,
+          osm32::g_osmFastStats.mostOps);
    for (size_t i = 0; i < g_Modules.size(); ++i)
       printf("[osm] %s: guest memory %u KB, heap %u KB in %u blocks\n",
              g_Modules[i]->GetName(), g_Modules[i]->GuestBytes() >> 10,

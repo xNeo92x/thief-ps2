@@ -29,6 +29,7 @@
 #include <netman.h>
 #include <iobjnet.h>
 #include <allocapi.h>
+#include <ps2zone.h>   // TEMP
 
 // Must be last header
 #include <dbmem.h>
@@ -613,7 +614,9 @@ void cPropertyBase::CallListeners(ePropertyListenMsg msg, ObjID obj, sDatum dat,
       {
          sPropertyListenMsg message = { mask, mID, obj, dat.value, donor};
          
+         PS2_ZONE_BEGIN(zl);   // TEMP
          l.func(&message,l.data);
+         PS2_ZONE_SLOW(zl, 0, l.func);   // TEMP
       }
    }
 }

@@ -135,6 +135,14 @@ static float parse_float(const char *value)
    return strtof(value, NULL);
 }
 
+// The value of a numeric binding variable.
+static float VarFloat(const char *name)
+{
+   char value[64];   // IB_VALSTRMAX
+   g_pInputBinder->GetVarValue(name, value, sizeof(value));
+   return parse_float(value);
+}
+
 static void GetStates ()
 {
    g_on_ground = PhysObjOnGround (PlayerObject ());
@@ -1129,7 +1137,7 @@ static char *GamepadTurnProc(const char *, const char *val, BOOL)
       return NULL;
    }
 
-   BOOL freelook = (parse_float(g_pInputBinder->ProcessCmd("echo $freelook")) != 0.0);
+   BOOL freelook = (VarFloat("freelook") != 0.0);
    if (g_freelookon ^ freelook)
    {
       headmoveSetGamepadTurn(value * g_gamepadLookSensitivity /
@@ -1160,7 +1168,7 @@ static char *GamepadLookProc(const char *, const char *val, BOOL)
       return NULL;
    }
 
-   BOOL freelook = (parse_float(g_pInputBinder->ProcessCmd("echo $freelook")) != 0.0);
+   BOOL freelook = (VarFloat("freelook") != 0.0);
    if (g_freelookon ^ freelook)
    {
       // The binding layer's Y axis uses screen-motion polarity, while the
@@ -1202,6 +1210,13 @@ static char *GamepadRadialProc(const char *, const char *val, BOOL)
       GamepadLookProc(NULL, value, FALSE);
    }
    return NULL;
+}
+#endif
+
+#ifdef DARK_PLATFORM_PS2
+float GamepadLookFullRate(void)
+{
+   return g_gamepadLookSensitivity / g_gamepadLookTurnSeconds;
 }
 #endif
 

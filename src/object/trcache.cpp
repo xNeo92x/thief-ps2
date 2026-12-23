@@ -8,24 +8,18 @@
 
 #include <osystype.h>
 #include <trcache_.h>
-#include <hshsttem.h>
-#include <dlisttem.h>
 #include <objquery.h>
 #include <osysbase.h>
 
-#include <traitlnk.h>
 #include <traitman.h>
 #include <traitbas.h>
-#include <linkman.h>
-#include <relation.h>
-#include <linkbase.h>
 
+#include <stdint.h>
 #include <string.h>
 #include <mprintf.h>
 #include <config.h>
 #include <ps2zone.h>   // TEMP
 #include <dynarray.h>
-#include <hshpptem.h>
 
 //
 // INCLUDE THESE ABSOLUTLY LAST
@@ -83,18 +77,21 @@ IMPLEMENT_AGGREGATION_SELF_DELETE(cDonorCache);
 
 
 cDonorCache::cDonorCache(IUnknown* pOuter)
-   : Params(default_params), 
-     StatEntries(0), // Clear the universal cache status counter. 
-     NextID(1)
+   : Table(NULL), 
+     Memory(NULL), 
+     SetMask(0), 
+     Params(default_params)
 {
+   memset(Flags,0,sizeof(Flags)); 
    clear_stats(&TraitDescs, &StatsByID); // Clear the Trait description and ID stats arrays.
+   Resize(Params.max_entries); 
    INIT_AGGREGATION_1(pOuter,IID_IDonorCache,this,kPriorityNormal,Constraints);
 	
 };
 
 cDonorCache::~cDonorCache()
 {
-   Clear();
+   delete [] Memory; 
 }
 
 //------------------------------------------------------------
@@ -110,42 +107,61 @@ STDMETHODIMP_(TraitID) cDonorCache::NewTrait(const sTraitDesc* tDesc)
     StatsByID.Grow(1);  // Increase the statistics dynamic array by a cleared element
 	ulong NextID = TraitDescs.Append(tDesc);  // Add the trait description to trait array
  	Assert_(TraitDescs.Size() == StatsByID.Size());  // Check for equivalent sizes
+	Assert_(NextID <= 0xffff);  // It has to fit into the key of an entry
 	return NextID;
 }
 
 
 ////////////////////////////////////////
 
+//
+// May this object have entries at the moment?
+//
+inline BOOL cDonorCache::Usable(ObjID obj) const
+{
+   if (Table == NULL || (Params.flags & kDonorCacheLoading))
+      return FALSE; 
+
+   return OBJ_IS_ABSTRACT(obj) || (Params.flags & kDonorCachePermitConcrete); 
+}
+
+////////////////////////////////////////
+
 STDMETHODIMP cDonorCache::SetDonor(ObjID obj, TraitID id, ObjID donor, ObjID thru)
 {
-   if (Params.flags & kDonorCacheLoading)
+   if (!Usable(obj))
       return S_FALSE; 
 
-   if (OBJ_IS_CONCRETE(obj))
-   {
-      if (Params.flags & kDonorCachePermitConcrete)
-         trSpew(("Permitting Concrete Object %d\n",obj));
-      else
-         return S_FALSE;
-   }
+   Assert_(id < (TraitID)StatsByID.Size());  // Check for valid id
 
-   sCacheKey key(obj,id);
-   cDonorCacheEntry* e = Table.Search(&key);
+   sDonorEntry* set = Set(obj,id); 
+   const uint key = Key(obj,id); 
 
+   int i = 0; 
+   while (i < kWays - 1 && set[i].key != key && set[i].key != 0)
+      i++; 
 
-   if (e == NULL) // new entry
-   {
-      e = new cDonorCacheEntry(obj,id,donor,thru);
-      Add(e);
-   }
+   if (set[i].key == key)
+      StatsByID[id].overwrites++;  // Add overwrites count to the particular ID
    else
    {
-	  Assert_(id < (TraitID)StatsByID.Size());  // Check for valid id
-	  StatsByID[id].overwrites++;  // Add overwrites count to the particular ID
-      e->donor = (short)donor;
-      e->through = (short)thru;
-      Touch(e);
+      StatsByID[id].adds++;
+      if (set[i].key != 0)
+         StatsByID[set[i].key & 0xffff].drops++; 
    }
+
+   // The ones in front move back by one, over the old or the last entry
+   for (; i > 0; i--)
+      set[i] = set[i-1]; 
+
+   set->key = key; 
+   set->donor = (short)donor; 
+   set->through = (short)thru; 
+
+   if (HasFlag(obj))
+      FlagWord(obj) |= FlagBit(obj); 
+
+   trSpew(("Donor Cache Add: %d gets %d from  %d through %d\n",obj,id,donor,thru));
    return S_OK;
 }
 
@@ -153,37 +169,34 @@ STDMETHODIMP cDonorCache::SetDonor(ObjID obj, TraitID id, ObjID donor, ObjID thr
 
 STDMETHODIMP_(BOOL) cDonorCache::GetDonor(ObjID obj, TraitID trait, ObjID* donor, ObjID* thru)
 {
-   // quick reject
-   if (Params.flags & kDonorCacheLoading)
+   if (!Usable(obj))
       return FALSE; 
 
-   if (OBJ_IS_CONCRETE(obj) && !(Params.flags & kDonorCachePermitConcrete))
-   {
-      PS2_ZONE_COUNT("tc:concrete", 1);   // TEMP
-      return FALSE;
-   }
+   Assert_(trait < (TraitID)StatsByID.Size());  // Check for valid id
 
-   sCacheKey key(obj,trait);
-   cDonorCacheEntry* e = Table.Search(&key);
-   
-   if (e != NULL)
+   sDonorEntry* set = Set(obj,trait); 
+   const uint key = Key(obj,trait); 
+
+   for (int i = 0; i < kWays; i++)
    {
-      *donor = e->donor;
-      *thru = e->through;
-      Assert_(trait < (TraitID)StatsByID.Size());  // Check for valid id
+      if (set[i].key != key)
+         continue; 
+
+      const sDonorEntry found = set[i]; 
+      for (; i > 0; i--)
+         set[i] = set[i-1]; 
+      *set = found; 
+
+      *donor = found.donor;
+      *thru = found.through;
       StatsByID[trait].hits++;  // Add hit count to the particular ID
-      PS2_ZONE_COUNT("tc:hit", 1);   // TEMP
-      Touch(e);
       return TRUE;
    }
-   else
-   {
-      trSpew(("Trait cached missed obj %d trait %d\n",obj,trait));
-	  Assert_(trait < (TraitID)StatsByID.Size());  // Check for valid id
-      StatsByID[trait].misses++;
-      PS2_ZONE_COUNT("tc:miss", 1);   // TEMP
-      return FALSE;
-   }
+
+   trSpew(("Trait cached missed obj %d trait %d\n",obj,trait));
+   StatsByID[trait].misses++;
+   PS2_ZONE_COUNT("tc:miss", 1);   // TEMP
+   return FALSE;
 }
 
 ////////////////////////////////////////
@@ -191,16 +204,8 @@ STDMETHODIMP_(BOOL) cDonorCache::GetDonor(ObjID obj, TraitID trait, ObjID* donor
 STDMETHODIMP cDonorCache::Clear()
 {
    trSpew(("Clearing Donor Cache\n"));
-   Table.Clear(Params.max_entries); 
-   LRU.DestroyAll();
-   
-   cEntriesByObj::cIter iter; 
-   for (iter = ByObj.Iter(); !iter.Done(); iter.Next())
-      delete iter.Value(); 
+   DropAll(); 
 
-   ByObj.Clear(Params.max_entries/4); 
-
-   StatEntries = 0; 
    // Do we really want to clear this?  
    sDonorCacheStats zeroes; 
    memset(&zeroes,0,sizeof(zeroes)); 
@@ -215,107 +220,65 @@ STDMETHODIMP cDonorCache::Clear()
 
 STDMETHODIMP cDonorCache::Flush(ObjID obj, TraitID trait)
 {
-
-   // single entry case
-   if (obj != FLUSH_ALL_OBJS)
+   if (obj == FLUSH_ALL_OBJS && trait == FLUSH_ALL_TRAITS)
    {
+      DropAll(); 
+      return S_OK; 
+   }
+
+   if (obj != FLUSH_ALL_OBJS && HasFlag(obj) && !(FlagWord(obj) & FlagBit(obj)))
+      return S_OK; 
+
+   if (trait != FLUSH_ALL_TRAITS)
+   {
+      Assert_(trait < (TraitID)StatsByID.Size());  // Check for valid id
+      StatsByID[trait].flushes++;
+   }
+
+   // The sets in question: one for a single entry, one per trait for an 
+   // object, all of them for a trait 
+   uint first = 0; 
+   uint count = NumSets(); 
+   if (obj != FLUSH_ALL_OBJS && count > 0)
+   {
+      first = (uint)obj * 97; 
       if (trait != FLUSH_ALL_TRAITS)
       {
-         sCacheKey key(obj,trait);
-         Assert_(trait < (TraitID)StatsByID.Size());  // Check for valid id
-         StatsByID[trait].flushes++;
-         cDonorCacheEntry* node = Table.Search(&key);
-         if (node != NULL)
-            Drop(node);
+         first += (uint)trait; 
+         count = 1; 
       }
-      else 
-      {
-         cObjEntryList* objlist = ByObj.Search(obj); 
-
-         if (!objlist)
-            return S_OK; 
-
-         cDonorCacheEntry* node = objlist->GetFirst(); 
-         cDonorCacheEntry* next = NULL; 
-
-         for (; node != NULL; node = next)
-         {
-            // we have to use the correct type, so we get the correct GetNext(); 
-            cObjEntryListNode* listnode = node; 
-            next = listnode->GetNext();
-
-            if (trait != FLUSH_ALL_TRAITS && node->key.trait != trait)
-            {  // Flush all traits
-#ifndef SHIP 
-               for (int traitflush=1;traitflush<=(int)trait;traitflush++)
-                  StatsByID[traitflush].flushes++;
-#endif 
-               continue;
-            }
-
-            Drop(node);
-         }
-
-      
-      }
+      else if (count > (uint)TraitDescs.Size())
+         count = TraitDescs.Size(); 
    }
-   else 
+
+   uint mask = 0;             // the parts of the key that have to match
+   if (obj != FLUSH_ALL_OBJS)
+      mask |= 0xffff0000; 
+   if (trait != FLUSH_ALL_TRAITS)
+      mask |= 0xffff; 
+   const uint key = Key(obj,trait) & mask; 
+
+   for (uint s = 0; s < count; s++)
    {
-      cDonorCacheEntry* node = (cDonorCacheEntry*)LRU.GetFirst();
-      cDonorCacheEntry* next = NULL;
-   
-      for (; node != NULL; node = next)
-      {
-         // we have to use the correct type, so we get the correct GetNext(); 
-         cDonorLRUNode* listnode = node; 
-         next = listnode->GetNext();
-
-         if (trait != FLUSH_ALL_TRAITS && node->key.trait != trait)
-         {  // Flush all traits
-#ifndef SHIP 
-            for (int traitflush=1;traitflush<=(int)trait;traitflush++)
-               StatsByID[traitflush].flushes++;
-#endif 
-            continue;
-         }
-
-         Drop(node);
-      }
+      sDonorEntry* set = Set(first + s); 
+      for (int i = kWays - 1; i >= 0; i--)
+         if ((set[i].key & mask) == key && set[i].key != 0)
+            Drop(set,i); 
    }
+
+   if (obj != FLUSH_ALL_OBJS && trait == FLUSH_ALL_TRAITS && HasFlag(obj))
+      FlagWord(obj) &= ~FlagBit(obj); 
+
    return S_OK;
 }
 
 ////////////////////////////////////////
 
-// @OPTIMIZE: !!!!! This is gratuitously slow in the ALL_TRAITS case
-//            A hashed "object set" abstraction would be of use here. 
-
 STDMETHODIMP cDonorCache::FlushObjSet(IObjectQuery* q, TraitID trait)
 {
-#ifndef SHIP
-   BOOL all = trait == FLUSH_ALL_TRAITS; 
-   if (all)
-   {  // Gather stats for flushing all traits
-		for (int traitflush=1;traitflush < StatsByID.Size();traitflush++)
-			StatsByID[traitflush].flushes++;
-   }
-   else
-      StatsByID[trait].flushes++; 
-#endif 
-
-   
    for (; !q->Done(); q->Next())
-   {
       Flush(q->Object(),trait);
 
-#ifndef SHIP
-      if (!all)
-      {
-         Assert_(trait < (TraitID)StatsByID.Size());  // Check for valid id
-         StatsByID[trait].flushes--;
-      }
-#endif 
-   }
    return S_OK;
 }
 
@@ -324,12 +287,11 @@ STDMETHODIMP cDonorCache::FlushObjSet(IObjectQuery* q, TraitID trait)
 STDMETHODIMP cDonorCache::SetParams(const sDonorCacheParams* params)
 {
    BOOL was_loading = Params.flags & kDonorCacheLoading; 
+   BOOL resize = Params.max_entries != params->max_entries; 
    Params = *params;
 
-   // enforce max_entries
-   Assert_(Params.max_entries >= 0);
-   while (StatEntries > Params.max_entries && StatEntries > 0)
-      Drop((cDonorCacheEntry*)LRU.GetFirst());
+   if (resize)
+      Resize(Params.max_entries); 
 
    if (!was_loading && (Params.flags & kDonorCacheLoading))
       Flush(FLUSH_ALL_OBJS,FLUSH_ALL_TRAITS); 
@@ -430,7 +392,12 @@ STDMETHODIMP cDonorCache::GetMaxID()
 ////////////////////////////////////////////////////////////////////////////
 STDMETHODIMP cDonorCache::GetCacheEntries()
 {
-	mprintf( "Current cache entries: %d\n",StatEntries);
+   uint used = 0; 
+   for (uint i = 0; i < NumSets() * kWays; i++)
+      if (Table[i].key != 0)
+         used++; 
+
+	mprintf( "Current cache entries: %d of %d\n",used,NumSets() * kWays);
     return S_OK;
 };
 
@@ -439,57 +406,48 @@ STDMETHODIMP cDonorCache::GetCacheEntries()
 // Internals
 //
 
-void cDonorCache::Add(cDonorCacheEntry* e)
+//
+// Make an empty table for up to this many entries
+//
+void cDonorCache::Resize(ulong entries)
 {
-   trSpew(("Donor Cache Add: %d gets %d from  %d through %d\n",e->key.obj,e->key.trait,e->donor,e->through));
-   Table.Insert(e);
-   LRU.Append(e);
-   cObjEntryList* objlist = ByObj.Search(e->key.obj); 
-   if (!objlist)
+   delete [] Memory; 
+   Memory = NULL; 
+   Table = NULL; 
+   SetMask = 0; 
+
+   if (entries >= kWays)
    {
-      objlist = new cObjEntryList; 
-      ByObj.Insert(e->key.obj,objlist); 
-   }
-   objlist->Append(e); 
+      uint sets = 1; 
+      while (sets * 2 * kWays <= entries)
+         sets *= 2; 
 
-   StatEntries++;
-   Assert_(e->key.trait < (TraitID)StatsByID.Size());  // Check for valid id
-   StatsByID[e->key.trait].adds++;
-
-   if (StatEntries > Params.max_entries)
-      Drop((cDonorCacheEntry*)LRU.GetFirst());
-}
-
-void cDonorCache::Drop(cDonorCacheEntry* e)
-{
-   trSpew(("Donor Cache Drop: %d gets %d from  %d through %d\n",e->key.obj,e->key.trait,e->donor,e->through));
-   LRU.Remove(e);
-   Table.Remove(e);
-
-   cObjEntryList* objlist = ByObj.Search(e->key.obj); 
-   Assert_(objlist); 
-   objlist->Remove(e); 
-   if (objlist->GetFirst() == NULL)
-   {
-      ByObj.Delete(e->key.obj); 
-      delete objlist; 
+      const uint line = kWays * sizeof(sDonorEntry); 
+      Memory = new char[(sets + 1) * line]; 
+      Table = (sDonorEntry*)(((uintptr_t)Memory + line - 1) & ~(uintptr_t)(line - 1)); 
+      SetMask = sets - 1; 
    }
 
-   StatEntries--;  
-   Assert_(e->key.trait < (TraitID)StatsByID.Size());  // Check for valid id
-   StatsByID[e->key.trait].drops++;
-   delete e;
+   DropAll(); 
 }
 
-
-void cDonorCache::Touch(cDonorCacheEntry* e)
+//
+// Drop entry i of a set
+//
+inline void cDonorCache::Drop(sDonorEntry* set, int i)
 {
-   trSpew(("Donor Cache Touch: %d gets %d from  %d through %d\n",e->key.obj,e->key.trait,e->donor,e->through));
-
-   LRU.Remove(e);
-   LRU.Append(e);
+   StatsByID[set[i].key & 0xffff].drops++;
+   for (; i < kWays - 1; i++)
+      set[i] = set[i+1]; 
+   set[i].key = 0; 
 }
 
+void cDonorCache::DropAll()
+{
+   if (Table)
+      memset(Table,0,NumSets() * kWays * sizeof(sDonorEntry)); 
+   memset(Flags,0,sizeof(Flags)); 
+}
 
 
 //------------------------------------------------------------
@@ -498,16 +456,6 @@ void cDonorCache::Touch(cDonorCacheEntry* e)
 
 HRESULT cDonorCache::Init()
 {
-#ifdef LISTEN_TO_LINKS
-
-   AutoAppIPtr_(LinkManager,LinkMan);
-   cAutoIPtr<IRelation> meta (LinkMan->GetRelationNamed(LINK_METAPROP_NAME));
-   cAutoIPtr<IRelation> arch (LinkMan->GetRelationNamed(LINK_ARCHETYPE_NAME));
-
-   meta->Listen(kListenLinkBirth|kListenLinkDeath,HierarchyListener,this);
-   arch->Listen(kListenLinkBirth|kListenLinkDeath,HierarchyListener,this);
-#endif 
-
    // use config to initialize params
    sDonorCacheParams params;
    GetParams(&params);

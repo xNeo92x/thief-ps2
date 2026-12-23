@@ -29,6 +29,9 @@
 
 #include <kernel.h>
 #include <timer.h>
+#define NEWLIB_PORT_AWARE   // we do not mix fileXio's descriptors with newlib's
+#include <fileXio_rpc.h>
+#include <io_common.h>
 
 // platform_io_posix.h maps fopen to PlatformFopen; this file implements it.
 #undef fopen
@@ -752,6 +755,26 @@ EXTERN int PlatformOpen(const char *path, int flags, ...)
    NormalizePath(path, full, sizeof(full));
    return open(full, flags, mode);
 }
+
+// Big files through our IOP module fastfile (src/entry/iop/fastfile.c): a
+// seek there does not follow the file's cluster chain. The descriptors are
+// fileXio's, not newlib's. Ps2FastOpen returns a negative number if the file
+// cannot be opened that way; the caller then uses the normal path.
+EXTERN bool g_ps2FastFile = false;   // set once the module is loaded
+
+EXTERN int Ps2FastOpen(const char *path)
+{
+   char name[310] = "fast:";
+   if (!g_ps2FastFile) return -1;
+   NormalizePath(path, name + 5, sizeof(name) - 5);
+   // No cluster chains there, and nothing the module could read directly.
+   if (strncmp(name + 5, "host", 4) == 0 || strncmp(name + 5, "cdrom", 5) == 0) return -1;
+   return fileXioOpen(name, FIO_O_RDONLY, 0);
+}
+
+EXTERN int Ps2FastRead(int fd, void *buffer, int size) { return fileXioRead(fd, buffer, size); }
+EXTERN int Ps2FastSeek(int fd, int offset, int whence) { return fileXioLseek(fd, offset, whence); }
+EXTERN int Ps2FastClose(int fd) { return fileXioClose(fd); }
 
 EXTERN int PlatformAccess(const char *path, int)
 {

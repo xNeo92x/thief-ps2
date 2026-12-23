@@ -40,6 +40,8 @@
 //   !worldvu 0|1                    world polygon u/v and projection on VU1
 //   !wdefer 0|1                     world polygons collected, sorted, z-tested
 //   !guard 0|1                      world polygons off the screen edge left to the GS scissor
+//   !widen 0|1                      world polygons drawn by the CPU 2/16 pixel wider (gaps)
+//   !lminset 0|1                    lightmaps read 1/16 texel inside their border
 //   !asyncms n                      frames with more work than n ms present without vsync wait
 //   !mdlist 0|1                     whole MD models from baked lists (no BSP walk)
 //   !psum 0|1                       portal summaries taken while the cell's points are cached
@@ -52,13 +54,20 @@
 //   !mlvu0 0|1|2                    light kernel on VU0 (2: compare with the C loop)
 //   !mlsoa 0|1                      mesh lights turned into segment space on VU0
 //   !diag 0|1                       TEMP zones and per-second reports (0: "[gs] frames" only)
-//   !poll ms                        read host:ps2cmd.txt every ms (default 500; costs the game time)
+//   !poll ms                        read host:ps2cmd.txt every ms (default 2000; costs the game time);
+//                                   without a new batch for 30 s only every 5th time
+//   !pc 0|1                         cache miss counters of traversal and world draw ([pc], [pcz], [zdm])
 //   !async3d 0|1                    frames that drew a 3D scene present without vsync wait
 //   !attcache 0|1                   belt/alt attachments per object cached (drkrutil.cpp)
 //   !alphacache 0|1                 the alpha render property per object cached
 //   !osm                            script modules: guest memory, heap blocks, messages
+//   !osmfast 0|1                    script interpreter: decode code once (osm32fast.cpp)
 //   !leakcls bytes                  leak finder for that slab size class (0: off)
-//   !skyz 0|1                       sky: far-z marks + one cube pass (0: per sky polygon)
+//   !skyz 0|1|2                     sky: far-z marks + the port's cube (0: engine, per sky
+//                                   polygon; 2: marks + the engine's cube)
+//   !aim strength speed             aim assist of the bow (0..2, default 1) and the stick's
+//                                   speed while it is up (default 1)
+//   !hitch ms                       [hitch] report for frames of at least ms (0: off)
 //   !census                         memory census now ([mem] lines)
 //   !mlbuf 0|1                      mesh lighting output in a fixed buffer
 //   !mtbatch 0|1                    world polygons batched per texture pair on VU1
@@ -66,6 +75,7 @@
 //   !propcache 0|1                  cache ObjHasRefs/ObjRenderType per frame
 //   !pgcache 0|1                    cached particle group list, idle groups every 4th frame
 //   !wbounds 0|1                    object screen bounds from the world bbox
+//   !sphfar 0|1                     sphere casts: edges out of reach skip the exact (double) test
 //   !texbudget KB                   EE memory textures may hold (0 = no limit)
 //   !sndskip 0|1                    skip re-propagating sounds nothing moved for
 //   !sndtone 0|1                    replace the sound mix by a 440 Hz tone
@@ -89,8 +99,11 @@ extern "C" int DelayThread(int microseconds);
 extern "C" int Ps2LaunchedFromHost(void);   // ps2_main.cpp
 extern "C" int Ps2PadSetButtons(const char *names);
 extern "C" void Ps2OsmReport(void);   // osm32mod.cpp
+extern "C" void Ps2OsmFast(int on);
 extern "C" void Ps2LeakSetClass(unsigned bytes);   // ps2_alloc.c
 extern "C" int g_ps2SkyZ;                          // ptdrawhw.c
+extern "C" int g_ps2HitchMs;                       // ps2_watchdog.c
+extern "C" void Ps2AimSet(float strength, float speed);
 extern "C" void Ps2MemCensus(void);                // ps2_alloc.c
 extern "C" void *Ps2MallocFrom(size_t n, void *ra);   // ps2_alloc.c
 extern "C" unsigned g_ps2TexBudget, g_ps2TexBytes;   // legacy_textures.cpp
@@ -113,10 +126,13 @@ extern "C" int g_ps2R3ObjFast;  // r3d object.c
 extern "C" int g_ps2CretJointCache;   // creature.cpp
 extern "C" int g_ps2MlSoa;      // mlight.c
 extern "C" int g_ps2ZoneOn;     // ps2_watchdog.c (TEMP zones and reports)
+extern "C" int g_ps2PcOn;       // portal.c
 extern "C" int g_ps2Async3d;    // gs_backend.c
 extern "C" int g_ps2AttCache;   // src/dark/drkrutil.cpp
 extern "C" int g_ps2AlphaCache; // src/render/rendprop.cpp
-static unsigned g_pollMs = 500; // !poll: how often host:ps2cmd.txt is read
+extern "C" int g_ps2SphFar;     // src/render/sphrcst.cpp
+static unsigned g_pollMs = 2000; // !poll: how often host:ps2cmd.txt is read (~7 ms each)
+static uint64_t g_batchAt;       // when the last batch came: seldom read without one
 extern "C" int g_ps2Vu0Clip;    // r3d xfrmproj.c
 extern "C" int g_ps2WorldFan;   // gs_backend.c
 extern "C" int g_ps2MtReuse;    // gs_backend.c
@@ -142,6 +158,8 @@ extern "C" int g_ps2MdVu;          // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2WorldVu;       // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2WorldDefer;    // src/portal/ptdrawhw.c
 extern "C" int g_ps2GuardBand;     // src/portal/ptdrawhw.c
+extern "C" int g_ps2Widen;         // src/portal/ptdrawhw.c
+extern "C" int g_ps2LmInset;       // src/portal/porthw.c
 extern "C" int g_ps2AsyncMs;       // libsrc/lgd3d/ps2/gs_backend.c
 extern "C" int g_ps2MdList;        // libsrc/md/render.c
 extern "C" int g_ps2PortalSum;     // src/portal/portal.c
@@ -204,6 +222,7 @@ void ReadFile()
    g_lines = lines;
    g_next = 0;
    g_waitUntil = 0;
+   g_batchAt = g_now;
    std::printf("[cmd] batch %ld: %u lines\n", seq, (unsigned)lines.size());
 }
 
@@ -293,6 +312,9 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "pglight")) {
       g_ps2PgLight = std::atoi(p + 8);
       std::printf("[cmd] particle group lighting %d\n", g_ps2PgLight);
+   } else if (!std::strcmp(op, "sphfar")) {
+      g_ps2SphFar = std::atoi(p + 7);
+      std::printf("[cmd] sphere casts sort out far edges %d\n", g_ps2SphFar);
    } else if (!std::strcmp(op, "mmfast")) {
       g_ps2MmFast = std::atoi(p + 7);
       std::printf("[cmd] mesh fast path %d\n", g_ps2MmFast);
@@ -321,6 +343,9 @@ void RunLine(const std::string &s)
       int ms = std::atoi(p + 5);
       g_pollMs = ms < 100 ? 100 : (unsigned)ms;
       std::printf("[cmd] command file read every %u ms\n", g_pollMs);
+   } else if (!std::strcmp(op, "pc")) {
+      g_ps2PcOn = std::atoi(p + 3);
+      std::printf("[cmd] cache miss counters %d\n", g_ps2PcOn);
    } else if (!std::strcmp(op, "async3d")) {
       g_ps2Async3d = std::atoi(p + 8);
       std::printf("[cmd] async present in 3D scenes %d\n", g_ps2Async3d);
@@ -329,6 +354,8 @@ void RunLine(const std::string &s)
       std::printf("[cmd] attachment cache %d\n", g_ps2AttCache);
    } else if (!std::strcmp(op, "osm")) {
       Ps2OsmReport();
+   } else if (!std::strcmp(op, "osmfast")) {
+      Ps2OsmFast(std::atoi(p + 8));
    } else if (!std::strcmp(op, "leakcls")) {
       Ps2LeakSetClass((unsigned)std::atoi(p + 8));
    } else if (!std::strcmp(op, "census")) {
@@ -336,6 +363,14 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "skyz")) {
       g_ps2SkyZ = std::atoi(p + 5);
       std::printf("[cmd] sky far-z pass %d\n", g_ps2SkyZ);
+   } else if (!std::strcmp(op, "aim")) {
+      float strength = 1.0f, speed = 1.0f;
+      std::sscanf(p + 4, "%f %f", &strength, &speed);
+      Ps2AimSet(strength, speed);
+      std::printf("[cmd] aim assist %.2f, stick speed %.2f\n", strength, speed);
+   } else if (!std::strcmp(op, "hitch")) {
+      g_ps2HitchMs = std::atoi(p + 6);
+      std::printf("[cmd] hitch report from %d ms\n", g_ps2HitchMs);
    } else if (!std::strcmp(op, "alphacache")) {
       g_ps2AlphaCache = std::atoi(p + 11);
       std::printf("[cmd] alpha property cache %d\n", g_ps2AlphaCache);
@@ -360,6 +395,12 @@ void RunLine(const std::string &s)
    } else if (!std::strcmp(op, "guard")) {
       g_ps2GuardBand = std::atoi(p + 6);
       std::printf("[cmd] guard band %d\n", g_ps2GuardBand);
+   } else if (!std::strcmp(op, "widen")) {
+      g_ps2Widen = std::atoi(p + 6);
+      std::printf("[cmd] widen %d\n", g_ps2Widen);
+   } else if (!std::strcmp(op, "lminset")) {
+      g_ps2LmInset = std::atoi(p + 8);
+      std::printf("[cmd] lightmap inset %d\n", g_ps2LmInset);
    } else if (!std::strcmp(op, "wdefer")) {
       g_ps2WorldDefer = std::atoi(p + 7);
       std::printf("[cmd] world defer %d\n", g_ps2WorldDefer);
@@ -456,7 +497,7 @@ extern "C" void Ps2CmdPoll(void)
    g_busy = true;
    g_now = NowMs();
    if (g_now >= g_readAt) {
-      g_readAt = g_now + g_pollMs;
+      g_readAt = g_now + (g_now - g_batchAt < 30000 ? g_pollMs : 5 * g_pollMs);
       PS2_ZONE_BEGIN(zcp);   // TEMP: what the channel costs the game
       ReadFile();
       PS2_ZONE_END(zcp, "lp:cmdpoll");
@@ -472,12 +513,15 @@ extern "C" void Ps2CmdPoll(void)
 // the leak finder (!leakcls) names the caller instead of operator new.
 // Out of memory ends the program, as the library's operator new did
 // (std::bad_alloc is never caught).
+extern "C" void Ps2FatalScreen(const char *what, unsigned bytes);   // ps2_main.cpp
+
 void *operator new(std::size_t n)
 {
    void *p = Ps2MallocFrom(n ? n : 1, __builtin_return_address(0));
    if (!p)
    {
       std::printf("[mem] operator new(%u) failed\n", (unsigned)n);
+      Ps2FatalScreen("out of memory", (unsigned)n);
       std::abort();
    }
    return p;
@@ -489,6 +533,7 @@ void *operator new[](std::size_t n)
    if (!p)
    {
       std::printf("[mem] operator new[](%u) failed\n", (unsigned)n);
+      Ps2FatalScreen("out of memory", (unsigned)n);
       std::abort();
    }
    return p;

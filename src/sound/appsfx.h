@@ -40,6 +40,15 @@ typedef struct {
 
 #define SFX_MAX_MODE_COUNT DARK_LIMIT_RUNTIME_SOUND_CHANNELS
 #define SFX_MAX_COUNT (SFX_MAX_MODE_COUNT * 2)
+
+#ifdef DARK_PLATFORM_PS2
+// The PS2's default and the most its option menu offers: what the original
+// menu went up to. The EE mixes and decodes every voice itself, and sounds
+// over 24 KB read from the disc while they play; the SPU2 could play 48.
+#define SFX_PS2_CHANNELS 16
+// The sound's data could not be loaded within the last two seconds.
+extern BOOL SFX_Failed_Recently(const char *name);
+#endif
 #define SFX_CHANNELS  8
 
 #define SFX_NO_HND   (-1)

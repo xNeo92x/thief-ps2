@@ -26,6 +26,17 @@ EXTERN BOOL AbortBowAttack();
 EXTERN void ForceFinishBowAttack(BOOL abort);
 EXTERN void UpdateBowAttack(long dt);
 
+#ifdef DARK_PLATFORM_PS2
+// Aiming with the controller: BowAim is the block button (TRUE if the bow
+// takes it), BowIsAiming tells whether the bow is up and how far it is drawn.
+EXTERN BOOL BowAim(BOOL down);
+EXTERN BOOL BowIsAiming(float *pPower);
+EXTERN BOOL IsBowWobbling();
+EXTERN ObjID BowArrow(void);
+// ps2aim.cpp
+EXTERN void Ps2AimRelease(ObjID arrow, float power);
+#endif
+
 EXTERN BOOL SetCurrentArrow(ObjID arrow);
 
 EXTERN ObjID PlayerArrow();

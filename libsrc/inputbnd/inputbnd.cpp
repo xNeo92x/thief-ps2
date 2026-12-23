@@ -313,6 +313,22 @@ STDMETHODIMP_(void) cInputBinder::GetVarValue(const char* pVarStr, char* pValBuf
 	if (!pValBuf || iBufLen <= 0)
 		return;
 
+	// A number is its own echo: the stick callbacks ask for "freelook" on
+	// every movement. Anything else goes through the command line.
+	char pName[IB_VARSTRMAX] = {}, pNumber[IB_VALSTRMAX * 2] = {};
+	if (strlen(pVarStr) < sizeof(pName))
+	{
+		strcpy(pName, pVarStr);
+		strlwr(pName);
+		if (!m_IB_variable_manager->GetVarVal(pNumber, pName) && pNumber[0] &&
+			!pNumber[strspn(pNumber, "0123456789.-")])
+		{
+			strncpy(pValBuf, pNumber, iBufLen - 1);
+			pValBuf[iBufLen - 1] = '\0';
+			return;
+		}
+	}
+
 	char pBuf[256] = {};
 
 	snprintf(pBuf, 256, "echo $%s", pVarStr);

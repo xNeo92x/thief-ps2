@@ -790,7 +790,11 @@ void* cResMan::LockResource(IRes* pResource)
 	}
 
 	if (!DoLockResource(pResource, pData))
+#ifdef DARK_PLATFORM_PS2
+		;   // reported above; callers handle NULL (four lines over ps2link per try)
+#else
 		CriticalMsg("Resource Lock failed -- unable to lock data.");
+#endif
 
 	return pData->m_pData;
 }
@@ -1387,12 +1391,30 @@ void* cResMan::DoLockResource(IRes* pResource, cResourceTypeData* pData)
 					// malloc/free pair was removed by the compiler.)
 					{
 						struct mallinfo mi = mallinfo();
+						static clock_t s_nCensusAt;
+						static bool s_bCensus;
+						const clock_t nNow = clock();
 						printf("[res] fail %s arena=%d free=%d brk=%p\n", pData->GetName(),
 						       mi.arena, mi.fordblks, sbrk(0));
-						Ps2MemCensus();
+						// ~13 ms and a dozen lines: not for every failure.
+						if (!s_bCensus || nNow - s_nCensusAt > 10 * CLOCKS_PER_SEC)
+						{
+							s_bCensus = true;
+							s_nCensusAt = nNow;
+							Ps2MemCensus();
+						}
 					}
-#endif
+					// Nothing was loaded, so nothing stays locked. The count
+					// used to stay at 1 without data: every later lock took the
+					// resource for loaded and got NULL, so one short shortage
+					// of memory lost a sound for the rest of the mission
+					// (run 328: abyss1, windstil, waterlp1).
+					pData->m_nUserLockCount = 0;
+					pResControl->Release();
+					return nullptr;
+#else
 					CriticalMsg1("Failed to load resource data %s", pData->GetName());
+#endif
 				}
 
 				m_pResStats->LogStatRes(pResource, eResourceStats::NewLoad);
@@ -1414,6 +1436,11 @@ void* cResMan::DoLockResource(IRes* pResource, cResourceTypeData* pData)
 
 void cResMan::DoUnlockResource(cResourceTypeData* pData)
 {
+#ifdef DARK_PLATFORM_PS2
+	// A caller that unlocks what it failed to lock (see DoLockResource).
+	if (!pData->m_nUserLockCount && !pData->m_pData)
+		return;
+#endif
 	if (!pData->m_nUserLockCount)
 		CriticalMsg1("Lock count 0 during Unlock of %s", pData->GetName());
 

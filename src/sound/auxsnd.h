@@ -36,6 +36,18 @@ CreateNRezStreamedSoundSource( ISndMixer           *pMixer,          // your mix
                                void                *pEndCBData,      // data for endCB
                                ISndSource          **ppSndSrc );       // handle to the sound source
 
+#ifdef DARK_PLATFORM_PS2
+ISndSample *
+CreateNRezStreamedSoundSourceLooped( ISndMixer           *pMixer,
+                                     IRes                *pRez,
+                                     SndEndCallback      endCB,
+                                     void                *pEndCBData,
+                                     ISndSource          **ppSndSrc,
+                                     int                 nLoops,        // 0: endless
+                                     SndPlaylistCallback loopCB,
+                                     void                *pLoopCBData );
+#endif
+
 ISndSample*
 CreateSongSoundSource ( ISndMixer           *pMixer,
                         uint32              numSegments,

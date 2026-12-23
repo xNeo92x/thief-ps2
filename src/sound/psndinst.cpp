@@ -1438,6 +1438,15 @@ void cPropSndInst::ResolveDeferredSounds(ObjID hearingObj)
                      delete pPlayerSoundList->Remove(pPlayerSoundList->GetFirst());
                      pPlayerSoundList->Append(pSoundInfo);
 
+#ifdef DARK_PLATFORM_PS2
+                     // Its data did not load a moment ago (out of memory).
+                     // Prioritize would first bump another sound for it, and
+                     // that one would be back the next frame: 13-15 fps until
+                     // the end of run 328.
+                     if (SFX_Failed_Recently(pSoundInfo->SampleName))
+                        continue;
+#endif
+
                      // Try to start up the sound again
                      if (g_pPropSnd->Prioritize(pPlayerSoundList) == PRIORITY_RES_OK)
                      {

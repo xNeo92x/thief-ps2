@@ -33,6 +33,9 @@ enum eMemoryAccess
 struct sCpuState
 {
    uint32_t reg[kRegisterCount];
+   // For the fast core (osm32fast.cpp): always zero; an address and a value on
+   // their way from one operation to the next.
+   uint32_t scratch[4];
    uint32_t eip;
    uint32_t eflags;
    double x87[8];
@@ -74,9 +77,33 @@ public:
    // The readable bytes from address to the end of its page, for bulk reads
    // such as strings; null (and 0) if the page is not readable.
    const uint8_t *ReadSpan(uint32_t address, uint32_t *length) const;
+   // The page at a page's address, to run code from; null if it may not be.
+   const uint8_t *CodePage(uint32_t address) const;
 
    // Host bytes behind committed pages and page tables.
    size_t CommittedBytes() const { return m_committed; }
+
+   // For the fast core: where recently used pages are in host memory. The tag
+   // is the guest address of the page, so an unaligned access never matches.
+   struct sLook
+   {
+      uint32_t tag;
+      uintptr_t add;            // host address - guest address
+   };
+   enum
+   {
+      kLookSize = 64,           // entries for reads, then as many for writes
+      kNoTag = 0xffffffffu
+   };
+   const sLook *Look() const { return m_look; }
+   // An access the table does not know. False: the access is to be left to
+   // the plain core (a fault, or a write to a page with decoded code).
+   bool ReadMiss(uint32_t address, unsigned size, uint32_t *value);
+   bool WriteMiss(uint32_t address, unsigned size, uint32_t value);
+   // Code of this page was decoded: a write to it drops all decoded blocks.
+   void MarkDecoded(uint32_t address);
+   unsigned CodeId() const { return m_codeId; }
+   void SetCodeId(unsigned id) { m_codeId = id; }
 
 private:
    enum
@@ -86,6 +113,7 @@ private:
       kTableBits = 10,
       kTableSize = 1 << kTableBits,
       kDirectorySize = 1 << (32 - kPageBits - kTableBits),
+      kDecoded = 0x40,
       kMapped = 0x80
    };
 
@@ -102,17 +130,34 @@ private:
                  std::string *error) const;
    bool WriteSlow(uint32_t address, const uint8_t *bytes, unsigned size,
                   std::string *error);
+   void ForgetPages();          // empties the table and drops decoded code
 
    sTable *m_tables[kDirectorySize];
    size_t m_committed;
    mutable uint32_t m_fetchPage;
    mutable const uint8_t *m_fetchBase;
+   sLook m_look[2 * kLookSize];
+   unsigned m_codeId;           // of the decoded blocks, 0 = none
 };
+
+// The fast core (osm32fast.cpp): 0 = every instruction by cCpu::Step.
+extern int g_osmFast;
+struct sOsmFastStats
+{
+   unsigned blocks, instructions;   // decoded so far
+   unsigned drops;                  // how often all blocks were dropped
+   unsigned mostOps;                // most room in use
+};
+extern sOsmFastStats g_osmFastStats;
+void DropDecodedBlocks();
+unsigned NewCodeId();               // 0: none left
+void FreeCodeId(unsigned id);
 
 class iHostCalls
 {
 public:
    virtual ~iHostCalls() {}
+   // Never true for an address in guest memory that can be executed.
    virtual bool Handles(uint32_t address) const = 0;
    virtual bool Invoke(uint32_t address, sCpuState *state, cMemory *memory,
                        std::string *error) = 0;
@@ -157,7 +202,12 @@ public:
    const cMemory &Memory() const { return m_memory; }
    sCpuState &State() { return m_state; }
    const sCpuState &State() const { return m_state; }
-   void SetHostCalls(iHostCalls *host) { m_host = host; }
+   void SetHostCalls(iHostCalls *host)
+   {
+      if (m_memory.CodeId())
+         DropDecodedBlocks();
+      m_host = host;
+   }
 
    bool Push32(uint32_t value, std::string *error);
    bool Pop32(uint32_t *value, std::string *error);
@@ -172,6 +222,15 @@ private:
       unsigned reg;
       uint32_t address;
    };
+
+   eRunResult RunPlain(uint32_t stopAddress, uint64_t instructionLimit,
+                       std::string *error);
+   eRunResult RunFast(uint32_t stopAddress, uint64_t instructionLimit,
+                      std::string *error);
+   int FastLoop(const uint32_t *stopAddress, int *left, std::string *error);
+   uint32_t FastFlags(unsigned kind, uint32_t fr, uint32_t fa,
+                      uint32_t fb) const;
+   void AddFaultContext(uint32_t instructionAddress, std::string *error) const;
 
    bool Fetch8(uint8_t *value, std::string *error);
    bool Fetch16(uint16_t *value, std::string *error);

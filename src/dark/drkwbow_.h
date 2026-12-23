@@ -20,6 +20,7 @@ enum ePlayerBowSkill
    kPBS_Relax,
    kPBS_Begin,
    kPBS_End,
+   kPBS_Ready,
    kPBS_NumSkills,
 };
 

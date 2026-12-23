@@ -47,10 +47,10 @@ cSndSegment::cSndSegment( void )
 cSndSegment::~cSndSegment( void )
 {
    if ( mpInBuffer != NULL ) {
-      delete mpInBuffer;
+      delete [] mpInBuffer;
    }
    if ( mpOutBuffer != NULL ) {
-      delete mpOutBuffer;
+      delete [] mpOutBuffer;
    }
    mSegsDestroyed++;
 }

@@ -38,6 +38,7 @@
 #include <mixerlck.h>
 #include <mprintf.h>
 #include <stdio.h>
+#include "ps2_mix.h"
 
 #define IS_STREAM  (mStateFlags & kSndFlagStream)
 #define IS_LOOP    (mStateFlags & kSndFlagLooped)
@@ -65,8 +66,10 @@ static volatile unsigned g_sndMixCycles;   // EE cycles in MixChunk
 static volatile int g_sndLive, g_sndBufBytes, g_sndBufMax;   // [mem] snd: live samples, buffer bytes
 static inline unsigned SndCycles(void)
 {
-   unsigned c;
+   unsigned c = 0;
+#ifdef _EE   // (the PC test of this file has no such counter)
    __asm__ volatile("mfc0 %0, $9" : "=r"(c));
+#endif
    return c;
 }
 const int kMixerStackSize = 16 * 1024;
@@ -95,6 +98,41 @@ sSndVector Cross(const sSndVector &a, const sSndVector &b)
    r.y = a.z * b.x - a.x * b.z;
    r.z = a.x * b.y - a.y * b.x;
    return r;
+}
+
+// Buffers for the samples and the streams' rings. From the heap these 10-90
+// KB blocks came and went with every sound and helped to cut it up, and a
+// sound that found no block stayed silent (run 327). Used under the mixer
+// lock.
+const uint32 kSlotBytes = 22528;   // 0.51 s of 16-bit mono at 22050 Hz
+const int kSlots = 10;             // further voices take heap blocks
+uint8 g_slots[kSlots][kSlotBytes] __attribute__((aligned(64)));
+bool g_slotUsed[kSlots];
+int g_slotsUsed, g_slotsMax, g_slotMisses;   // TEMP: [mem] snd
+
+uint8 *AllocBuffer(uint32 bytes)
+{
+   if (bytes <= kSlotBytes)
+      for (int i = 0; i < kSlots; ++i)
+         if (!g_slotUsed[i])
+         {
+            g_slotUsed[i] = true;
+            if (++g_slotsUsed > g_slotsMax) g_slotsMax = g_slotsUsed;
+            return g_slots[i];
+         }
+   ++g_slotMisses;
+   return static_cast<uint8 *>(std::malloc(bytes ? bytes : 1));
+}
+
+void FreeBuffer(uint8 *buffer)
+{
+   if (buffer >= g_slots[0] && buffer < g_slots[0] + sizeof(g_slots))
+   {
+      g_slotUsed[(buffer - g_slots[0]) / kSlotBytes] = false;
+      --g_slotsUsed;
+   }
+   else
+      std::free(buffer);
 }
 }
 
@@ -174,6 +212,7 @@ public:
    STDMETHOD_(void, SetPan)(int32 pan);
    STDMETHOD_(void, SetFrequency)(uint32 frequency);
    STDMETHOD_(uint32, AvailToWrite)(void);
+   uint32 FillNow(void);
    STDMETHOD_(void, CheckStream)(void);
    STDMETHOD_(BOOL, BufferReady)(uint32 len);
    STDMETHOD_(eSndError, LoadBufferIndirect)(SndLoadFunction loader, void *data, uint32 len);
@@ -246,7 +285,6 @@ private:
    uint32 FrameBytes() const { return mBytesPerSample ? mBytesPerSample : 1; }
    void UpdateGains(void);
    void Write(const void *data, uint32 len);
-   void Fetch(uint32 offset, int32 &left, int32 &right) const;
 };
 
 BOOL SndCreatePs2Mixer(ISndMixer **mixer, IUnknown *outer)
@@ -418,9 +456,12 @@ extern "C" void Ps2SndCensus(void)
 {
    uint32 made = 0, destroyed = 0;
    Ps2SndSrcCounts(&made, &destroyed);
-   printf("[mem] snd samples=%d created=%u sources=%u buffers=%dK max=%dK\n", g_sndLive, g_sndSamples,
-          (unsigned)(made - destroyed), g_sndBufBytes >> 10, g_sndBufMax >> 10);
+   printf("[mem] snd samples=%d created=%u sources=%u buffers=%dK max=%dK slots=%d max=%d of %d, heap blocks=%d\n",
+          g_sndLive, g_sndSamples, (unsigned)(made - destroyed), g_sndBufBytes >> 10, g_sndBufMax >> 10,
+          g_slotsUsed, g_slotsMax, kSlots, g_slotMisses);
    g_sndBufMax = g_sndBufBytes;
+   g_slotsMax = g_slotsUsed;
+   g_slotMisses = 0;
 }
 
 extern "C" void Ps2SndReport(void)
@@ -492,20 +533,20 @@ STDMETHODIMP_(ISndSample *) cPs2SndMixer::CreateRawSample(
    // auxsnd's CreateMemSoundSource) were allocated whole, ~650 KB of PCM for
    // a 15 s voice-over line, on a heap that runs near its limit in missions.
    // A failed allocation left the line silent and its schema never ended, so
-   // the training's voice-over manager waited forever. Sounds longer than
-   // 2 s play from a 1 s ring like the aux streams: the source refills it
-   // (CheckStream) and ends it with a zero-length load at the playlist end.
-   // Looped ones (CreateMemSoundSourceLooped) already were streams, but with
-   // a ring as long as the whole sound (outdoor ambience: 200-400 KB each).
+   // the training's voice-over manager waited forever. What does not fit a
+   // buffer slot plays from a ring of that size, like every stream: the
+   // source refills it (CheckStream) and ends it with a zero-length load at
+   // the playlist end. Looped ones (CreateMemSoundSourceLooped) already were
+   // streams, but with a ring as long as the whole sound (outdoor ambience:
+   // 200-400 KB each).
    if ((flags == kSndSampleNormal || flags == kSndSampleStream) && data == NULL &&
        attribs != NULL)
    {
       const uint32 fb = (attribs->bitsPerSample / 8) * attribs->nChannels;
-      const uint32 ring = fb * attribs->sampleRate;   // 1 s
-      if (ring >= 4096 && len > 2 * ring)
+      if (fb != 0 && (flags == kSndSampleStream || len > kSlotBytes))
       {
          flags = kSndSampleStream;
-         len = ring;
+         len = kSlotBytes / fb * fb;
       }
    }
    cPs2SndSample *sample = new cPs2SndSample(this, flags);
@@ -587,7 +628,7 @@ BOOL cPs2SndSample::MakeAudible(void)
       return FALSE;
    }
    mDataLen = mBufferLen;
-   mData = static_cast<uint8 *>(std::malloc(mDataLen ? mDataLen : 1));
+   mData = AllocBuffer(mDataLen);
    if (mData == NULL)
    {
       printf("[snd] no memory for %u sample bytes\n", (unsigned)mDataLen);   // TEMP
@@ -618,8 +659,10 @@ void cPs2SndSample::LLRelease(void)
 {
    mVoiceActive = false;
    if (mData != NULL)
+   {
       g_sndBufBytes -= (int)mDataLen;   // TEMP
-   std::free(mData);
+      FreeBuffer(mData);
+   }
    mData = NULL;
    mDataLen = mQueuedBytes = mWritePos = 0;
 }
@@ -629,7 +672,7 @@ eSndError cPs2SndSample::LLStart(void)
    if (mData == NULL)
       return kSndUnknownError;
    if (fnFillCB != NULL && AvailToWrite() != 0)
-      fnFillCB(this, mpFillCBData, AvailToWrite());
+      fnFillCB(this, mpFillCBData, FillNow());
    if (mInitBuffPos != -1)
    {
       SetPosition(static_cast<uint32>(mInitBuffPos));
@@ -643,7 +686,7 @@ eSndError cPs2SndSample::LLStart(void)
 void cPs2SndSample::LLUnMute(void)
 {
    if (MakeAudible() && fnFillCB != NULL)
-      fnFillCB(this, mpFillCBData, AvailToWrite());
+      fnFillCB(this, mpFillCBData, FillNow());
 }
 
 void cPs2SndSample::LLSetPosition(uint32 frame)
@@ -759,6 +802,23 @@ STDMETHODIMP_(uint32) cPs2SndSample::AvailToWrite(void)
    return freeBytes > 4 ? freeBytes - 4 : 0;
 }
 
+// How much to put into the buffer at once: a quarter of a second, or half of
+// the room when the ring runs low (long frames). Filling all of it at the
+// start decoded a whole second and read two pieces of the archive in one
+// frame (~6 ms); the next frames do the rest now.
+uint32 cPs2SndSample::FillNow(void)
+{
+   const uint32 available = AvailToWrite();
+   if (!IS_STREAM)
+      return available;
+   // Never 0 with room left: a fill of 0 bytes means the end of the stream.
+   uint32 bytes = static_cast<uint32>(mAttribs.sampleRate) / 4 * FrameBytes();
+   if (bytes < available / 2) bytes = available / 2;
+   if (bytes < 1024) bytes = 1024;
+   bytes &= ~static_cast<uint32>(3);
+   return bytes < available ? bytes : available;
+}
+
 STDMETHODIMP_(BOOL) cPs2SndSample::BufferReady(uint32 len)
 {
    return len == 0 || (mData != NULL && len <= AvailToWrite());
@@ -805,20 +865,21 @@ STDMETHODIMP_(eSndError) cPs2SndSample::LoadBufferIndirect(
       mLastWrite = len;
       return kSndOk;
    }
-   // Streams: decode into a bounce buffer then copy into the ring, since the
-   // write may wrap.
-   static uint8 *bounce = NULL;
-   static uint32 bounceLen = 0;
-   if (bounceLen < len)
+   // Streams: straight into the ring, in two parts if it wraps. The mixer
+   // thread reads only what mQueuedBytes covers, so it needs no lock while
+   // the loader decodes.
+   while (len > 0)
    {
-      std::free(bounce);
-      bounce = static_cast<uint8 *>(std::malloc(len));
-      bounceLen = bounce ? len : 0;
-      if (!bounce)
-         return kSndUnknownError;
+      const uint32 part = std::min(len, mDataLen - mWritePos);
+      uint8 *dest = mData + mWritePos;
+      void *source = loader(loaderData, dest, part);
+      if (source != dest)
+         std::memcpy(dest, source, part);
+      cMixerAutoLock lock(mpMixer->MutexRef());
+      mWritePos = (mWritePos + part) % mDataLen;
+      mQueuedBytes += part;
+      len -= part;
    }
-   void *source = loader(loaderData, bounce, len);
-   Write(source, len);
    return kSndOk;
 }
 
@@ -854,31 +915,14 @@ STDMETHODIMP_(void) cPs2SndSample::CheckStream(void)
       return;
    }
    const uint32 available = AvailToWrite();
-   // Refill once a quarter of the ring is free (0.25 s of the 1 s aux
-   // streams). Each refill of a streamed sound reads its zip entry
-   // through the IOP; topping up a few hundred bytes every frame made
-   // ~150 small reads a second while speech played (stutter).
+   // Refill once an eighth of the ring is free (~64 ms), which leaves the
+   // rest for a long frame. Reads from the disc do not depend on it: the
+   // archive's read cursors (filestrm.cpp) fetch 8 KB, 0.7 s of ADPCM.
    if (!(mStateFlags & kSndFlagEndOfData) && fnFillCB != NULL && available != 0 &&
-       available >= mDataLen / 4)
-      fnFillCB(this, mpFillCBData, available);
+       available >= mDataLen / 8)
+      fnFillCB(this, mpFillCBData, FillNow());
 }
 
-// offset is a byte offset already wrapped into [0, mDataLen).
-void cPs2SndSample::Fetch(uint32 offset, int32 &left, int32 &right) const
-{
-   const uint8 *p = mData + offset;
-   if (mAttribs.bitsPerSample == 8)
-   {
-      left = (static_cast<int32>(p[0]) - 128) << 8;
-      right = mAttribs.nChannels == 2 ? (static_cast<int32>(p[1]) - 128) << 8 : left;
-   }
-   else
-   {
-      const short *s = reinterpret_cast<const short *>(p);
-      left = s[0];
-      right = mAttribs.nChannels == 2 ? s[1] : left;
-   }
-}
 
 bool cPs2SndSample::Mix(int32 *accum, int frames)
 {
@@ -895,70 +939,41 @@ bool cPs2SndSample::Mix(int32 *accum, int frames)
       return false;
    }
 
-   const int32 gl = mGainL, gr = mGainR, lp = mLowpassCoef;
-   const bool filtered = lp < 32768;
-   const uint64_t step = static_cast<uint64_t>(mStep) << 16;   // 32.32
-   uint32 consumed = 0;   // stream frames consumed this call
    const uint32 fb = FrameBytes();
-   // Stream read base; no modulo in the inner loop (the R5900 divide costs
-   // ~37 cycles and would dominate the mix).
-   uint32 readBase = 0;
-   if (IS_STREAM)
+   sPs2MixVoice voice;
+   voice.data = mData;
+   voice.dataLen = mDataLen;
+   voice.readBase = 0;
+   voice.frames = mFrames;
+   voice.bits = mAttribs.bitsPerSample;
+   voice.channels = mAttribs.nChannels;
+   voice.ring = IS_STREAM != 0;
+   voice.loop = IS_LOOP != 0;
+   if (voice.ring)
    {
-      readBase = mWritePos + mDataLen - mQueuedBytes;
-      if (readBase >= mDataLen) readBase -= mDataLen;
+      voice.readBase = mWritePos + mDataLen - mQueuedBytes;
+      if (voice.readBase >= mDataLen)
+         voice.readBase -= mDataLen;
+      voice.frames = mQueuedBytes / fb;
    }
-   const uint32 queuedFrames = IS_STREAM ? mQueuedBytes / fb : 0;
+   voice.cursor = mCursor;
+   voice.step = mStep;
+   voice.gains.left = mGainL;
+   voice.gains.right = mGainR;
+   voice.gains.lowpass = mLowpassCoef;
+   voice.gains.stateL = mLowpassL;
+   voice.gains.stateR = mLowpassR;
 
-   for (int i = 0; i < frames; ++i)
-   {
-      uint32 frame = static_cast<uint32>(mCursor >> 32);
-      if (IS_STREAM)
-      {
-         if (frame + 1 >= queuedFrames)
-            break;   // starved: wait for the game thread to refill
-      }
-      else if (frame >= mFrames)
-      {
-         if (!IS_LOOP || mFrames == 0)
-         {
-            mVoiceActive = false;
-            break;
-         }
-         mCursor -= static_cast<uint64_t>(mFrames) << 32;
-         frame -= mFrames;
-      }
-      // Linear interpolation between this frame and the next.
-      int32 l0, r0, l1, r1;
-      const uint32 next = IS_STREAM ? frame + 1
-                        : (frame + 1 < mFrames ? frame + 1 : (IS_LOOP ? 0 : frame));
-      uint32 o0 = frame * fb, o1 = next * fb;
-      if (IS_STREAM)
-      {
-         o0 += readBase; if (o0 >= mDataLen) o0 -= mDataLen;
-         o1 += readBase; if (o1 >= mDataLen) o1 -= mDataLen;
-      }
-      Fetch(o0, l0, r0);
-      Fetch(o1, l1, r1);
-      const int32 t = static_cast<int32>((mCursor >> 17) & 0x7fff);   // Q15 fraction
-      int32 l = l0 + (((l1 - l0) * t) >> 15);
-      int32 r = r0 + (((r1 - r0) * t) >> 15);
-      if (filtered)
-      {
-         mLowpassL += ((l - mLowpassL) * lp) >> 15;
-         mLowpassR += ((r - mLowpassR) * lp) >> 15;
-         l = mLowpassL;
-         r = mLowpassR;
-      }
-      // Q15 gain applied per voice: 32 full-scale voices still fit in int32.
-      accum[i * 2] += (l * gl) >> 15;
-      accum[i * 2 + 1] += (r * gr) >> 15;
-      mCursor += step;
-   }
+   // Q15 gain applied per voice: 32 full-scale voices still fit in int32.
+   if (!Ps2MixVoice(accum, frames, voice))
+      mVoiceActive = false;
 
-   if (IS_STREAM)
+   mCursor = voice.cursor;
+   mLowpassL = voice.gains.stateL;
+   mLowpassR = voice.gains.stateR;
+   if (voice.ring)
    {
-      consumed = static_cast<uint32>(mCursor >> 32);
+      const uint32 consumed = static_cast<uint32>(mCursor >> 32);
       const uint32 bytes = std::min(consumed * fb, mQueuedBytes);
       mQueuedBytes -= bytes;
       mPlayedBytes += bytes;

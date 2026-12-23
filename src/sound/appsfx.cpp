@@ -44,6 +44,7 @@
 
 #include <objmedia.h>
 #include <physapi.h>
+#include <ps2zone.h>   // TEMP
 
 ////////////
 // profiling and timers
@@ -379,7 +380,18 @@ BOOL SFXInit(void)
    config_get_int("default_sfx_channels", &sfx_use_channels);
    config_get_int("sfx_channels", &sfx_use_channels);
 
-   
+#ifdef DARK_PLATFORM_PS2
+   // The files come from a PC installation, whose DARK.CFG and cam.cfg say 8.
+   // The PS2 keeps its own value (set in the audio options).
+   sfx_use_channels = SFX_PS2_CHANNELS;
+   config_get_int("ps2_sfx_channels", &sfx_use_channels);
+   if (sfx_use_channels < 4)
+      sfx_use_channels = 4;
+   if (sfx_use_channels > SFX_PS2_CHANNELS)
+      sfx_use_channels = SFX_PS2_CHANNELS;
+   extern void SndSetTypeCaps(int channels);   // psnd.cpp
+   SndSetTypeCaps(sfx_use_channels);
+#endif
 
 #ifndef SHIP
    config_get_int("sfx_channels_override",&sfx_use_channels);
@@ -758,7 +770,7 @@ static void _sfx_free(_sfx *fx, BOOL makeCallback)
 static struct { char name[32]; ulong time; } sfx_failed[SFX_FAILED_SLOTS];
 static int sfx_failed_next;
 
-static BOOL sfx_failed_recently(const char *name)
+BOOL SFX_Failed_Recently(const char *name)
 {
    const ulong now = tm_get_millisec_unrecorded();
    for (int i = 0; i < SFX_FAILED_SLOTS; ++i)
@@ -797,6 +809,7 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
    // together later), because we can't allow the memory to go away while
    // the sound may be playing...
 
+   PS2_ZONE_BEGIN(zs);   // TEMP
    if (fx->pRes==NULL)
    {
       fx->pRes = pResMan->Bind(tmpname, RESTYPE_SOUND, pSoundPath);
@@ -804,21 +817,26 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
    }
 
 #ifdef DARK_PLATFORM_PS2
-   // Long one-shots (speech: 50-400 KB of ADPCM) play from the archive in
-   // parts (the engine's own streamed source, CreateNRezStreamedSoundSource)
-   // instead of being loaded whole. In a mission the heap is full and cut
-   // into pieces after two minutes, and a whole 191 KB voice line found no
-   // block (the training's KE1TR020 was lost, 2026-12-20). Loops keep the
-   // memory path: they replay their data.
-   if (fx->pRes && !(fx->flags & SFXFLG_STREAM) && !(fx->parm.flag & SFXFLG_LOOP) &&
-       !(fx->flags & SFXFLG_ASYNCHWAIT))
+   // Sounds over 24 KB (two seconds and more: speech, ambient loops) play from
+   // the archive in parts instead of being loaded whole. In a mission the heap
+   // is full and cut into pieces after two minutes: a 191 KB voice line found
+   // no block (run 327, KE1TR020), nor did the 73-120 KB loops of the first
+   // outdoor view, which then were tried again every frame (run 328). Shorter
+   // ones (steps, blows) stay in the resource cache for the next time.
+   if (fx->pRes && !(fx->flags & (SFXFLG_STREAM | SFXFLG_ASYNCHWAIT)))
    {
       const long nSize = fx->pRes->GetSize();
-      if (nSize > 48 * 1024)
+      if (nSize > 24 * 1024)
       {
-         printf("[snd] stream from disc: %s (%ld bytes)\n", tmpname, nSize);   // TEMP
+         printf("[snd] stream from disc: %s (%ld bytes%s)\n", tmpname, nSize,
+                (fx->parm.flag & SFXFLG_LOOP) ? ", loop" : "");   // TEMP
          fx->flags |= SFXFLG_STREAM;
          fx->parm.flag |= SFXFLG_STREAM;
+      }
+      else if (SFX_Failed_Recently(tmpname))
+      {
+         fx->pRes->Release();
+         fx->pRes = NULL;
       }
    }
 #endif
@@ -847,6 +865,10 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
             if (fx->pRes->IsAsyncFulfilled())  // can check this outside, too
             {
                fx->pRes->GetAsyncResult(&pSound);
+#ifdef DARK_PLATFORM_PS2
+               if (!pSound)
+                  sfx_failed_note(tmpname);
+#endif
                snd_mprintf(("AsynchFulfill %d: %s (%d)\n",_sfx_get_hnd_from_ptr(fx),tmpname,GetRefCount(fx->pRes)));
                fx->flags&=~SFXFLG_ASYNCHWAIT;
             }
@@ -856,15 +878,10 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
          else
          {
             snd_mprintf(("NormalLock %d: %s (%d)\n",_sfx_get_hnd_from_ptr(fx),tmpname,GetRefCount(fx->pRes)));;
-#ifdef DARK_PLATFORM_PS2
-            if (!sfx_failed_recently(tmpname))
-            {
-               pSound = fx->pRes->Lock();
-               if (!pSound)
-                  sfx_failed_note(tmpname);
-            }
-#else
             pSound = fx->pRes->Lock();
+#ifdef DARK_PLATFORM_PS2
+            if (!pSound)
+               sfx_failed_note(tmpname);
 #endif
          }
 
@@ -882,6 +899,7 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
    else
       Warning(("sfx_start_play: couldn't Prep %s\n", tmpname));
 
+   PS2_ZONE_LAP(zs, "sfx:load");   // TEMP
    if (bHaveDataSource)
    {
 #ifndef SHIP
@@ -893,6 +911,20 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
 #endif
       {
       // Do we want callbacks for looping?
+#ifdef DARK_PLATFORM_PS2
+      if ((fx->parm.flag & SFXFLG_LOOP) && (fx->flags & SFXFLG_STREAM))
+      {
+         fx->pSnd = CreateNRezStreamedSoundSourceLooped(pSndMixer,
+                                              fx->pRes,
+                                              _sfx_end_callback,
+                                              fx,
+                                              &fx->parm.pSndSource,
+                                              fx->parm.num_loops,
+                                              _sfx_loop_callback,
+                                              fx);
+      }
+      else
+#endif
       if (fx->parm.flag & SFXFLG_LOOP)
       {
          fx->pSnd = CreateMemSoundSourceLooped(pSndMixer,
@@ -924,6 +956,7 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
       }
       }
 
+      PS2_ZONE_LAP(zs, "sfx:create");   // TEMP
       if (fx->pSnd)
       {
          NAME_SAMPLE( fx->pSnd, fx->name );
@@ -963,7 +996,9 @@ static bool _sfx_start_play(_sfx *fx, BOOL after_delay)
          // give sample back ptr to us so it can clear happy if play fails
          fx->pSnd->SetData((intptr_t)fx);
          fx->pSnd->SetGroup((uint32) fx->parm.group);
+         PS2_ZONE_LAP(zs, "sfx:setup");   // TEMP
          fx->pSnd->Play();
+         PS2_ZONE_END(zs, "sfx:play");   // TEMP
 
          chanInUse++;  // since we will always hit the appsfx callback now
          

@@ -25,25 +25,31 @@ adapter), not in an emulator.
 | Boot, data from the internal SSD, USB (`mass:/THIEF`) or `host:` | works |
 | Main menu, options, mission briefing | works, 55-60 fps |
 | Menu navigation with the pad (D-pad, stick, Cross/Circle) | works, sliders not yet |
-| Training mission: 3D world, lightmap shadows, HUD | works; start room 60 fps, other rooms 16-55 fps |
+| Training mission: 3D world, lightmap shadows, HUD | works; mostly 54-60 fps, 42-49 in the most expensive scenes |
 | Movement, jumping, crouching, climbing, inventory, map, AI | works |
+| Bow with the pad: L2 raises it, R2 draws, releasing R2 shoots | works |
+| Aim assist for the bow | works |
 | Mission scripts (`.osm`, x86 code) | run in an x86 interpreter |
 | Training mission from start to end (voice-overs, doors, sword, bow, items, rope) | plays through |
-| End of a mission (debrief screen) | crashed so far; a fix is built, not yet tested |
+| End of a mission (debrief screen) | works |
 | Sound and speech | works (software mixer over audsrv) |
 | Movies | skipped |
 | Saves to memory card | not yet |
 
 Known problems:
 
-- The EE has 32 MB for code, data and heap. After a few minutes in a
-  mission the heap is full and fragmented, so some speech lines are lost.
-  A slow leak of small blocks adds to it.
-- The frame rate drops in rooms with much sky and while sound propagates
-  through many rooms. A faster sky is built, not yet tested.
-- Water textures vanish in rectangular blocks for a moment.
-- Thin cracks between polygons while moving; not rechecked since the new
-  world renderer.
+- Restarting the mission from the in-game menu crashed, and the game could
+  not quit cleanly. Both are fixed in the source (build 376), but build 376
+  has only reached the main menu on the console so far.
+- Bright edges between polygons while moving, mostly in dark rooms. Two
+  causes are fixed in build 376, not yet tested on the console.
+- Short hitches when objects are created or deleted, a sound starts or a
+  script runs long: 0-7 frames per minute over 50 ms in the last run
+  (before: 26).
+- The EE has 32 MB for code, data and heap. In the mission only 0.4-1.3 MB
+  stay free, in many pieces.
+- Water textures vanished in rectangular blocks for a moment in an early
+  run; not seen again, but not explained either.
 
 ### How it works
 
@@ -64,11 +70,14 @@ Known problems:
   - The frame is drawn into a 32-bit buffer and copied to a dithered
     16-bit display buffer. Output is 480p for the Retro GEM, or NTSC/PAL.
 - **Scripts**: the mission logic is the original x86 code in the `.osm`
-  modules. `libsrc/script/osm_emu` runs it in an interpreter, with paged
-  guest memory and the engine's script services bridged to the port.
+  modules. `libsrc/script/osm_emu` decodes it once into blocks of simple
+  operations and interprets those, with paged guest memory and the engine's
+  script services bridged to the port.
 - **Platform**: `libsrc/platform/platform_ps2.cpp` covers files on
   `mass:`/`host:`/`cdrom0:`, timers, user settings and logs. The game's
-  `.crf` archives are read through own block buffers instead of stdio.
+  `.crf` archives are read through own block buffers instead of stdio, and
+  by an own IOP module (`src/entry/iop/`) that knows their sectors, so
+  seeks cost nothing.
   `libsrc/input/ps2_gamepad.cpp` reads the pad, and
   `libsrc/sound/ps2_audsrv.cpp` mixes sound. Long sounds play from small
   ring buffers.

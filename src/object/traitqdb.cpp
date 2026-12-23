@@ -16,28 +16,42 @@
 #include <memall.h>
 #include <dbmem.h>   // must be last header! 
 
+//
+// The number of links to concrete objects, which are their archetypes then
+//
+
+static int gConcreteDonorLinks = 0; 
+
+BOOL ObjMayHaveHeirs(ObjID obj)
+{
+   return OBJ_IS_ABSTRACT(obj) || gConcreteDonorLinks > 0; 
+}
+
 //------------------------------------------------------------
 // cMetaPropLinks implementation 
 //
 
 void cMetaPropLinks::AddLink(const sMetaPropLink& link)
 {
-   for (cIter iter = Iter(); !iter.Done(); iter.Next())
+   cIter iter = Iter(); 
+   for (; !iter.Done(); iter.Next())
    {
       // We're bigger than some link 
       if (link.pri > iter.Value().pri)
-      {
-         InsertBefore(iter.Node(),link); 
-         return; 
-      }
+         break; 
 
       // we're already here 
       if (iter.Value().id == link.id)
          return ;
    }
 
-   // We must be last 
-   Append(link); 
+   if (iter.Done())
+      Append(link);    // We must be last 
+   else
+      InsertBefore(iter.Node(),link); 
+
+   if (OBJ_IS_CONCRETE(link.dest))
+      gConcreteDonorLinks++; 
 }
 
 ////////////////////////////////////////
@@ -48,6 +62,8 @@ void cMetaPropLinks::RemoveLink(const sMetaPropLink& link)
    {
       if (iter.Value().id == link.id) 
       {
+         if (OBJ_IS_CONCRETE(iter.Value().dest))
+            gConcreteDonorLinks--; 
          Delete(iter.Node()); 
          break; 
       }
@@ -107,6 +123,7 @@ STDMETHODIMP cMetaPropQDB::Reset(RelationID id)
       delete mObjArray[i];
       mObjArray[i] = NULL;
    }
+   gConcreteDonorLinks = 0; 
 
    return S_OK; 
 }

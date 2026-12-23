@@ -8,7 +8,8 @@ extern cIBInputMapper* g_IB_input_mapper;
 extern cIBVariableManager* g_IB_variable_manager;
 
 static const char* SkipWhiteSpace(const char* str);
-static void GetChunk(char* dest, const char** src, char ch1, char ch2);
+static void GetChunk(char* dest, int size, const char** src, char ch1, char ch2);
+static void CopyText(char* dest, const char* src, size_t size);
 
 cIBVariableManager::cIBVariableManager()
 {
@@ -407,6 +408,11 @@ cleanup:
 
 	FreeTokens(tokens, num_tokens);
 
+	// The lower-case copy of the command was never freed. Every input event
+	// (stick, key, mouse) runs a command: 40-60 blocks a second while
+	// moving, ~115 KB per minute on the PS2 (leak finder, 2026-12-22).
+	delete[] cmd;
+
 	return ret_str;
 }
 
@@ -436,8 +442,7 @@ const char* cIBVariableManager::ProcessCommand(
 {
 	const char* ret_val = nullptr;
 
-	char control[32] = {};
-	strcpy(control, "cmd_line");
+	char control[32] = "cmd_line";
 
 	auto active_toggle = tokens[0][0] == '+' || tokens[0][0] == '-';
 	auto* var = m_vars.Find(&tokens[0][active_toggle ? 1 : 0]);
@@ -445,9 +450,9 @@ const char* cIBVariableManager::ProcessCommand(
 	{
 		if (m_glob_cb)
 		{
-			char str1[128] = {}, str2[128] = {};
+			char str1[1024], str2[1024];
 
-			GlueTokens(str1, tokens, num_tokens);
+			GlueTokens(str1, sizeof(str1), tokens, num_tokens);
 			g_IB_input_mapper->StripControl(str2, str1);
 			return m_glob_cb(str2, nullptr, already_down);
 		}
@@ -457,11 +462,12 @@ const char* cIBVariableManager::ProcessCommand(
 
 	if (num_tokens > 2 && !strcmp(tokens[num_tokens - 2], "control:"))
 	{
-		strcpy(control, tokens[num_tokens - 1]);
+		CopyText(control, tokens[num_tokens - 1], sizeof(control));
 		num_tokens -= 2;
 	}
 
 	char* val = nullptr;
+	size_t val_size = sizeof(var->var.val);
 	if (active_toggle)
 	{
 		auto* channel = var->channels.Find(control);
@@ -471,6 +477,7 @@ const char* cIBVariableManager::ProcessCommand(
 		channel->active = tokens[0][0] == '+';
 		channel->stamp = ++var->stamp;
 		val = channel->val;
+		val_size = sizeof(channel->val);
 	}
 	else
 	{
@@ -492,7 +499,7 @@ const char* cIBVariableManager::ProcessCommand(
 	else if (!strcmp(tokens[1], "toggle"))
 	{
 		if (num_tokens == 3)
-			strcpy(val, atof(val) == 0.0 ? tokens[2] : "0");
+			CopyText(val, atof(val) == 0.0 ? tokens[2] : "0", val_size);
 		else
 			sprintf(val, "%8.8f", 1.0 - std::floor(atof(val) + 0.5));
 	}
@@ -502,7 +509,7 @@ const char* cIBVariableManager::ProcessCommand(
 		if (strcmp(tokens[cur_token], "abs") == 0)
 			++cur_token;
 
-		strcpy(val, tokens[cur_token]);
+		CopyText(val, tokens[cur_token], val_size);
 	}
 
 	tBindAggCallback agg = nullptr;
@@ -517,18 +524,20 @@ const char* cIBVariableManager::ProcessCommand(
 	if (agg)
 	{
 		auto num_chans = var->channels.GetNumNodes();
-		auto* chan_array = new intrnl_var_channel * [num_chans];
+		intrnl_var_channel* few_chans[16];
+		auto** chan_array = num_chans <= 16 ? few_chans : new intrnl_var_channel * [num_chans];
 
 		var->channels.ResetVisited(nullptr);
 		for (int i = 0; i < num_chans; ++i)
 			chan_array[i] = var->channels.GetNextInOrder(nullptr);
 
 		chan_ret = agg(chan_array, num_chans, final_val);
-		delete[] chan_array;
+		if (chan_array != few_chans)
+			delete[] chan_array;
 	}
 
 	if (!chan_ret)
-		strcpy(final_val, var->var.val);
+		CopyText(final_val, var->var.val, sizeof(final_val));
 
 	if (strcmp(var->var.last_val, final_val))
 	{
@@ -609,7 +618,7 @@ const char* cIBVariableManager::AddChannel(const char* const* control)
 		if (num_tokens <= cur_token)
 			sprintf(channel->val, "%8.8f", 0.0);
 		else
-			strcpy(channel->val, tokens[cur_token]);
+			CopyText(channel->val, tokens[cur_token], sizeof(channel->val));
 	}
 
 	channel->context = g_IB_input_mapper->m_context;
@@ -692,7 +701,10 @@ void cIBVariableManager::LoadBndContexted(
 		char unk_EAC40C[32] = {}; // TODO
 		auto* pszPrefix = ppszTokens[0];
 		if (iNumTokens == 0)
+		{
+			FreeTokens(ppszTokens, iNumTokens);
 			continue;
+		}
 
 		for (int i = 0; g_apszBindCmds[i]; ++i)
 		{
@@ -768,32 +780,61 @@ const char* cIBVariableManager::LoadBnd(const char* bnd_filename, const char* pr
 // B3EE18: using guessed type char *off_B3EE18[4];
 
 //----- (008D34EF) --------------------------------------------------------
+// The tokens are collected on the stack and returned in one block (the
+// pointers, then the texts): a command took a pointer array, 32 buffers of
+// 128 bytes and one block per token, and a moved stick runs up to eight of
+// these per frame (~2 ms on the PS2, 2026-12-22). FreeTokens releases it.
+enum { kMaxTokens = 32, kTokenSize = 128 };
+
+static char** MakeTokens(const char (*texts)[kTokenSize], int num)
+{
+	size_t size = (num + 1) * sizeof(char*) + 1;
+	for (int i = 0; i < num; ++i)
+		size += strlen(texts[i]) + 1;
+
+	auto** tokens = reinterpret_cast<char**>(new char[size]);
+	auto* text = reinterpret_cast<char*>(tokens + num + 1);
+	tokens[num] = text;   // one empty token behind the last
+	*text++ = '\0';
+	for (int i = 0; i < num; ++i)
+	{
+		tokens[i] = text;
+		strcpy(text, texts[i]);
+		text += strlen(text) + 1;
+	}
+
+	return tokens;
+}
+
+// strcpy into a field of the given size
+static void CopyText(char* dest, const char* src, size_t size)
+{
+	strncpy(dest, src, size - 1);
+	dest[size - 1] = '\0';
+}
+
 char** cIBVariableManager::Tokenize(const char* cmd, int* num_tokens, int expand_alias)
 {
 	if (!cmd)
 		return nullptr;
 
+	static int depth = 0;   // an alias that names itself never ends
+	char tmp_tokens[kMaxTokens][kTokenSize];
+
 	if (!cmd[0] || cmd[0] == '\r' || cmd[0] == '\n')
 	{
-		auto* tokens = new char* [1];
-		tokens[0] = new char[1];
-		tokens[0][0] = '\0';
+		tmp_tokens[0][0] = '\0';
 		*num_tokens = 1;
 
-		return tokens;
+		return MakeTokens(tmp_tokens, 1);
 	}
-
-	auto tmp_tokens_num = 32;
-	auto* tmp_tokens = new char* [tmp_tokens_num];
-	for (int i = 0; i < tmp_tokens_num; ++i)
-		tmp_tokens[i] = new char[128];
 
 	bool expand_var = false;
 	cmd = SkipWhiteSpace(cmd);
 	int num = 0;
 	char separator = '\0';
 
-	for (int i = 0; i < 32 && cmd[0] && cmd[0] != '\r' && cmd[0] != '\n'; ++i)
+	for (int i = 0; i < kMaxTokens && num < kMaxTokens && cmd[0] && cmd[0] != '\r' && cmd[0] != '\n'; ++i)
 	{
 		if (*cmd == '"')
 		{
@@ -806,7 +847,7 @@ char** cIBVariableManager::Tokenize(const char* cmd, int* num_tokens, int expand
 				break;
 			if (num == 1)
 			{
-				if (strcmp(*tmp_tokens, "bind") && strcmp(*tmp_tokens, "unbind"))
+				if (strcmp(tmp_tokens[0], "bind") && strcmp(tmp_tokens[0], "unbind"))
 					break;
 			}
 			else if (strcmp(tmp_tokens[num - 1], "control:"))
@@ -841,27 +882,20 @@ char** cIBVariableManager::Tokenize(const char* cmd, int* num_tokens, int expand
 					expand_var = 1;
 				}
 			}
-			GetChunk(tmp_tokens[num], &cmd, separator, '\0');
+			GetChunk(tmp_tokens[num], kTokenSize, &cmd, separator, '\0');
 			auto* var = m_vars.Find(tmp_tokens[num]);
-			if (expand_var || expand_alias && var && (var->var.flags & 2) != 0)
+			if ((expand_var || expand_alias && var && (var->var.flags & 2) != 0) && depth < 8)
 			{
 				GetVarVal(tmp_tokens[num], &tmp_tokens[num][expand_var]);
 				int num_expanded_tokens = 0;
+				++depth;
 				auto* expanded_tokens = Tokenize(tmp_tokens[num], &num_expanded_tokens, 1);
+				--depth;
+				if (num_expanded_tokens > kMaxTokens - num)
+					num_expanded_tokens = kMaxTokens - num;
 				for (int j = 0; j < num_expanded_tokens; ++j)
-				{
-					if (j + num < 32)
-					{
-						delete[](&tmp_tokens[j])[num];
-						(&tmp_tokens[j])[num] = expanded_tokens[j];
-					}
-					else
-					{
-						delete[] expanded_tokens[j];
-					}
-				}
-				if (num_expanded_tokens)
-					delete[] expanded_tokens;
+					strcpy(tmp_tokens[num + j], expanded_tokens[j]);
+				FreeTokens(expanded_tokens, num_expanded_tokens);
 				expand_var = 0;
 				num = num + num_expanded_tokens - 1;
 			}
@@ -871,35 +905,28 @@ char** cIBVariableManager::Tokenize(const char* cmd, int* num_tokens, int expand
 	}
 
 	*num_tokens = num;
-	auto* tokens = new char* [num];
-	for (int i = 0; i < num; ++i)
-	{
-		tokens[i] = new char[strlen(tmp_tokens[i]) + 1];
-		strcpy(tokens[i], tmp_tokens[i]);
-	}
 
-	FreeTokens(tmp_tokens, tmp_tokens_num);
-
-	return tokens;
+	return MakeTokens(tmp_tokens, num);
 }
 
-void cIBVariableManager::GlueTokens(char* dest, const char* const* tokens, int num_tokens)
+void cIBVariableManager::GlueTokens(char* dest, size_t size, const char* const* tokens, int num_tokens)
 {
 	*dest = '\0';
 	for (int i = 0; i < num_tokens; ++i)
 	{
+		const auto length = strlen(tokens[i]) + (i != 0 ? 1 : 0);
+		if (length >= size)
+			break;
 		if (i != 0)
 			strcat(dest, " ");
 		strcat(dest, tokens[i]);
+		size -= length;
 	}
 }
 
-void cIBVariableManager::FreeTokens(char** tokens, int num_tokens)
+void cIBVariableManager::FreeTokens(char** tokens, int)
 {
-	for (int i = 0; i < num_tokens; ++i)
-		delete[] tokens[i];
-
-	delete[] tokens;
+	delete[] reinterpret_cast<char*>(tokens);   // one block, see MakeTokens
 }
 
 void cIBVariableManager::TokensToStr(char* str, unsigned int str_len, const char** tokens, int num_tokens)
@@ -911,7 +938,7 @@ void cIBVariableManager::TokensToStr(char* str, unsigned int str_len, const char
 			break;
 
 		strcat(str, tokens[i]);
-		if (i < num_tokens - 1)
+		if (i < num_tokens - 1 && strlen(str) + 1 < str_len)
 			strcat(str, " ");
 	}
 }
@@ -928,15 +955,18 @@ const char* SkipWhiteSpace(const char* str)
 	return str;
 }
 
-void GetChunk(char* dest, const char** src, char ch1, char ch2) // TODO: make src const
+void GetChunk(char* dest, int size, const char** src, char ch1, char ch2) // TODO: make src const
 {
 	char sch;
+	const auto* end = dest + size - 1;
 	while (true)
 	{
 		sch = **src;
 		if (sch == ch1 || sch == ch2 || sch == '=' || sch == '\0' || sch == '\r' || sch == '\n')
 			break;
-		*dest++ = *(*src)++;
+		if (dest < end)
+			*dest++ = sch;
+		++*src;
 	}
 
 	*dest = '\0';

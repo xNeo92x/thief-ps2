@@ -123,6 +123,9 @@ STDMETHODIMP_(IObjectQuery*) cInheritedTrait::GetAllDonors(ObjID obj)
 
 STDMETHODIMP_(IObjectQuery*) cInheritedTrait::GetAllHeirs(ObjID obj , eObjConcreteness which)
 {
+   if (!ObjMayHaveHeirs(obj))
+      return CreateEmptyObjectQuery(); 
+
    // @TODO: make this actually stop when another donor overshadows the property
    IObjectQuery* inner = TraitMan->Query(obj,kTraitQueryAllDescendents); 
    IObjectQuery* outer = new cConcretenessFilterQuery(inner,which);
@@ -478,88 +481,35 @@ cCachedTrait::~cCachedTrait()
 }
 
 //
-// Go ahead and do as much of the first level of the search as you 
-// can, using the cache.  This is particularly useful in the case
-// of a concrete that is not in the cache
+// The donor of an object is the first of its archetype and metaproperties, in
+// order of priority, that has the trait itself or gets it from a donor of its
+// own.  That is the first one cCachedTraitQuery would yield, but found (and
+// cached for every object on the way) without a query. 
 //
-// TRUE means the out param is the donor you're looking for
-//
-// FALSE means donor is the first donor for search
-//
-
-BOOL cCachedTrait::get_cached_donor(ObjID obj, ObjID* donor)
-{
-   BOOL retval = FALSE;
-
-   MetaPropLinks* links = GetObjectMetaPropLinks(obj); 
-   if (!links)
-      return FALSE; 
-
-   MetaPropLinks::cIter iter;
-   for (iter = links->Iter(); !iter.Done(); iter.Next())
-   {
-      ObjID qobj = iter.Value().dest; 
-
-      ObjID cachedonor;
-      ObjID through; 
-      
-      if (IntrinsicTo(qobj))
-      {
-         pCache->SetDonor(obj,ID,qobj,qobj);
-         *donor = qobj;
-         return TRUE;
-      }
-      
-      if (pCache->GetDonor(qobj,ID,&cachedonor,&through))
-      {
-         if (cachedonor == OBJ_NULL)
-            continue;
-         else
-         {
-            *donor = cachedonor; 
-            pCache->SetDonor(obj,ID,*donor,qobj);
-            return TRUE;
-         }
-      }
-      
-      *donor = qobj;
-      return FALSE;
-   }
-   // we got no donors
-   *donor = OBJ_NULL;
-   pCache->SetDonor(obj,ID,OBJ_NULL,OBJ_NULL);
-   return TRUE;
-}
 
 STDMETHODIMP_(ObjID) cCachedTrait::GetDonor(ObjID obj)
 {
    // check the cache first
-   ObjID cachedonor,through;
-   if (pCache->GetDonor(obj,ID,&cachedonor,&through))
-      return cachedonor;
-   
-   // Now check the first level
-   ObjID donor;
-   PS2_ZONE_BEGIN(zt);   // TEMP
-   if (get_cached_donor(obj,&donor))
-   {
-      PS2_ZONE_END(zt, "tc:firstlevel");
+   ObjID donor,through;
+   if (pCache->GetDonor(obj,ID,&donor,&through))
       return donor;
+
+   donor = through = OBJ_NULL; 
+
+   MetaPropLinks* links = GetObjectMetaPropLinks(obj); 
+   if (links)
+   {
+      for (MetaPropLinks::cIter iter = links->Iter(); !iter.Done(); iter.Next())
+      {
+         through = iter.Value().dest; 
+         donor = IntrinsicTo(through) ? through : cCachedTrait::GetDonor(through); 
+         if (donor != OBJ_NULL)
+            break; 
+      }
    }
    
-   // If that fails, do the search
-   ObjID result = OBJ_NULL;
-
-   IObjectQuery* query = GetAllDonors(obj);
-   if (!query->Done()) result = query->Object();
-   if (result == obj)
-   {
-      query->Next();
-      result = (query->Done()) ? OBJ_NULL :query->Object();
-   }
-   SafeRelease(query);
-   PS2_ZONE_END(zt, "tc:search");
-   return result;
+   pCache->SetDonor(obj,ID,donor,donor != OBJ_NULL ? through : OBJ_NULL);
+   return donor;
 }
 
 STDMETHODIMP_(IObjectQuery*) cCachedTrait::GetAllDonors(ObjID obj)
@@ -571,7 +521,7 @@ STDMETHODIMP cCachedTrait::Touch(ObjID obj)
 {
    if (obj == OBJ_NULL) 
       pCache->Flush(FLUSH_ALL_OBJS,ID);
-   else
+   else if (ObjMayHaveHeirs(obj))   // the object is never its own donor
    {
       IObjectQuery* objs = TraitMan->Query(obj,kTraitQueryAllDescendents);
       pCache->FlushObjSet(objs,ID);

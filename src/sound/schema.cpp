@@ -54,6 +54,7 @@
 #ifndef SHIP
 #include <recapi.h>
 #include <dynarray.h>
+#include <ps2zone.h>   // TEMP
 #endif
 
 // Must be last header
@@ -1018,6 +1019,7 @@ int SchemaIDPlay(ObjID schemaID, sSchemaCallParams *pCallParams, void *pData)
    sSchemaLoopParams *pLoopParams;
    sSchemaPlay *pSchemaPlay = NULL;
    int sampleNum;
+   PS2_ZONE_BEGIN(zs);   // TEMP
 
    // setup play stuff
    if ((pSchemaPlay = SchemaPlayAdd(schemaID, pCallParams)) == NULL)
@@ -1039,6 +1041,7 @@ int SchemaIDPlay(ObjID schemaID, sSchemaCallParams *pCallParams, void *pData)
    }
 
    pLoopParams = SchemaLoopParamsGet(pSchemaPlay->schemaID);
+   PS2_ZONE_LAP(zs, "sch:choose");   // TEMP
    
    // play the sample and schedule start of next
    if (SchemaSamplePlayAndSetupNext(schemaID, sampleNum, pSchemaPlay,
@@ -1054,6 +1057,7 @@ int SchemaIDPlay(ObjID schemaID, sSchemaCallParams *pCallParams, void *pData)
       }
    }
 
+   PS2_ZONE_END(zs, "sch:start");   // TEMP
    ConfigSpew("SchemaPlay", ("Starting schema %s (%x)\n", OBJ_NAME(schemaID),pSchemaPlay));
    SchemaSampleListsSpew("SchemaIDPlay");
    SchemaListSpew("SchemaIDPlay");
@@ -1083,7 +1087,9 @@ int SchemaIDPlayLoc(ObjID schemaID, mxs_vector *pLoc, void *pData)
 int SchemaPlay(const Label *schemaName, sSchemaCallParams *pCallParams,
                void *pData)
 {
+   PS2_ZONE_BEGIN(zs);   // TEMP
    ObjID schemaID = SchemaObjFromName(schemaName);
+   PS2_ZONE_END(zs, "sch:name");
 
    if (schemaID == OBJ_NULL)
    {

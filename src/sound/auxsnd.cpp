@@ -24,6 +24,15 @@
 
 #define kAUXSND_SecondsOfBuffer 1.0F
 
+#ifdef DARK_PLATFORM_PS2
+// The PS2 mixer plays streams from buffers of its own and never touches the
+// caller's: 44 KB per stream for nothing, on a heap without such blocks after
+// a few minutes of a mission (run 328 ended in this new[]).
+#define kAUXSND_NewStreamBuffer(size) NULL
+#else
+#define kAUXSND_NewStreamBuffer(size) new char[size]
+#endif
+
 typedef struct _fakeSplicerThingy {
    ISndSource        *pSource;
    SndEndCallback    userCB;
@@ -787,7 +796,7 @@ CreateNRezStreamedSoundSource( ISndMixer           *pMixer,          // your mix
    //  directly to the backend buffer.
    //
    int streamBufSize = (int)(attribs.sampleRate * kAUXSND_SecondsOfBuffer * (attribs.bitsPerSample >> 3));
-   *ppStreamBuffer = new char[streamBufSize];
+   *ppStreamBuffer = kAUXSND_NewStreamBuffer( streamBufSize );
    pSample = ISndMixer_CreateRawSample( pMixer, kSndSampleStream, *ppStreamBuffer,
                                         streamBufSize, totalSamples, &attribs );
    if ( pSample == NULL )
@@ -820,6 +829,131 @@ CreateNRezStreamedSoundSource( ISndMixer           *pMixer,          // your mix
 
    return pSample;
 }
+
+#ifdef DARK_PLATFORM_PS2
+//
+// create a sound source which will play a resource a specified number of
+//  times, read from its archive in parts while it plays: the playlist of
+//  CreateMemSoundSourceLooped with CreateNRezStreamedSoundSource's data op
+//
+// nLoops      # of loops, 0 == infinite (loop counter: gate 0)
+// loopCB      the loop callback (NULL is ok)
+//
+ISndSample *
+CreateNRezStreamedSoundSourceLooped( ISndMixer           *pMixer,
+                                     IRes                *pRez,
+                                     SndEndCallback      endCB,
+                                     void                *pEndCBData,
+                                     ISndSource          **ppSndSrc,
+                                     int                 nLoops,
+                                     SndPlaylistCallback loopCB,
+                                     void                *pLoopCBData )
+{
+#pragma pack(push, 4)
+   struct sLoopList
+   {
+      SSPLSetGate       setGate;
+      SSPLLabel         label;
+      SSPLNRezSingle    data;
+      SSPLCallback      callback;
+      uint32            cbData[sizeof(void *) / sizeof(uint32)];
+      SSPLBranch        branch;
+      SSPLEndList       end;
+   };
+#pragma pack(pop)
+   // the ops follow each other without gaps, as NextSegment steps over them
+   static_assert( sizeof(sLoopList) == sizeof(SSPLSetGate) + sizeof(SSPLLabel) +
+                  sizeof(SSPLNRezSingle) + sizeof(SSPLCallback) + sizeof(void *) +
+                  sizeof(SSPLBranch) + sizeof(SSPLEndList), "gap in the playlist" );
+
+   ISndSample           *pSample;
+   sSndAttribs          attribs;
+   ISndSource           *pSndSrc;
+   sLoopList            *pList;
+   uint32               totalSamples, dummy, rawDataLen, nSamples;
+   void                 *pRawData;
+   fakeSplicerThingy    *pFakeSplicer;
+   char                 tmpBuff[256];
+
+   if ( ppSndSrc != NULL ) {
+      *ppSndSrc = NULL;
+   }
+   if ( pMixer == NULL ) {
+      return NULL;
+   }
+
+   const int len = pRez->GetSize();
+   const int bytesToRead = ( len < (int)sizeof(tmpBuff) ) ? len : (int)sizeof(tmpBuff);
+   if ( pRez->ExtractPartial( 0, bytesToRead - 1, tmpBuff ) != bytesToRead ||
+        SndCrackRezHeader( tmpBuff, bytesToRead, &pRawData, &rawDataLen,
+                           &nSamples, &attribs ) ) {
+      Warning(("error cracking header\n"));
+      return NULL;
+   }
+   if ( attribs.dataType == kSndDataIMAADPCM ) {
+      attribs.dataType = kSndDataPCM;
+      attribs.bitsPerSample = 16;
+   }
+
+   pSndSrc = SndCreateSource( &attribs );
+
+   pList = (sLoopList *)Malloc( sizeof(sLoopList) );
+   memset( pList, 0, sizeof(sLoopList) );
+   pList->setGate.op = plSetGate;
+   pList->setGate.gateNum = 0;
+   pList->setGate.gateValue = nLoops;
+   pList->label.op = plLabel;
+   pList->label.labelNum = 0;
+   pList->data.op = plNRezSingle;
+   pList->data.pRes = pRez;
+   pList->callback.op = plCallback;
+   pList->callback.func = loopCB;
+   pList->callback.nArgs = sizeof(void *) / sizeof(uint32);
+   memcpy( pList->cbData, &pLoopCBData, sizeof(pLoopCBData) );
+   // branch to label 0 if gate var 0 is not 0 after decrementing
+   pList->branch.op = plBranch;
+   pList->branch.labelNum = 0;
+   pList->branch.gateNum = 0;
+   pList->branch.indirect = 0;
+   pList->branch.branchType = SSPLBTDecrementBranchNotZero;
+   pList->end.op = plEndList;
+
+   pSndSrc->SetPlaylist( (uint32 *)pList );
+
+   // find out total #samples in playlist
+   pSndSrc->GetPositions( &dummy, &dummy, &totalSamples );
+
+   pSample = ISndMixer_CreateRawSample( pMixer, kSndSampleStream, NULL,
+                                        attribs.sampleRate * (attribs.bitsPerSample >> 3) * attribs.nChannels,
+                                        totalSamples, &attribs );
+   if ( pSample == NULL ) {
+      pSndSrc->Release();
+      Free( pList );
+      pSndSrc = NULL;
+   } else {
+      // wrap the user end callback in our own
+      pFakeSplicer = (fakeSplicerThingy *) Malloc( sizeof(fakeSplicerThingy) );
+      pFakeSplicer->userCB = endCB;
+      pFakeSplicer->pUserCBData = pEndCBData;
+      pFakeSplicer->pSource = pSndSrc;
+      pFakeSplicer->pPlaylist = (uint32 *)pList;
+      pFakeSplicer->pOwnedData = NULL;
+
+      pSample->RegisterEndCallback( endFakeSplicer, pFakeSplicer );
+      pSample->SetData((intptr_t)pFakeSplicer);
+
+      // connect the sound source to the sample
+      pSndSrc->ConnectToPlayer( pSample );
+   }
+
+   // give app handle to the sound source
+   if ( ppSndSrc != NULL ) {
+      *ppSndSrc = pSndSrc;
+   }
+
+   return pSample;
+}
+#endif
 
 struct sSongSrcSegment
 {
@@ -980,7 +1114,7 @@ CreateSongSoundSource ( ISndMixer           *pMixer,
    //  directly to the backend buffer.
    //
    int streamBufSize = (int)(attribs.sampleRate * kAUXSND_SecondsOfBuffer * (attribs.bitsPerSample >> 3));
-   *ppStreamBuffer = new char[streamBufSize];
+   *ppStreamBuffer = kAUXSND_NewStreamBuffer( streamBufSize );
    pSample = ISndMixer_CreateRawSample( pMixer, kSndSampleStream, *ppStreamBuffer,
                                         streamBufSize, totalSamples, &attribs );
    if ( pSample == NULL )

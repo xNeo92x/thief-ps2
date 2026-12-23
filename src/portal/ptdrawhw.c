@@ -525,11 +525,24 @@ bool portal_is_star_sky_texture(ushort texture_id)
 // ps2_sky_pass draws the cube once, at the same far z, with the z test: it
 // shows exactly where sky polygons left the far z. The world draws back to
 // front and overwrites farther cells, so a sky polygon still hides what lies
-// behind it. !skyz 0 = the engine's way.
+// behind it.
+//
+// The cube is drawn by the port itself (ps2sky.h, lgd3d_ps2_sky_poly): six
+// faces turned with the camera matrix and clipped in floats, with every draw
+// state set for them. The first version drew it through the engine's cell
+// path (setup_cell, r3's and portbg.c's clippers, r3's texture and lgd3d's
+// blend, alpha, level and clip state); it took ~1 ms, bent the pictures (one
+// depth for all corners), and in the training mission the sky was sometimes
+// black (run 329, cause not found). !skyz 2 = that version, 0 = the
+// engine's way.
 int g_ps2SkyZ = 1;
 static int g_ps2SkyMarked, g_ps2SkyPassOn;
 extern void render_background_hack_clipped(int n, r3s_phandle *vlist);   // portbg.c
+extern void r3_ps2_get_o2c(float *m);
+extern float lgd3d_ps2_sky_poly(grs_bitmap *bm, int n, const float *v, float zfar, float wmin);
+extern unsigned lgd3d_ps2_state_bits(void);   // TEMP
 void ps2_world_flush(void);
+#include "ps2sky.h"
 
 static void ps2_sky_mark(int n, r3s_phandle *vl)
 {
@@ -554,22 +567,73 @@ static void ps2_sky_mark(int n, r3s_phandle *vl)
       vl[i]->p.z = zw[i];
       vl[i]->grp.w = zw[i + n];
    }
-   g_ps2SkyMarked = 1;
+   ++g_ps2SkyMarked;
    PS2_ZONE_COUNT("sky:mark", 1);   // TEMP
 }
 
+// TEMP: [sky] lines: every change of the draw state found before the pass
+// (lgd3d_ps2_state_bits; the state no longer matters for !skyz 1, but tells
+// what made the old pass black), and any pass that leaves part of the screen
+// without sky.
+static void ps2_sky_note(unsigned bits, int marks, int faces, int missing, float area)
+{
+   static unsigned last = ~0u;
+   static int prints, passes;
+   const float screen = (float)(grd_bm.w * grd_bm.h);
+   const int part = screen > 0.0f ? (int)(area * 100.0f / screen) : 0;
+   ++passes;
+   if (prints >= 200 || (bits == last && part >= 99 && !missing)) return;
+   if (bits == last && (prints & 7) == 7 && (passes & 31)) return;   // a lasting fault: now and then
+   ++prints;
+   last = bits;
+   printf("[sky] pass %d: state %05x marks=%d faces=%d without texture=%d covers %d%% of %dx%d\n",
+          passes, bits, marks, faces, missing, part, grd_bm.w, grd_bm.h);
+}
+
+static void ps2_sky_pass_engine(void);
+
 // After the cell loop (portal.c): the background cube once, where the sky
-// polygons left the far z. The clip polygon is the whole screen, so the
-// cube's faces take the engine's own clipped path (portbg_clip_sky,
-// post-clip u/v with the half-texel inset) unchanged.
+// polygons left the far z.
 void ps2_sky_pass(void)
+{
+   float cam[12], area = 0.0f;
+   sPs2SkyVert v[PS2_SKY_MAXV];
+   const int marks = g_ps2SkyMarked;
+   int f, n, faces = 0, missing = 0;
+   unsigned bits;
+   if (!marks) return;
+   g_ps2SkyMarked = 0;
+   if (g_ps2SkyZ == 2 || r3_get_space() != R3_PROJECT_SPACE) {
+      ps2_sky_pass_engine();
+      return;
+   }
+   PS2_ZONE_BEGIN(zs);   // TEMP
+   bits = lgd3d_ps2_state_bits();   // TEMP
+   r3_ps2_get_o2c(cam);
+   for (f = 0; f < PS2_SKY_FACES; ++f) {
+      // one percent beyond the screen's edges, so rounding leaves no gap
+      n = ps2_sky_face(f, cam, r3d_glob.x_clip * 1.01f, r3d_glob.y_clip * 1.01f, v);
+      if (n) {
+         const r3s_texture tex = portal_get_texture(BACKHACK_IDX + 1 + f);
+         const float a = tex ? lgd3d_ps2_sky_poly(tex, n, &v[0].x, portal_z_max, portal_w_min) : -1.0f;
+         if (a < 0.0f) ++missing;
+         else { ++faces; area += a; }
+      }
+   }
+   r3d_do_setup = TRUE;   // lgd3d's texture changed behind r3's back
+   ps2_sky_note(bits, marks, faces, missing, area);   // TEMP
+   PS2_ZONE_END(zs, "sky:pass");   // TEMP
+}
+
+// !skyz 2: the pass through the engine's cube. The clip polygon is the whole
+// screen, so the faces take the engine's own clipped path (portbg_clip_sky,
+// post-clip u/v with the half-texel inset) unchanged.
+static void ps2_sky_pass_engine(void)
 {
    r3s_point pts[4];
    r3s_phandle ph[4];
    const fix w = fix_make(grd_bm.w + 2, 0), h = fix_make(grd_bm.h + 2, 0), o = fix_make(-2, 0);
    int z_was, i;
-   if (!g_ps2SkyMarked) return;
-   g_ps2SkyMarked = 0;
    PS2_ZONE_BEGIN(zs);   // TEMP
    memset(pts, 0, sizeof pts);
    for (i = 0; i < 4; ++i) ph[i] = &pts[i];
@@ -1001,6 +1065,57 @@ static int ps2_in_guard(int n, r3s_phandle *vl)
       if (x > gx * z || x < -gx * z || y > gy * z || y < -gy * z) return 0;
    }
    return 1;
+}
+
+// A polygon drawn by the CPU rounds its corners on another way than one drawn
+// by VU1, and r3's clipper cuts its edges at new corners.  Two neighbours of
+// different kind then miss each other by 1/16 pixel, and single pixels along
+// their edge show what lies behind.  So every edge of a CPU polygon moves
+// outward by 2/16 pixel (each corner to where its two edges then meet, at most
+// one pixel away).  The corners are copied: r3's points belong to the whole
+// cell.  Not for translucent polygons.  !widen 0 = as before.
+int g_ps2Widen = 1;
+#define PS2_WIDEN_MAX 40
+#define PS2_WIDEN_BY  ((float)(0x2000 * 480 / 448))   // 480 canvas lines on 448
+#define PS2_WIDEN_LIM 65536.0f
+static r3s_phandle *ps2_widen(int n, r3s_phandle *v)
+{
+   static r3s_point pt[PS2_WIDEN_MAX];
+   static r3s_phandle ph[PS2_WIDEN_MAX];
+   float nx[PS2_WIDEN_MAX], ny[PS2_WIDEN_MAX], area = 0.0f, by;
+   int i, k, last = -1;
+   if (!g_ps2Widen || n < 3 || n > PS2_WIDEN_MAX) return v;
+   for (i = 0; i < n; ++i) {   // edge i, corner i to i+1: its normal, length 1
+      const grs_point *a = &v[i]->grp, *b = &v[i + 1 < n ? i + 1 : 0]->grp;
+      const grs_point *o = &v[0]->grp;
+      const float dx = (float)(b->sx - a->sx), dy = (float)(b->sy - a->sy);
+      const float l = dx * dx + dy * dy;
+      area += (float)(a->sx - o->sx) * dy - (float)(a->sy - o->sy) * dx;
+      if (l > 0.0f) {
+         const float q = 1.0f / sqrtf(l);
+         nx[i] = dy * q; ny[i] = -dx * q; last = i;
+      } else if (last >= 0) {
+         nx[i] = nx[last]; ny[i] = ny[last];   // no length: as the edge before
+      } else
+         nx[i] = ny[i] = 0.0f;
+   }
+   if (last < 0) return v;
+   by = area > 0.0f ? PS2_WIDEN_BY : -PS2_WIDEN_BY;
+   for (i = 0, k = last; i < n; k = i++) {      // k: the edge that ends in corner i
+      const float d = 1.0f + nx[k] * nx[i] + ny[k] * ny[i];
+      const float q = by / (d > 0.0001f ? d : 0.0001f);
+      float mx = (nx[k] + nx[i]) * q, my = (ny[k] + ny[i]) * q;
+      const float ax = fabsf(mx), ay = fabsf(my), m = ax > ay ? ax : ay;
+      if (m > PS2_WIDEN_LIM) {   // a sharp tip: shorter, in the same direction
+         mx *= PS2_WIDEN_LIM / m;
+         my *= PS2_WIDEN_LIM / m;
+      }
+      pt[i] = *v[i];
+      pt[i].grp.sx += (fix)mx;
+      pt[i].grp.sy += (fix)my;
+      ph[i] = &pt[i];
+   }
+   return ph;
 }
 
 // ---- Deferred world polygons -------------------------------------------
@@ -1571,6 +1686,13 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
       info.v0 = (hw.lm_v0 - lt->base_v) * two_to_n(-log_scale_v)
               / portal_worldrep_texture_scale;
 #ifdef DARK_PLATFORM_PS2
+      // a little inside the lightmap's border (porthw.c)
+      info.u0 = (hw.lm_u0 + hw.lm_ou - lt->base_u * hw.lm_su) * two_to_n(-log_scale_u)
+              / (portal_worldrep_texture_scale * hw.lm_su);
+      info.v0 = (hw.lm_v0 + hw.lm_ov - lt->base_v * hw.lm_sv) * two_to_n(-log_scale_v)
+              / (portal_worldrep_texture_scale * hw.lm_sv);
+      info.scale_u *= hw.lm_su;
+      info.scale_v *= hw.lm_sv;
       if (vu_uv) {
          // lightmap u = (u + u0) * scale_u, as ptlgd3d_recalc_uv
          fc[12] = info.scale_u; fc[13] = info.scale_v;
@@ -1609,6 +1731,9 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
          LGD3D_tex_coord **puv2 = uv2_heap ? temp_malloc(n*sizeof(*puv2)) : puv2_stack;
          int i;
 
+#ifdef DARK_PLATFORM_PS2
+         final = ps2_widen(n, final);
+#endif
          for (i=0; i<n; i++) {
             uv2[i].u = final[i]->grp.u;
             uv2[i].v = final[i]->grp.v;
@@ -1677,10 +1802,17 @@ void draw_surface_multitexture(PortalPolygonCore *poly, PortalPolygonRenderInfo 
             }
             temp_free(zw_save);
          }
-         else if (flat_level >= 0 && !star_sky)
+         else if (flat_level >= 0 && !star_sky) {
+#ifdef DARK_PLATFORM_PS2
+            final = ps2_widen(n, final);
+#endif
             draw_flat_lit(hw.tex, n, final, flat_level);
-         else
+         } else {
+#ifdef DARK_PLATFORM_PS2
+            final = ps2_widen(n, final);
+#endif
             r3_draw_poly(n, final);
+         }
       }
    }
 poly_done_multi:
@@ -2493,12 +2625,14 @@ int ps2wr_draw_cell(PortalCell *r, int cell)
          info.scale_v = two_to_n(log_scale_v - hw.lm->hlog);
          info.scale_u *= portal_worldrep_texture_scale;
          info.scale_v *= portal_worldrep_texture_scale;
-         info.u0 = (hw.lm_u0 - q->base_u) * two_to_n(-log_scale_u)
-                 / portal_worldrep_texture_scale;
-         info.v0 = (hw.lm_v0 - q->base_v) * two_to_n(-log_scale_v)
-                 / portal_worldrep_texture_scale;
-         lslo[0] = info.scale_u; lslo[1] = info.scale_v;
-         lslo[2] = info.u0 * info.scale_u; lslo[3] = info.v0 * info.scale_v;
+         // draw_surface_multitexture's (u + u0) * scale_u, multiplied out
+         lslo[0] = info.scale_u * hw.lm_su; lslo[1] = info.scale_v * hw.lm_sv;
+#ifdef RGB_LIGHTING
+         lslo[2] = (hw.lm_u0 + hw.lm_ou - q->base_u * hw.lm_su) * two_to_n(-(hw.lm->wlog - 2));
+#else
+         lslo[2] = (hw.lm_u0 + hw.lm_ou - q->base_u * hw.lm_su) * two_to_n(-hw.lm->wlog);
+#endif
+         lslo[3] = (hw.lm_v0 + hw.lm_ov - q->base_v * hw.lm_sv) * two_to_n(-hw.lm->hlog);
       }
       PS2_ZONE_LAP(zw, "wr:lm");   // TEMP
 defer:

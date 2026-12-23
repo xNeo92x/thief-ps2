@@ -5,6 +5,15 @@
 #include <filepath.h>
 #include <filestrm.h>
 #include <hshsttem.h>
+#include <mprintf.h>
+
+#if defined(DARK_PLATFORM_PS2) && !defined(DARK_LIST_DIRECTORIES)
+#define DARK_LIST_DIRECTORIES
+#endif
+#ifdef DARK_LIST_DIRECTORIES
+#include <dirent.h>
+#include <string.h>
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////
 //
@@ -18,6 +27,7 @@ cDirectoryStorage::cDirectoryStorage(const char* pRawName)
 	m_pSubstorageTable{ new cStorageHashByName{} },
 	m_pStreamTable{ new cStreamHashByName{} },
 	m_Exists{ eExistenceState::kExistenceUnchecked },
+	m_Listing{ eListingState::kNotListed },
 	m_pStoreManager{ nullptr },
 	m_fFlags{ 0 }
 {
@@ -230,25 +240,84 @@ void cDirectoryStorage::Refresh(BOOL bRecurse)
 {
 	tHashSetHandle hs;
 
-	for (auto* pStream = m_pStreamTable->GetFirst(hs); pStream != nullptr; pStream = m_pStreamTable->GetNext(hs))
+	// From the start each time: the handle dies with the removed entry.
+	while (!m_pStreamTable->IsEmpty())
 	{
+		auto* pStream = m_pStreamTable->GetFirst(hs);
 		m_pStreamTable->Remove(pStream);
-		if (pStream)
-			delete pStream;
+		delete pStream;
 	}
 
-	for (auto* pSubstorage = m_pSubstorageTable->GetFirst(hs); pSubstorage != nullptr; pSubstorage = m_pSubstorageTable->GetNext(hs))
+	while (!m_pSubstorageTable->IsEmpty())
 	{
+		auto* pSubstorage = m_pSubstorageTable->GetFirst(hs);
 		if (bRecurse && pSubstorage->m_pStore)
 			pSubstorage->m_pStore->Refresh(bRecurse);
 
 		m_pSubstorageTable->Remove(pSubstorage);
-		if (pSubstorage)
-			delete pSubstorage;
+		delete pSubstorage;
 	}
 
 	m_Exists = eExistenceState::kExistenceUnchecked;
+	m_Listing = eListingState::kNotListed;
 }
+
+///////////////////////////////////////
+
+#ifdef DARK_LIST_DIRECTORIES
+// Read the names of all files of the directory into the stream table, once.
+// The resource manager asks every directory of its path for every new name
+// with every legal extension, nearly always in vain, and each question is a
+// directory search on the PS2's disc (3 ms on the SSD): starting a sound
+// for the first time held the game up for 40-160 ms. With the listing the
+// answer comes from memory. Files written later (savegames, settings) are
+// not looked up through the storage system.
+void cDirectoryStorage::ListStreams()
+{
+	m_Listing = eListingState::kListingFailed;
+
+	const char* pPathName = m_pFilePath->GetPathName();
+	const size_t length = pPathName ? strlen(pPathName) : 0;
+	if (!length)
+		return;
+
+	// without the closing slash, except behind a device ("host:/")
+	auto* pDirName = static_cast<char*>(Malloc(length + 1));
+	strcpy(pDirName, pPathName);
+	if (length > 1 && pDirName[length - 1] == '/' && pDirName[length - 2] != ':')
+		pDirName[length - 1] = '\0';
+	DIR* pDir = opendir(pDirName);
+	Free(pDirName);
+
+	if (!pDir)
+	{
+		// A directory that is not there has no files; otherwise keep asking
+		// for the single names.
+		if (!Exists())
+			m_Listing = eListingState::kListed;
+		return;
+	}
+
+	int nFiles = 0;
+	while (auto* pFound = readdir(pDir))
+	{
+		if (pFound->d_type == DT_DIR || pFound->d_name[0] == '.')
+			continue;
+		// ISO9660 names carry a version: "DARK.GAM;1"
+		if (auto* pVersion = strrchr(pFound->d_name, ';'))
+			*pVersion = '\0';
+		if (!m_pStreamTable->Search(pFound->d_name))
+			m_pStreamTable->Insert(new cNamedStream{ pFound->d_name, true });
+		++nFiles;
+	}
+	closedir(pDir);
+
+	// An empty answer may also be a device that cannot list: ask by name then.
+	if (nFiles)
+		m_Listing = eListingState::kListed;
+	mprintf("[dir] %s: %d files\n", pPathName, nFiles);   // TEMP
+}
+#endif
 
 ///////////////////////////////////////
 
@@ -285,6 +354,22 @@ BOOL cDirectoryStorage::StreamExists(const char* pName)
 	auto* pEntry = m_pStreamTable->Search(pName);
 	if (pEntry)
 		return pEntry->m_bExists;
+
+#ifdef DARK_LIST_DIRECTORIES
+	// Names with a path in them are not in this directory's listing.
+	if (!strpbrk(pName, "\\/:"))
+	{
+		if (m_Listing == eListingState::kNotListed)
+		{
+			ListStreams();
+			pEntry = m_pStreamTable->Search(pName);
+			if (pEntry)
+				return pEntry->m_bExists;
+		}
+		if (m_Listing == eListingState::kListed)
+			return FALSE;
+	}
+#endif
 
 	auto bExists = false;
 	if (m_pFilePath)

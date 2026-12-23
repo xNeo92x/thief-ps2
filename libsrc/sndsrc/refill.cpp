@@ -108,6 +108,7 @@ cSndSource::ReadData( void    *pDst,
       if ( mResyncNeeded ) {
          mpSrc2->SetPosition( mResyncPos - mSrc2Offset );
       }
+      mResyncNeeded = FALSE;
 
       if ( mpTmpBuffer == NULL ) {
          // allocate a temp buffer for 2nd source
@@ -157,6 +158,8 @@ cSndSource::ReadData( void    *pDst,
 
       return pDst;
    } else {
+      // a player whose buffer wraps reads a second part, which continues here
+      mResyncNeeded = FALSE;
       return pAData;
    }
 }

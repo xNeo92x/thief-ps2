@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <limits>
 
+#include <ps2zone.h>   // TEMP
 #include "ibmapper.h"
 #ifdef DARK_PLATFORM_PS2
 extern "C" FILE *PlatformCachedFopen(const char *path, const char *mode);
@@ -424,11 +427,9 @@ const char* cIBInputMapper::Bind(char** tokens)
 	if (ret_val)
 		return ret_val;
 
+	// The tokens stay as they are: they share one block (Tokenize), and the
+	// caller does not look at the recomposed name.
 	RecomposeControl(m_misc_str, controls, num_controls);
-
-	delete[] tokens[0];
-	tokens[0] = new char[strlen(m_misc_str) + 1] {};
-	strcpy(tokens[0], m_misc_str);
 
 	auto* cmd = m_control_binds.Find(m_misc_str);
 	if (cmd)
@@ -1413,19 +1414,58 @@ int cIBInputMapper::ProcessMouseMove(uiMouseEvent* event)
 	return relative ? 1 : 0;
 }
 
+// " %8.8f" without printf: newlib prints doubles with multi-precision
+// integers, and a moved stick sends up to four values per frame. Rounds as
+// printf does (the product is exact enough: compared for all axis values).
+static void AxisToStr(char* str, double a)
+{
+	const double size = a < 0 ? -a : a;
+	if (!(size < 40.0))
+	{
+		sprintf(str, " %8.8f", a);
+		return;
+	}
+
+	const double scaled = size * 100000000.0;
+	auto digits = static_cast<uint32_t>(scaled);
+	const double rest = scaled - static_cast<double>(digits);
+	if (rest > 0.5 || (rest == 0.5 && (digits & 1)))
+		++digits;
+
+	*str++ = ' ';
+	if (std::signbit(a))
+		*str++ = '-';
+	uint32_t whole = digits / 100000000u;
+	digits -= whole * 100000000u;
+	if (whole >= 10)
+		*str++ = static_cast<char>('0' + whole / 10);
+	*str++ = static_cast<char>('0' + whole % 10);
+	*str++ = '.';
+	for (int i = 7; i >= 0; --i)
+	{
+		str[i] = static_cast<char>('0' + digits % 10);
+		digits /= 10;
+	}
+	str[8] = '\0';
+}
+
 void cIBInputMapper::StripSendDoubleCmd(const char* control, long double a)
 {
-	char str[64] = {};
-	char final[64] = {};
+	char str[64];
+	char final[128 + 64];   // StripControl writes up to 128
 
 	const auto* cmd = m_control_binds.Find(control);
 	if (cmd == nullptr)
 		return;
 
-	sprintf(str, " %8.8f", (double)a);
+	PS2_ZONE_BEGIN(zx);   // TEMP
+	AxisToStr(str, (double)a);
+	PS2_ZONE_LAP(zx, "ax:text");   // TEMP
 	StripControl(final, cmd);
+	PS2_ZONE_LAP(zx, "ax:strip");   // TEMP
 	strcat(final, str);
 	g_IB_variable_manager->Cmd(final, 0);
+	PS2_ZONE_END(zx, "ax:cmd");   // TEMP
 }
 
 int cIBInputMapper::ProcessJoystick(uiJoyEvent* event)

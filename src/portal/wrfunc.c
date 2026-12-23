@@ -110,7 +110,15 @@ int PortalComputeCellFromPoint(mxs_vector *seed_pos)
 }
 
 
-double PortalDistPointFromPlane(PortalPlane *p, Location *loc)
+// In single precision on the PS2: every new location is tested against all
+// planes of its cell, and the EE compares doubles in software.
+#ifdef DARK_PLATFORM_PS2
+typedef float plane_dist;
+#else
+typedef double plane_dist;
+#endif
+
+plane_dist PortalDistPointFromPlane(PortalPlane *p, Location *loc)
 {
    return mx_dot_vec(&p->normal, &loc->vec) + p->plane_constant;
 }
@@ -156,7 +164,7 @@ void PortalMovePointInsideCell(Location *loc)
       p = WR_CELL(cell)->plane_list;
       changed = FALSE;
       for (i=0; i < n; ++i,++p) {
-         double dist = PortalDistPointFromPlane(p, loc);
+         plane_dist dist = PortalDistPointFromPlane(p, loc);
          if (dist < TOO_CLOSE) {
             mx_scale_addeq_vec(vec, &p->normal, (mxs_real)(ADJUST_DIST-dist));
             changed = TRUE;

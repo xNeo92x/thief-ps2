@@ -52,21 +52,50 @@ typedef struct _filename_rec
 } filename_rec;
 
 // Every config variable holds a fixed value buffer. At the PC limit
-// (8 KB) the ~400 variables took 3.2 MB of the PS2's 32 MB; the longest
-// value in the retail config files is about 100 characters.
-#ifdef DARK_PLATFORM_PS2
-#define CONFIG_VAL_CHARS 1024
-#else
+// (8 KB) the ~400 slots of the table took 3.2 MB of the PS2's 32 MB, and
+// 430 KB at 1 KB each; most values are a number. On the PS2 a value is a
+// heap string of its own (as in the engine's older, commented-out code).
+#ifndef DARK_PLATFORM_PS2
 #define CONFIG_VAL_CHARS DARK_LIMIT_RUNTIME_CONFIG_LINE_CHARS
 #endif
 
 typedef struct _config_elem
 {
    char var[VARNAME_LEN+1];
+#ifdef DARK_PLATFORM_PS2
+   char* val;
+#else
    char val[CONFIG_VAL_CHARS];
+#endif
    uint priority;
    filename_rec* origin;
 } config_elem;
+
+#ifdef DARK_PLATFORM_PS2
+// While config_write_file runs, its copy of the table shares the values
+// with the table, and a variable set in between (config_default_writable
+// does so for one undefined by a switch) must not take one away from it.
+static bool g_cfgShared = FALSE;
+#endif
+
+// Stores a value; is_new: the element holds none yet. FALSE when out of
+// memory (an old value then stays).
+static bool config_elem_set_val(config_elem* e, const char* val, bool is_new)
+{
+#ifdef DARK_PLATFORM_PS2
+   const size_t n = strlen(val)+1;
+   char* copy = malloc(n);
+   if (copy == NULL) return FALSE;
+   memcpy(copy,val,n);   // before the free: val may be the old value
+   if (!is_new && !g_cfgShared) free(e->val);
+   e->val = copy;
+#else
+   (void)is_new;
+   strncpy(e->val,val,sizeof(e->val));
+   e->val[sizeof(e->val)-1] = '\0';
+#endif
+   return TRUE;
+}
 
 
 
@@ -171,10 +200,7 @@ errtype config_set_raw_value(const char* var, char* val, uint priority)
    err = hash_lookup(&config_table,&e,(void **)&r);
    if (r == NULL)
    {
-//      e.val = malloc(strlen(val)+1);
-//      strcpy(e.val,val);
-      strncpy(e.val,val,sizeof(e.val));
-      e.val[sizeof(e.val)-1] = '\0';
+      if (!config_elem_set_val(&e,val,TRUE)) return ERR_NOMEM;
       e.priority = priority;
       e.origin = NULL;
       ++g_cfgGen;
@@ -182,18 +208,11 @@ errtype config_set_raw_value(const char* var, char* val, uint priority)
    }
    else
    {
-//      if (strlen(r->val) < strlen(val))
-//      {
-//        free(r->val);
-//         r->val = malloc(strlen(val)+1);
-//      }
       r->priority = r->priority > priority ? r->priority : priority;
       if (r->origin != NULL)
          free_filename_rec(r->origin);
       r->origin = NULL;
-//      strcpy(r->val,val);
-      strncpy(r->val,val,sizeof(r->val));
-      r->val[sizeof(r->val)-1] = '\0';
+      if (!config_elem_set_val(r,val,FALSE)) return ERR_NOMEM;
       return OK;
    }
 }
@@ -323,10 +342,7 @@ errtype config_set_from_file(const char* var, char* val, uint priority, filename
    err = hash_lookup(&config_table,&e,(void **)&r);
    if (r == NULL)
    {
-//      e.val = malloc(strlen(val)+1);
-//      strcpy(e.val,val);
-      strncpy(e.val,val,sizeof(e.val));
-      e.val[sizeof(e.val)-1] = '\0';
+      if (!config_elem_set_val(&e,val,TRUE)) return ERR_NOMEM;
       e.priority = priority;
       e.origin = rec;
       ref_filename_rec(rec);
@@ -335,11 +351,6 @@ errtype config_set_from_file(const char* var, char* val, uint priority, filename
    }
    else
    {
-//      if (strlen(r->val) < strlen(val))
-//      {
-//        free(r->val);
-//         r->val = malloc(strlen(val)+1);
-//      }
       if (r->priority > priority)
          return ERR_NOEFFECT;
       r->priority = priority;
@@ -347,9 +358,7 @@ errtype config_set_from_file(const char* var, char* val, uint priority, filename
          free_filename_rec(r->origin);
       r->origin = rec;
       ref_filename_rec(rec);
-//      strcpy(r->val,val);
-      strncpy(r->val,val,sizeof(r->val));
-      r->val[sizeof(r->val)-1] = '\0';
+      if (!config_elem_set_val(r,val,FALSE)) return ERR_NOMEM;
       return OK;
    }
 }
@@ -391,6 +400,7 @@ errtype config_read_file(const char* fn, uint (*readfunc)(char* var))
 }
 
 static bool config_write_iter_success=FALSE;
+static errtype config_remove(const char* varname, bool free_data);
 
 void config_write_line(int fd, const char* var, char* val, char* com)
 {
@@ -484,8 +494,15 @@ errtype config_write_file(const char* in,writefunc writable)
    strcat(fn,"_");
    strcat(fn,fbuf+1);
    ofd = _open(fn,O_WRONLY|O_CREAT|O_TRUNC,S_IREAD|S_IWRITE);
-   if (ofd == -1) return ERR_FOPEN;
+   if (ofd == -1)
+   {
+      hash_destroy(&seen_vars);
+      return ERR_FOPEN;
+   }
    config_write_iter_success=TRUE;
+#ifdef DARK_PLATFORM_PS2
+   g_cfgShared = TRUE;
+#endif
 
    ifp = fopen(in,"r");
    if (ifp != NULL)
@@ -529,7 +546,9 @@ errtype config_write_file(const char* in,writefunc writable)
              && out->priority != PRIORITY_COMMANDLINE)
          {
             config_write_line(ofd,var,out->val,com);
-            config_unset(var);
+            // Only out of the table: the copy in seen_vars, which becomes
+            // the table again below, still points to its value and origin.
+            config_remove(var,FALSE);
             last_was_blank = FALSE;
          }
          else
@@ -557,6 +576,9 @@ errtype config_write_file(const char* in,writefunc writable)
    hash_destroy(&config_table);
    hash_copy(&config_table,&seen_vars);
    hash_destroy(&seen_vars);
+#ifdef DARK_PLATFORM_PS2
+   g_cfgShared = FALSE;
+#endif
    if (config_write_iter_success)
    {
 	   remove(in);
@@ -785,6 +807,11 @@ errtype config_parse_commandline(int argc, const char* argv[], bool (*do_switch)
 
 errtype config_unset(const char* varname)
 {
+   return config_remove(varname,TRUE);
+}
+
+static errtype config_remove(const char* varname, bool free_data)
+{
    config_elem e;
    config_elem *r;
    strncpy(e.var,varname,VARNAME_LEN+1);
@@ -797,10 +824,15 @@ errtype config_unset(const char* varname)
       return -1;
    }
 
-//   if (r != NULL)
-//      free(r->val);
-   if (r->origin != NULL)
-      free_filename_rec(r->origin);
+   if (free_data)
+   {
+#ifdef DARK_PLATFORM_PS2
+      free(r->val);
+      r->val = NULL;
+#endif
+      if (r->origin != NULL)
+         free_filename_rec(r->origin);
+   }
    ++g_cfgGen;
    return hash_delete(&config_table,&e);
 }
@@ -813,7 +845,12 @@ bool config_shutdown_iter(void* elem, void* data)
    void* dummy = data;
    data = dummy;
 #endif // NO_DUMMIES
-//   free(e->val);
+#ifdef DARK_PLATFORM_PS2
+   free(e->val);
+   e->val = NULL;
+#else
+   (void)e;
+#endif
    return FALSE;
 }
 

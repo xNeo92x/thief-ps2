@@ -358,7 +358,14 @@ extern "C"  {
 
 //	These routines are in exit.c, and handle exit functions.
 
-void Exit(int errcode, const char *msg);	// shut down with msg
+void Exit(int errcode, const char *msg)	// shut down with msg
+#ifdef DARK_PLATFORM_PS2
+	// The C library ends the program with the system's Exit().  This one had
+	// taken its place, so exit() called itself until the stack had run
+	// through the heap.
+	__asm__("lg_Exit")
+#endif
+	;
 #define AtExit(func) atexit(func);	// add func to atexit list
 void PrintExitMsg();						// prints exit message
 

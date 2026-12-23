@@ -17,6 +17,10 @@ typedef struct hw_render_info {
    float lm_u0, lm_v0;           // offset within lm to start of lightmap
                                  // always at least 0.5 to facilitate bilinear
                                  // filtering
+#ifdef DARK_PLATFORM_PS2
+   float lm_su, lm_sv;           // texel r of the lightmap (0..w-1) is read at
+   float lm_ou, lm_ov;           // lm_u0 + lm_ou + r * lm_su (see porthw.c)
+#endif
    int flags;
    int mip_level;
 } hw_render_info;

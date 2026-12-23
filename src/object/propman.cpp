@@ -17,6 +17,7 @@
 #include <iobjed.h>
 #include <propknow.h>
 #include <tminit.h>
+#include <ps2zone.h>   // TEMP
 
 // Must be last header
 #include <dbmem.h>
@@ -294,7 +295,9 @@ STDMETHODIMP cPropertyManager::Notify(ePropertyNotifyMsg msg, PropNotifyData dat
    
    for (int i = 0; i < propids.Size(); i++)
    {
+      PS2_ZONE_BEGIN(zp);   // TEMP
       props_[propids[i]]->Notify(msg,data); 
+      PS2_ZONE_SLOW(zp, props_[propids[i]]->Describe()->name, 0);   // TEMP
    }
    return S_OK;
 }

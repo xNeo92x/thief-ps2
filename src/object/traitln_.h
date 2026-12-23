@@ -40,6 +40,13 @@ typedef cSimpleDList<sMetaPropLink> MetaPropLinks;
 
 EXTERN MetaPropLinks* GetObjectMetaPropLinks(ObjID obj);
 
+//
+// Can anything inherit from this object?  A concrete one hardly ever is an 
+// archetype; then there is no need to look for its heirs.  
+//
+
+EXTERN BOOL ObjMayHaveHeirs(ObjID obj); 
+
 //------------------------------------------------------------
 // RELATION INITIALIZATION
 //

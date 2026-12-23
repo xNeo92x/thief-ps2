@@ -409,10 +409,7 @@ STDMETHODIMP cTraitManager::RemoveObjMetaPropertyPrioritized(ObjID obj, ObjID me
    MetaProps->Remove(id);
 
    // blow out the donor cache
-   Cache->Flush(obj,FLUSH_ALL_TRAITS); 
-   IObjectQuery* oquery = Query(obj,kTraitQueryAllDescendents); 
-   Cache->FlushObjSet(oquery,FLUSH_ALL_TRAITS); 
-   SafeRelease(oquery); 
+   FlushDonors(obj); 
 
    return S_OK;
 }
@@ -581,13 +578,25 @@ STDMETHODIMP cTraitManager::Listen(HierarchyListenFunc func, HierarchyListenerDa
    return S_OK;
 }
 
+//
+// Forget the donors of an object and of everything that inherits from it
+//
+
+void cTraitManager::FlushDonors(ObjID obj)
+{
+   Cache->Flush(obj,FLUSH_ALL_TRAITS); 
+   if (ObjMayHaveHeirs(obj))
+   {
+      IObjectQuery* query = Query(obj,kTraitQueryAllDescendents); 
+      Cache->FlushObjSet(query,FLUSH_ALL_TRAITS); 
+      SafeRelease(query); 
+   }
+}
+
 void cTraitManager::SendListenMessage(int kind, ObjID obj, ObjID donor)
 {
    // First, blow out the donor cache
-   Cache->Flush(obj,FLUSH_ALL_TRAITS); 
-   IObjectQuery* query = Query(obj,kTraitQueryAllDescendents); 
-   Cache->FlushObjSet(query,FLUSH_ALL_TRAITS); 
-   SafeRelease(query); 
+   FlushDonors(obj); 
 
    // Now you can send your messages
 

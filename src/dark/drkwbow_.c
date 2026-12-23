@@ -96,5 +96,22 @@ sPlayerSkillFullDesc g_BowSkillDesc[kPBS_NumSkills] = {
       "PlyrBow 7", 
       "bow_end",                   // schema name
    },
+// 7 - FlexBow ready - up with an arrow on it, not drawn: aiming with the
+//     block button (BowAim in drkwbow.cpp, PS2). The pose is that of the end
+//     of aim, held by the flex motion without any flex.
+   {
+      kDMC_PlayerBow, // controller id
+      kTrans_Immediate,
+      { kPBS_Ready, kPBS_Draw, kPBS_Idle, kPBS_Relax }, // connecting skills
+      {                0 // maneuver skill data
+      }, 
+      NULL, 
+      NULL,                   // schema name
+      0, // time to max, for powering reasons
+      0x1800, // mouse speed
+      0, // mouse zone
+      0.6f,  // player slew speed scale
+      0.6f,  // player rotate speed scale
+   },
 };
 

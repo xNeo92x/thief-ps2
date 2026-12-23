@@ -730,7 +730,14 @@ void PhysInit()
    }
 
 
+#ifdef DARK_PLATFORM_PS2
+   // Every move of every object was tested against the world two to four more
+   // times, only to print a warning for the level builders (not in the
+   // retail game's SHIP build either).
+   inworld_checks = config_is_defined("check_in_world");
+#else
    inworld_checks = !config_is_defined("no_check_in_world");
+#endif
 
    InitPhysReports();
 

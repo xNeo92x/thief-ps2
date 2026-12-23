@@ -50,6 +50,9 @@ EXTERN IFloatProperty *g_pSelfIlluminationProp;
 #define PROP_OBJSHAD_NAME "ObjShad"
 
 EXTERN IBoolProperty *g_pObjShadowProp;
+#ifdef DARK_PLATFORM_PS2
+EXTERN BOOL ObjShadowAny(void);   // does any object have it?
+#endif
 
 
 //

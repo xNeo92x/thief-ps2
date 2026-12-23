@@ -24,5 +24,9 @@ EXTERN BOOL g_joystickActive;
 
 // Per-frame maintenance for stateful gamepad movement modes.
 EXTERN void GamepadBindingFrame(void);
+#ifdef DARK_PLATFORM_PS2
+// the view's speed at full deflection of the stick, turns per second
+EXTERN float GamepadLookFullRate(void);
+#endif
 
 #endif

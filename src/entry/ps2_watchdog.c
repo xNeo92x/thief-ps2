@@ -138,10 +138,13 @@ void Ps2FnRingDump(void)
 }
 
 // TEMP: time per loop client (libsrc/darkloop/loopdisp.cpp), in EE cycles.
-#define ZONES 512   // was full at 256 (new zones were silently dropped)
+#define ZONES 768   // ~470 used; a full table drops new zones silently
 static struct { const char *key, *name; uint32_t cycles, calls, dmiss; } g_zones[ZONES];
 
 int g_ps2ZoneOn = 1;
+
+// TEMP: the values at the end of the last frame (Ps2ZoneFrame).
+static uint32_t g_zoneLast[ZONES][2];
 
 void Ps2ZoneAddDm(int slot, int dmiss)
 {
@@ -190,6 +193,23 @@ void Ps2ZoneAddAt(int *slot, const char *name, uint32_t cycles, uint32_t calls)
    g_zones[i].calls += calls;
 }
 
+void Ps2ZoneSlow(const char *name, const void *func, uint32_t cycles)
+{
+   static struct { const void *func; char name[12]; } funcs[64];
+   int i;
+   if (cycles < 294912u / 4) return;
+   if (!name) {
+      for (i = 0; i < 64 && funcs[i].func && funcs[i].func != func; ++i) ;
+      if (i == 64) return;
+      if (!funcs[i].func) {
+         funcs[i].func = func;
+         sprintf(funcs[i].name, "cb:%x", (unsigned)func);
+      }
+      name = funcs[i].name;
+   }
+   Ps2ZoneAdd(name, cycles);
+}
+
 // Called once a second; prints the clients above 5 ms/s every 5 seconds.
 void Ps2ZoneReport(void)
 {
@@ -204,6 +224,7 @@ void Ps2ZoneReport(void)
       if (ms >= 2 || (g_zones[i].cycles == 0 && g_zones[i].calls)) printf(" %s=%u/%u", g_zones[i].name, ms, (unsigned)(g_zones[i].calls / 5));
       g_zones[i].cycles = g_zones[i].calls = 0;
    }
+   memset(g_zoneLast, 0, sizeof(g_zoneLast));
    printf("\n[zdm] D-cache misses/s:");
    for (i = 0; i < ZONES && g_zones[i].name; ++i) {
       if (g_zones[i].dmiss >= 5000) printf(" %s=%u", g_zones[i].name, (unsigned)(g_zones[i].dmiss / 5));
@@ -219,6 +240,11 @@ int __real_sceSifCallRpc(SifRpcClientData_t *cd, int rpc_number, int mode, void 
                          int ssize, void *recvbuf, int rsize, SifRpcEndFunc_t endfunc, void *efarg);
 #define RPC_SLOTS 24
 static struct { void *ra; unsigned calls, cycles; int fn; } g_rpc[RPC_SLOTS];
+static uint32_t g_rpcLast[RPC_SLOTS][2];
+// Files opened (9) and looked for (16, fileXioGetStat) in this frame.
+#define PATHS 12
+static struct { char text[36]; uint32_t cycles; int fn; } g_path[PATHS];
+static unsigned g_paths;
 
 int __wrap_sceSifCallRpc(SifRpcClientData_t *cd, int rpc_number, int mode, void *sendbuf,
                          int ssize, void *recvbuf, int rsize, SifRpcEndFunc_t endfunc, void *efarg)
@@ -226,9 +252,27 @@ int __wrap_sceSifCallRpc(SifRpcClientData_t *cd, int rpc_number, int mode, void 
    void *ra = __builtin_return_address(0);
    uint32_t t0, t1;
    int i, r;
+   int at = -1;
+   if ((rpc_number == 9 || rpc_number == 16) && ssize >= 512 && sendbuf)
+   {
+      // Before the call: the answer lands in the same buffer as the path.
+      if (g_paths < PATHS)
+      {
+         const char *path = (const char *)sendbuf;
+         size_t n = strnlen(path, 511);
+         if (n > sizeof(g_path[0].text) - 1) { path += n - (sizeof(g_path[0].text) - 1); n = sizeof(g_path[0].text) - 1; }
+         at = (int)g_paths;
+         memcpy(g_path[at].text, path, n);
+         g_path[at].text[n] = 0;
+         g_path[at].fn = rpc_number;
+      }
+      ++g_paths;
+   }
    __asm__ volatile("mfc0 %0, $9" : "=r"(t0));
    r = __real_sceSifCallRpc(cd, rpc_number, mode, sendbuf, ssize, recvbuf, rsize, endfunc, efarg);
    __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
+   if (at >= 0)
+      g_path[at].cycles = t1 - t0;
    for (i = 0; i < RPC_SLOTS; ++i)
       if (g_rpc[i].ra == ra || !g_rpc[i].ra)
       {
@@ -252,5 +296,59 @@ void Ps2RpcReport(void)
                 (unsigned)(g_rpc[i].cycles / 295u));
       g_rpc[i].calls = g_rpc[i].cycles = 0;
    }
+   memset(g_rpcLast, 0, sizeof(g_rpcLast));
    printf(" ");
+}
+
+// TEMP: what a long frame was spent on (name=ms/calls, biggest first; the
+// zones nest). Called at every present with the frame's length.
+int g_ps2HitchMs = 50;   // !hitch ms; 0 = off
+
+void Ps2ZoneFrame(unsigned ms)
+{
+   static uint8_t shown[ZONES];
+   int i, n;
+   if (!g_ps2ZoneOn || !g_ps2HitchMs) { g_paths = 0; return; }
+   if (ms >= (unsigned)g_ps2HitchMs)
+   {
+      memset(shown, 0, sizeof(shown));
+      printf("[hitch] %u ms:", ms);
+      for (n = 0; n < 30; ++n)
+      {
+         uint32_t most = 2u * 294912u;
+         int at = -1;
+         for (i = 0; i < ZONES && g_zones[i].name; ++i)
+         {
+            const uint32_t c = g_zones[i].cycles - g_zoneLast[i][0];
+            if (!shown[i] && c >= most && c < 0x80000000u) { most = c; at = i; }
+         }
+         if (at < 0) break;
+         shown[at] = 1;
+         printf(" %s=%u/%u", g_zones[at].name, (unsigned)(most / 294912u),
+                (unsigned)(g_zones[at].calls - g_zoneLast[at][1]));
+      }
+      for (i = 0; i < RPC_SLOTS && g_rpc[i].ra; ++i)
+      {
+         const uint32_t c = g_rpc[i].cycles - g_rpcLast[i][0];
+         if (c >= 2u * 294912u && c < 0x80000000u)
+            printf(" rpc%p/%d=%u/%u", g_rpc[i].ra, g_rpc[i].fn, (unsigned)(c / 294912u),
+                   (unsigned)(g_rpc[i].calls - g_rpcLast[i][1]));
+      }
+      if (g_paths) printf(" files=%u", g_paths);
+      for (i = 0; i < (int)g_paths && i < PATHS; ++i)
+         printf(" %s%s:%u", g_path[i].fn == 16 ? "?" : "", g_path[i].text,
+                (unsigned)(g_path[i].cycles / 294912u));
+      printf("\n");
+   }
+   for (i = 0; i < ZONES && g_zones[i].name; ++i)
+   {
+      g_zoneLast[i][0] = g_zones[i].cycles;
+      g_zoneLast[i][1] = g_zones[i].calls;
+   }
+   for (i = 0; i < RPC_SLOTS && g_rpc[i].ra; ++i)
+   {
+      g_rpcLast[i][0] = g_rpc[i].cycles;
+      g_rpcLast[i][1] = g_rpc[i].calls;
+   }
+   g_paths = 0;
 }

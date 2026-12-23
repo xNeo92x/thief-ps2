@@ -63,6 +63,10 @@
 
 #include <crwpnapi.h>   // kWeaponModeRanged
 
+#ifdef DARK_PLATFORM_PS2
+#include <gamepad.h>
+#endif
+
 // Must be last header
 #include <dbmem.h>
 
@@ -109,7 +113,28 @@ struct cMxsAngvecHack : public mxs_angvec // for watcom compiler bug (toml 08-18
 };
 
 static sPlayerAbilityDesc g_BowAbilityDesc={ {"bowsite"},kDCRTYPE_PlayerBowLimb,kPBS_Begin,kPBS_NumSkills,g_BowSkillDesc};
+#ifdef DARK_PLATFORM_PS2
+EXTERN float g_ElapsedTime; // from plyrvmot.cpp
+
+class cBowAbility : public cPlayerAbility
+{
+public:
+   cBowAbility(const sPlayerAbilityDesc *pDesc) : cPlayerAbility(pDesc) {}
+
+   // The time drives the power of the draw. Until the motion's first frame it
+   // still held that of the pose before, which can have lasted for minutes.
+   virtual void SetupSkill(int skillID)
+   {
+      cPlayerAbility::SetupSkill(skillID);
+      g_ElapsedTime = 0;
+   }
+
+   int Skill() const { return m_CurSkillID; }
+};
+static cBowAbility g_BowAbility(&g_BowAbilityDesc);
+#else
 static cPlayerAbility g_BowAbility(&g_BowAbilityDesc);
+#endif
 
 // OTHER GLOBALS
 static cMxsVectorHack g_ArrowPosStart(0,0,0);
@@ -150,6 +175,36 @@ static void ArrowDecrementSourceAfterFire(void);
 static void RelaxPlayerArmFilter(void);
 
 static LazyAggMember(IObjectSystem) pObjSys;
+
+#ifdef DARK_PLATFORM_PS2
+// Aiming with the block button (L2), as in later games: it raises the bow with
+// an arrow on it and holds it there. The attack button (R2) draws from there
+// and shoots when it is released; then the next arrow goes on and the bow stays
+// up. Letting go of the block button lowers the bow, a drawn one without a
+// shot. The attack button alone still raises, draws and shoots.
+static BOOL g_AimHeld = FALSE;   // the button is down
+static BOOL g_AimDraw = FALSE;   // this draw began with the button down
+static long g_AimLetGo = 0;      // ms since the button was released in a draw
+
+// Released together with the attack button, it must not cost the shot.
+#define AIM_LET_GO_MS 150
+
+// Where the raised bow goes from here: drawn, or held ready.
+static void BowSkillNext(BOOL draw)
+{
+   const int next = draw ? kPBS_Draw : kPBS_Ready;
+
+   g_BowSkillDesc[kPBS_Aim].connect.nextDefault = next;
+   g_BowSkillDesc[kPBS_Aim].connect.nextIfStart = next;
+   g_BowSkillDesc[kPBS_Fire].connect.nextIfStart = next;
+   g_BowSkillDesc[kPBS_Draw].connect.nextIfFinish = kPBS_Fire;
+}
+
+static BOOL BowHasArrows(void)
+{
+   return g_PlayerRealArrowStack != OBJ_NULL && pObjSys->Exists(g_PlayerRealArrowStack);
+}
+#endif
 
 void BowAbilityCallback(int mode, cPlayerAbility **pAbility, void *data)
 {
@@ -373,6 +428,9 @@ BOOL UnEquipBow()
 {
    bow_mprintf(("unequipbow\n"));
    g_PlayerRealArrowStack=OBJ_NULL;
+#ifdef DARK_PLATFORM_PS2
+   g_AimDraw = FALSE;
+#endif
 
    // end state
    gBowWeaponInfo.equip_pending = FALSE;
@@ -500,6 +558,14 @@ BOOL RenockBow(long dt)
       dist=3.0f-dist;
       dist*=dist;
       final_phase=TRUE;
+#ifdef DARK_PLATFORM_PS2
+      if (g_AimHeld && !gBowWeaponInfo.frob_pending)
+      {
+         if (!ArrowExists() && BowHasArrows())
+            ArrowCreate();
+      }
+      else
+#endif
       if (gBowWeaponInfo.frob_pending)
          if (!ArrowExists())  // if we dont have it yet
             if (!ArrowCreate())    // lets nock it
@@ -519,6 +585,14 @@ BOOL DoBowAttack()
       if (ArrowCreate())
       {
          gBowWeaponInfo.bKnocked = TRUE;
+#ifdef DARK_PLATFORM_PS2
+         g_AimDraw = g_AimHeld;
+         g_AimLetGo = 0;
+         BowSkillNext(TRUE);
+         // Still being raised: the draw follows by itself. Started now, it
+         // would freeze the arm half way up.
+         if (g_BowAbility.Skill() != kPBS_Aim)
+#endif
          PlayerStartAction();  // WHY doesnt this start RIGHT AWAY!!! HATE HATE HATE
          WeaponEvent(kStartWindup, PlayerObject(), OBJ_NULL);
          g_ArrowTimePoweringUp = 0;
@@ -574,6 +648,12 @@ BOOL FinishBowAttack()
 
    bow_mprintf(("FBA\n"));
 
+#ifdef DARK_PLATFORM_PS2
+   // The bow was lowered while the button was still down.
+   if (!gBowWeaponInfo.bKnocked && !gBowWeaponInfo.frob_pending)
+      return FALSE;
+#endif
+
    gBowWeaponInfo.bKnocked = FALSE;
 
    if (gBowWeaponInfo.frob_pending)
@@ -593,6 +673,9 @@ BOOL FinishBowAttack()
                if (power < 0.4)
                   power = 0.4f;
                bow_mprintf(("ACTUAL FIRING (%d)",g_ArrowObj));
+#ifdef DARK_PLATFORM_PS2
+               Ps2AimRelease(g_ArrowObj,power);
+#endif
                launchProjectile(PlayerObject(),g_ArrowObj,power,flags,NULL,NULL,NULL);
                TweqProcessAll(g_ArrowObj,kTweqDoActivate);
                g_ArrowRecentlyLaunched=TRUE;
@@ -614,6 +697,19 @@ BOOL FinishBowAttack()
          bow_mprintf(("no raw bow power\n"));
       if (gBowWeaponInfo.frob_pending||gBowWeaponInfo.down_pending)
          bow_mprintf(("finish w/pendings\n"));
+#ifdef DARK_PLATFORM_PS2
+      else if (!fired && g_AimHeld && ArrowExists())
+      {  // let go before it was drawn: back to aiming
+         WeaponEvent(kEndAttack, PlayerObject(), OBJ_NULL);
+         BowSkillNext(FALSE);
+         if (g_BowAbility.Skill() == kPBS_Draw)
+         {
+            ArrowPull(0);
+            g_BowSkillDesc[kPBS_Draw].connect.nextIfFinish = kPBS_Ready;
+            PlayerFinishAction();
+         }
+      }
+#endif
       else
       {
          if (fired)
@@ -627,6 +723,97 @@ BOOL FinishBowAttack()
    return FALSE;
 }
 
+#ifdef DARK_PLATFORM_PS2
+ObjID BowArrow(void)
+{
+   return g_ArrowObj;
+}
+
+BOOL BowAim(BOOL down)
+{
+   if (!down)
+   {
+      const BOOL was = g_AimHeld;
+      g_AimHeld = FALSE;
+      return was;
+   }
+   if (!gBowWeaponInfo.equip_pending &&
+       (!gBowWeaponInfo.equipped || gBowWeaponInfo.unequip_pending))
+      return FALSE;
+   g_AimHeld = TRUE;
+   return TRUE;
+}
+
+BOOL BowIsAiming(float *pPower)
+{
+   *pPower = 0.0f;
+   if (!IsBowEquipped())
+      return FALSE;
+   if (BowGetPower(pPower))
+      return TRUE;
+   const int skill = g_BowAbility.Skill();
+   if (skill == kPBS_Aim || skill == kPBS_Ready)
+      return TRUE;
+   return g_AimHeld && skill == kPBS_Fire;   // the next arrow goes on
+}
+
+// Raises and lowers the bow for BowAim. TRUE: nothing more to do this frame.
+static BOOL BowAimUpdate(long dt)
+{
+   const int  skill = g_BowAbility.Skill();
+   const BOOL up = (skill == kPBS_Aim || skill == kPBS_Ready);
+   const int  mode = GetPlayerMode();
+
+   // A menu can swallow the release of the button.
+   const sGamepadState *pad = GamepadGetState(GamepadGetActiveIndex());
+   if (pad && !pad->buttons)
+      g_AimHeld = FALSE;
+
+   if (gBowWeaponInfo.bKnocked || gBowWeaponInfo.frob_pending)
+   {  // an attack is going on
+      if (!g_AimDraw || g_AimHeld)
+      {
+         g_AimLetGo = 0;
+         return FALSE;
+      }
+      g_AimLetGo += dt;
+      if (g_AimLetGo < AIM_LET_GO_MS || gBowWeaponInfo.frob_pending)
+         return FALSE;
+      g_AimDraw = FALSE;
+      ForceFinishBowAttack(TRUE);
+      return TRUE;
+   }
+
+   if (up)
+   {
+      if (g_AimHeld && mode != kPM_Swim && mode != kPM_Climb &&
+          mode != kPM_BodyCarry && mode != kPM_Dead &&
+          (ArrowExists() || (BowHasArrows() && ArrowCreate())))
+         return TRUE;
+      if (ArrowExists() && !g_StartAwayTime)
+         g_StartAwayTime = 1;       // the arrow goes when the bow is down
+      PlayerFinishAction();
+      return TRUE;
+   }
+
+   if (!g_AimHeld || (mode != kPM_Stand && mode != kPM_Crouch))
+      return FALSE;
+   if (g_ArrowTimeSinceLaunched != 0 && g_ArrowTimeSinceLaunched < RENOCK_TIME_MS)
+      return FALSE;                 // RenockBow is putting the next arrow on
+   if (!BowHasArrows() || !ArrowCreate())
+      return FALSE;
+
+   ClearPlayerArmFilter();
+   g_WobbleRelaxing = FALSE;
+   g_WobbleAmount = 0.0;
+   gBowWeaponInfo.down_pending = FALSE;
+   ArrowPull(0);
+   BowSkillNext(FALSE);
+   PlayerStartAction();
+   return TRUE;
+}
+#endif
+
 // this is from drksloop, and is called every every frame!
 void UpdateBowAttack(long dt)
 {
@@ -634,6 +821,10 @@ void UpdateBowAttack(long dt)
 
    if (IsBowEquipped())
    {
+#ifdef DARK_PLATFORM_PS2
+      if (BowAimUpdate(dt))
+         return;
+#endif
       if (BowGetPower(&power))
       {
 
@@ -660,6 +851,9 @@ void UpdateBowAttack(long dt)
          }
          if (g_ArrowTimePoweringUp > gBowWeaponInfo.CollapseTime)
          {
+#ifdef DARK_PLATFORM_PS2
+            g_AimHeld = FALSE;   // the arms need a rest: aim again to go on
+#endif
             ForceFinishBowAttack(TRUE);
             BowSound("bow_abort_auto");
          }
@@ -671,6 +865,9 @@ void UpdateBowAttack(long dt)
          ZoomController(FALSE,0);
          // in final phase
          if (RenockBow(g_ArrowTimeSinceLaunched))
+#ifdef DARK_PLATFORM_PS2
+            if (!g_AimHeld || !ArrowExists())
+#endif
             if ((!gBowWeaponInfo.frob_pending) && gBowWeaponInfo.down_pending) // and no frob...
             {
                g_ArrowTimeSinceLaunched=0; // hack hack hack

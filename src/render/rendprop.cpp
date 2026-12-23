@@ -187,9 +187,42 @@ sPropertyDesc objshad_render_desc =
 IBoolProperty *g_pObjShadowProp = NULL;
 
 
+#ifdef DARK_PLATFORM_PS2
+// Every ray from an object to a light was cast twice: through the world, and
+// again to ask all objects along it for this property.  No object of Thief
+// Gold has it, so the second ray is only cast once one does.
+static int g_objShadAny = -1;   // -1 = look again
+
+static void LGAPI objshad_listener(sPropertyListenMsg *, PropListenerData)
+{
+   g_objShadAny = -1;
+}
+
+BOOL ObjShadowAny(void)
+{
+   if (g_objShadAny < 0)
+   {
+      sPropertyObjIter iter;
+      ObjID obj;
+      BOOL casts;
+      g_objShadAny = FALSE;
+      g_pObjShadowProp->IterStart(&iter);
+      while (g_pObjShadowProp->IterNextValue(&iter, &obj, &casts))
+         if (casts)
+            g_objShadAny = TRUE;
+      g_pObjShadowProp->IterStop(&iter);
+   }
+   return g_objShadAny;
+}
+#endif
+
 static void ObjShadPropInit(void)
 {
    g_pObjShadowProp = CreateBoolProperty(&objshad_render_desc, OBJSHAD_IMP);
+#ifdef DARK_PLATFORM_PS2
+   g_pObjShadowProp->Listen(kListenPropModify | kListenPropSet | kListenPropUnset | kListenPropLoad,
+                            objshad_listener, NULL);
+#endif
 }
 
 

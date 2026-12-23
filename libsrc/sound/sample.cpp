@@ -176,7 +176,7 @@ cSndSample::~cSndSample()
    //  logging uses the names at dump time, which is long after the
    //  sample is destroyed
 #ifndef DO_TIME_LOGGING
-   delete mpName;
+   delete [] mpName;
 #endif
 }
 

@@ -204,6 +204,10 @@ BOOL location_sees_light(Location *loc, int light_id)
 
       if (PortalRaycast(loc, &p, &dummy, 0))
       {
+#ifdef DARK_PLATFORM_PS2
+         if (!ObjShadowAny())
+            return TRUE;
+#endif
          return ObjRaycastC(loc, &p, &dummy, TRUE,
                         0, 1, g_pObjShadowProp, FALSE) == kObjCastNone;
       }
@@ -592,6 +596,11 @@ float compute_object_lighting(ObjID o)
 
       if (PortalRaycast(loc, &p, &dummy, 0))
       {
+#ifdef DARK_PLATFORM_PS2
+         if (!ObjShadowAny())
+            total += ml_multi_light_on_object(&light_data[i], &loc->vec);
+         else
+#endif
          if (ObjRaycastC(loc, &p, &dummy, TRUE,
                         0, 0, g_pObjShadowProp, FALSE) == kObjCastNone)
             total += ml_multi_light_on_object(&light_data[i], &loc->vec);

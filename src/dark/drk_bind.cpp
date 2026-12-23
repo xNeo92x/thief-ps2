@@ -25,6 +25,9 @@
 #include <playrobj.h>
 #include <weapon.h>
 #include <drkwswd.h>
+#ifdef DARK_PLATFORM_PS2
+#include <drkwbow.h>
+#endif
 
 #include <drkmislp.h>
 #include <drkplinv.h>
@@ -66,6 +69,11 @@ static BOOL disallow_action_and_unwind(void)
 
 static char *BlockProc (const char *, const char *val, BOOL)
 {
+#ifdef DARK_PLATFORM_PS2
+   // The bow has nothing to block with: there the button aims.
+   if (atof (val) != 1.0)
+      BowAim (FALSE);
+#endif
    if (gNoMoveKeys)
      return NULL;
 
@@ -73,6 +81,10 @@ static char *BlockProc (const char *, const char *val, BOOL)
       return NULL;
 
    double dval = atof (val);
+#ifdef DARK_PLATFORM_PS2
+   if (dval == 1.0 && BowAim (TRUE))
+      return NULL;
+#endif
    if (dval == 1.0)
       StartWeaponBlock (PlayerObject (), OBJ_NULL);
    else

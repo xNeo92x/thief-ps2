@@ -51,7 +51,11 @@ extern "C" char g_ps2ExecutableDir[256] = "";
 #define IRX(name) extern "C" unsigned char name##_irx[]; extern "C" unsigned int size_##name##_irx;
 IRX(ps2dev9) IRX(bdm) IRX(bdmfs_fatfs) IRX(ata_bd) IRX(usbd) IRX(usbmass_bd)
 IRX(sio2man) IRX(padman) IRX(libsd) IRX(audsrv) IRX(iomanX) IRX(fileXio)
+IRX(fastfile)
 #undef IRX
+
+// Ps2FastOpen (platform_ps2.cpp) works only with the fastfile module.
+extern "C" bool g_ps2FastFile;
 
 namespace
 {
@@ -87,12 +91,13 @@ void Status(const char *format, ...)
       scr_printf("%s\n", line);
 }
 
-void LoadIrx(const char *name, unsigned char *data, unsigned int size)
+bool LoadIrx(const char *name, unsigned char *data, unsigned int size)
 {
    int result = 0;
    int id = SifExecModuleBuffer(data, size, 0, nullptr, &result);
-   Status("module %-12s %s (id %d, result %d)", name,
-          (id < 0 || result == 1) ? "FAILED" : "ok", id, result);
+   const bool ok = id >= 0 && result != 1;
+   Status("module %-12s %s (id %d, result %d)", name, ok ? "ok" : "FAILED", id, result);
+   return ok;
 }
 
 // Started by ps2link (argv[0] "host:..."): its IOP modules carry host:,
@@ -132,6 +137,7 @@ void InitIop()
    LOAD(bdm);
    LOAD(bdmfs_fatfs);
    LOAD(ata_bd);       // internal SATA/IDE (your SSD)
+   g_ps2FastFile = LOAD(fastfile);   // big archives without FAT seeks
 #undef LOAD
    const int fileXioResult = fileXioInit();
    Status("fileXioInit %s (%d)", fileXioResult >= 0 ? "ok" : "FAILED", fileXioResult);
@@ -318,6 +324,18 @@ int main(int argc, char *argv[])
 }
 
 #endif // _EE || DARK_PLATFORM_PS2
+
+// The last words of a game that cannot go on (out of memory): readable on the
+// screen for half a minute, then the program ends.  No heap is used.
+extern "C" void Ps2FatalScreen(const char *what, unsigned bytes)
+{
+   std::printf("[fatal] %s (%u bytes)\n", what, bytes);
+   init_scr();
+   scr_clear();
+   scr_printf("\n\n\n   Thief cannot go on: %s (%u bytes).\n\n"
+              "   The game ends in 30 seconds.\n", what, bytes);
+   DelayThread(30 * 1000 * 1000);
+}
 
 // For the development command channel (ps2_cmdchan.cpp).
 extern "C" int Ps2LaunchedFromHost(void) { return g_launchedFromHost; }

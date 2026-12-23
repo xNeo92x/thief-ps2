@@ -26,7 +26,10 @@ private:
 	uint32 m_nDataOffset;
 };
 
-class cZipStream : public cCTUnaggregated<IStoreStream, &IID_IStoreStream, kCTU_NoSelfDelete>
+// The last Release deletes the stream. With kCTU_NoSelfDelete each opened
+// resource left its stream, file spec and name behind (~80 bytes, about
+// nine a second in a mission).
+class cZipStream : public cCTUnaggregated<IStoreStream, &IID_IStoreStream, kCTU_Default>
 {
 public:
 	cZipStream(IStore* pStore, cZipStorage* pMaster, cNamedZipStream* pInfo);

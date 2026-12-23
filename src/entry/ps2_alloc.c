@@ -4,8 +4,16 @@
 // (hash set entries, links, strings). newlib's malloc rounds every block up
 // to its minimum chunk and adds a header, which cost ~3 MB of the 32 MB.
 // Requests up to kMaxSmall bytes are served from 8 KB pages, one size class
-// per page, in 8-byte steps and without per-block headers. Everything
-// larger goes to newlib.
+// per page (8-byte steps up to kMaxFine) and without per-block headers.
+// Everything larger goes to newlib.
+//
+// The classes from 256 bytes to 1 KB keep small blocks (palettes, texture
+// records, strings, lists) from lying between the large ones: after six
+// minutes of a mission 1.5 MB were free in 1049 pieces, the largest 53 KB
+// (run 328). In a simulation of such a mission (16 runs) the largest piece
+// left after a cache purge grew from 102 to 146 KB on average, with 551
+// instead of 1546 pieces and 220 KB less free in total. Classes up to 4 KB
+// gave 159 KB, but cost 790 KB.
 //
 // Alignment: slots of a class that is a multiple of 16 are 16-byte
 // aligned; other classes are 8-byte aligned, which is all a type of that
@@ -27,9 +35,16 @@ void __malloc_unlock(struct _reent *);
 
 #define kPageShift 13
 #define kPageSize (1u << kPageShift)
-#define kMaxSmall 256
-#define kClasses (kMaxSmall / 8)
+#define kMaxSmall 1024
+#define kMaxFine 256
+#define kFineClasses (kMaxFine / 8)
+#define kMedClasses 9
+#define kClasses (kFineClasses + kMedClasses)
 #define kRamPages ((32u << 20) >> kPageShift)   // pages covering EE main RAM
+
+// Multiples of 16 of which 25, 21, 18, 16, 14, 12, 10, 9 and 8 fit a page.
+static const uint16_t g_medSize[kMedClasses] = { 320, 384, 448, 512, 576, 672, 816, 896, 1024 };
+static uint8_t g_medClass[kMaxSmall / 16];   // by (bytes - 1) / 16; set on first use
 
 typedef struct sPage
 {
@@ -51,6 +66,9 @@ typedef struct sPage
 // Empty pages go to a free list and are reused by any class; a chunk goes
 // back to newlib once all its pages are empty.
 #define kChunkPages 32
+// A heap without room for one gives smaller chunks. Not the largest it has:
+// that piece is what the next texture or sound needs.
+static const uint8_t g_chunkPages[] = { kChunkPages, 4, 1 };
 static uint16_t g_freePages;   // head of the free page list (0: none)
 static unsigned g_freePageCount;
 
@@ -59,7 +77,27 @@ static uint16_t g_partial[kClasses];   // head page per class (0: none)
 static unsigned g_slabPages, g_slabUsedBytes;
 
 static inline unsigned page_of(const void *p) { return ((uintptr_t)p & 0x01FFFFFFu) >> kPageShift; }
-static inline unsigned class_size(unsigned cls) { return (cls + 1) * 8; }
+static inline unsigned class_size(unsigned cls)
+{
+   return cls < kFineClasses ? (cls + 1) * 8 : g_medSize[cls - kFineClasses];
+}
+
+// The class of a request of n <= kMaxSmall bytes.
+static inline unsigned class_of(size_t n)
+{
+   if (n <= kMaxFine)
+      return n ? (unsigned)((n - 1) >> 3) : 0;
+   if (!g_medClass[kMaxSmall / 16 - 1])
+   {
+      unsigned i, c = 0;
+      for (i = kMaxFine / 16; i < kMaxSmall / 16; i++)
+      {
+         if ((i + 1) * 16 > g_medSize[c]) c++;
+         g_medClass[i] = (uint8_t)(kFineClasses + c);
+      }
+   }
+   return g_medClass[(n - 1) >> 4];
+}
 
 static void partial_push(unsigned cls, unsigned pg)
 {
@@ -104,13 +142,15 @@ static void free_page_remove(unsigned pg)
 // An empty page: take it from the free list, or get a new chunk.
 static uint8_t *page_get(void)
 {
-   unsigned pg = g_freePages, i, n;
-   uint8_t *mem;
+   unsigned pg = g_freePages, i, n = 0;
+   uint8_t *mem = 0;
    if (!pg)
    {
-      n = kChunkPages;
-      mem = (uint8_t *)memalign(kPageSize, (size_t)n * kPageSize);
-      if (!mem) { n = 1; mem = (uint8_t *)memalign(kPageSize, kPageSize); }
+      for (i = 0; !mem && i < sizeof(g_chunkPages); i++)
+      {
+         n = g_chunkPages[i];
+         mem = (uint8_t *)memalign(kPageSize, (size_t)n * kPageSize);
+      }
       if (!mem) return 0;
       pg = page_of(mem);
       if (!pg) { __real_free(mem); return 0; }   // page 0 is the "none" marker
@@ -146,7 +186,7 @@ static void page_put(unsigned pg)
 
 static void *slab_alloc(size_t n)
 {
-   const unsigned cls = n ? (unsigned)((n - 1) >> 3) : 0;
+   const unsigned cls = class_of(n);
    const unsigned size = class_size(cls);
    unsigned pg = g_partial[cls];
    sPage *p;
@@ -214,13 +254,14 @@ static inline unsigned slab_page(const void *ptr)
 // slab block of the size class of N bytes is remembered with the code that
 // allocated it until it is freed; the census lists the callers that hold
 // the most. operator new passes its own caller (Ps2MallocFrom).
-#define kLeakSlots 16384u
-static struct { void *p, *ra; } g_leak[kLeakSlots];
+#define kLeakSlots 8192u
+typedef struct { void *p, *ra; } sLeak;
+static sLeak *g_leak;   // 64 KB, only while the finder is on
 static unsigned g_leakCls = 0xffffffffu, g_leakLive, g_leakDropped;
 
 static inline unsigned leak_hash(const void *p)
 {
-   return ((unsigned)((uintptr_t)p >> 3) * 2654435761u) >> 18;   // 14 bits
+   return ((unsigned)((uintptr_t)p >> 3) * 2654435761u) >> 19;   // 13 bits
 }
 
 static void leak_add(void *p, void *ra)
@@ -258,9 +299,21 @@ static void leak_remove(void *p)
 void Ps2LeakSetClass(unsigned bytes)
 {
    __malloc_lock(_REENT);
-   memset(g_leak, 0, sizeof(g_leak));
+   g_leakCls = 0xffffffffu;
+   if (bytes && bytes <= kMaxSmall && !g_leak)
+      g_leak = (sLeak *)__real_malloc(kLeakSlots * sizeof(sLeak));
+   if (g_leak)
+   {
+      memset(g_leak, 0, kLeakSlots * sizeof(sLeak));
+      if (bytes && bytes <= kMaxSmall)
+         g_leakCls = class_of(bytes);
+      else
+      {
+         __real_free(g_leak);
+         g_leak = 0;
+      }
+   }
    g_leakLive = g_leakDropped = 0;
-   g_leakCls = (bytes && bytes <= kMaxSmall) ? (bytes - 1u) >> 3 : 0xffffffffu;
    __malloc_unlock(_REENT);
    printf("[mem] leak finder %s (class %u bytes)\n", g_leakCls != 0xffffffffu ? "on" : "off",
           g_leakCls != 0xffffffffu ? class_size(g_leakCls) : 0u);
@@ -332,7 +385,7 @@ static void *malloc_from(size_t n, void *ra)
    if (n > kMaxSmall) return big_malloc(n, ra);
    __malloc_lock(_REENT);
    p = slab_alloc(n);
-   if (p && ((n ? (unsigned)((n - 1) >> 3) : 0u) == g_leakCls)) leak_add(p, ra);
+   if (p && class_of(n) == g_leakCls) leak_add(p, ra);
    __malloc_unlock(_REENT);
    return p ? p : big_malloc(n, ra);
 }
@@ -406,9 +459,9 @@ void *__wrap_realloc(void *ptr, size_t n)
       return q;
    }
    old = class_size(g_pages[pg].cls - 1u);
-   if (n <= old && n > old - 8) return ptr;   // same class
+   if (n <= old && class_of(n) == g_pages[pg].cls - 1u) return ptr;   // same class
    q = malloc_from(n, __builtin_return_address(0));
-   if (!q) return 0;
+   if (!q) return n <= old ? ptr : 0;   // no room for a smaller copy: keep it
    memcpy(q, ptr, old < n ? old : n);
    __wrap_free(ptr);
    return q;
@@ -429,6 +482,7 @@ extern char *__malloc_sbrk_base;
 extern void *__malloc_av_[];
 void Ps2ResCensus(void);
 void Ps2SndCensus(void);
+void Ps2FsReport(void);
 
 static unsigned g_censusPrevUsed[kClasses];
 
@@ -510,7 +564,7 @@ void Ps2MemCensus(void)
    for (i = 0; i < kClasses; ++i)
    {
       const int d = (int)clsUsed[i] - (int)g_censusPrevUsed[i];
-      if (clsUsed[i] * class_size(i) >= (64u << 10) || d > 64 || d < -64)
+      if (clsUsed[i] * class_size(i) >= (64u << 10) || d > 64 || d < -64 || (i >= kFineClasses && clsUsed[i]))
          printf(" %u:%u%+d", class_size(i), clsUsed[i], d);
       g_censusPrevUsed[i] = clsUsed[i];
    }
@@ -521,6 +575,7 @@ void Ps2MemCensus(void)
    leak_report();
    Ps2ResCensus();
    Ps2SndCensus();
+   Ps2FsReport();
    __asm__ volatile("mfc0 %0, $9" : "=r"(t1));
    printf("[mem] census took %u us\n", (t1 - t0) / 295u);
 }

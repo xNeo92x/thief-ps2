@@ -1617,6 +1617,81 @@ int lgd3d_ps2_world_fan(int n, r3s_point **ppl, const float *const *wp, const fl
                             fog_linear_table, fog_linear_distance);
 }
 
+// One polygon of the sky cube (ptdrawhw.c ps2_sky_pass). All of its draw
+// state is set here, nothing is taken from what was drawn before: opaque
+// white, no alpha test, no fog, clamped texture, z test on, z write off, and
+// no clamp to the 2D clip rectangle. v: n corners of x, y, z (r3 projection
+// space) and u, v (0..1 over the picture, moved to the texel centres here).
+// Every corner gets the depth of ps2_sky_mark's polygons (zfar, wmin).
+// Returns the polygon's area on screen in pixels, -1 when it has no texture.
+float lgd3d_ps2_sky_poly(grs_bitmap *bm, int n, const float *v, float zfar, float wmin)
+{
+   sLgd3dVertex vl[16];
+   ushort fan[3 * 14];
+   float proj[8], sz, area = 0.0f;
+   const int level = texture_level;
+   int i, id, count = 0;
+   if (lgd3d_punt_d3d || n < 3 || n > 16 || !ps2_calc_proj(proj, r3d_x_off, r3d_y_off))
+      return -1.0f;
+   Flush();
+   // Before the state is saved: this can load the texture and unload others.
+   texture_level = 0;
+   g_tmgr->set_texture(bm);
+   texture_level = level;
+   id = next_id;
+   if (id < 0 || id >= LGD3D_MAX_TEXTURES || !g_legacyTextures[id])
+      return -1.0f;
+   setz(&vl[0], zfar, wmin);
+   sz = vl[0].sz;
+   for (i = 0; i < n; ++i, v += 5) {
+      const float w = 1.0f / v[2];
+      vl[i].sx = v[0] * w * proj[0] + proj[4];
+      vl[i].sy = v[1] * w * proj[1] + proj[5];
+      vl[i].sz = sz;
+      vl[i].rhw = w;
+      vl[i].color = 0xffffffffu;
+      vl[i].specular = 0xff000000u;
+      vl[i].tu = (v[3] * (float)(bm->w - 1) + 0.5f) / (float)bm->w;
+      vl[i].tv = (v[4] * (float)(bm->h - 1) + 0.5f) / (float)bm->h;
+   }
+   for (i = 2; i < n; ++i) {
+      fan[count++] = 0; fan[count++] = (ushort)(i - 1); fan[count++] = (ushort)i;
+      area += (vl[i - 1].sx - vl[0].sx) * (vl[i].sy - vl[0].sy) -
+              (vl[i].sx - vl[0].sx) * (vl[i - 1].sy - vl[0].sy);
+   }
+   RenderBackendPushDrawState();
+   RenderBackendBindTexture(0, g_legacyTextures[id]);
+   RenderBackendSetSampler(0, FALSE, TRUE);
+   RenderBackendSetBlend(kRenderBackendBlendOpaque);
+   RenderBackendSetAlphaTest(FALSE);
+   RenderBackendSetFog(FALSE, fog_color);
+   RenderBackendSetDepth(TRUE, FALSE);
+   if (!Ps2GsDrawLgd3d(vl, fan, count, FALSE, 0.0f)) {   // without VU1
+      sRenderBackendVertex dst[3 * 14];
+      for (i = 0; i < count; ++i) ModernConvertVertex(&dst[i], &vl[fan[i]]);
+      RenderBackendDraw(kRenderBackendTriangles, dst, count, FALSE);
+   }
+   RenderBackendPopDrawState();
+   return (area < 0.0f ? -area : area) * 0.5f;
+}
+
+// TEMP: the draw state as bits for the [sky] line (backend: Ps2GsStateBits):
+// 12 texture level 1, 13 blending, 14 transparent texture, 15 alpha < 1,
+// 16 fill type, 17 linear z, 18 clip rectangle smaller than the canvas,
+// 19 drawing off, 20 polygon buffer off.
+unsigned lgd3d_ps2_state_bits(void)
+{
+   extern unsigned Ps2GsStateBits(void);
+   return Ps2GsStateBits() |
+          (unsigned)(texture_level != 0) << 12 | (unsigned)(lgd3d_blend != 0) << 13 |
+          (unsigned)(lgd3d_trans != 0) << 14 | (unsigned)(lgd3d_alpha != 255) << 15 |
+          (unsigned)(gr_get_fill_type() != FILL_NORM) << 16 | (unsigned)(zlinear != 0) << 17 |
+          (unsigned)(grd_gc.clip.f.left > 0 || grd_gc.clip.f.top > 0 ||
+                     grd_gc.clip.f.right < fix_make(grd_bm.w, 0) ||
+                     grd_gc.clip.f.bot < fix_make(grd_bm.h, 0)) << 18 |
+          (unsigned)(lgd3d_punt_d3d != 0) << 19 | (unsigned)(lgd3d_punt_buffer != 0) << 20;
+}
+
 // The deferred world list (ptdrawhw.c ps2_world_flush): the projection once
 // per list, the texture state only after a texture change.
 static float ps2_wl_proj[8];

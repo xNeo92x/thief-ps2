@@ -248,6 +248,7 @@ static inline void pcz_end(sPcz *z, int k)
    g_pcz[k] += (d - z->d) & 0x7fffffff; g_pczC[k] += c - z->c;
 }
 static unsigned g_pcT[3];
+int g_ps2PcOn = 0;   // !pc 1: count and print (two writes per second, ~1.5 ms)
 // The counters run only between pc_begin and pc_end and start from 0: a
 // counter that reaches bit 31 raises a performance counter exception that
 // nothing handles (the EE locks up; they also keep running across a
@@ -255,6 +256,7 @@ static unsigned g_pcT[3];
 static void pc_begin(void)
 {
    const unsigned pccr = (1u << 31) | (6u << 15) | (0xFu << 11) | (6u << 5) | (0xFu << 1);
+   if (!g_ps2PcOn) return;
    __asm__ volatile("mtps $0, 0\n sync.p\n mtpc $0, 0\n mtpc $0, 1\n sync.p\n"
                     "mtps %0, 0\n sync.p" : : "r"(pccr));
    g_pcT[0] = 0; g_pcT[1] = 0; g_pcT[2] = pc_cyc();
@@ -267,6 +269,7 @@ static void pc_end(int k)
 {
    static unsigned last;
    const unsigned c = pc_cyc();
+   if (!g_ps2PcOn) return;
    g_pc[k].i += (pc_read0() - g_pcT[0]) & 0x7fffffff;
    g_pc[k].d += (pc_read1() - g_pcT[1]) & 0x7fffffff;
    pc_stop();
@@ -1961,6 +1964,37 @@ void portal_render_scene(Position *pos, float zoom)
      // just go through it all and draw it in any order
      // but we don't draw any objects!
 
+#ifdef DARK_PLATFORM_PS2
+   {
+      // The camera can leave the cells for a few frames (climbing, leaning,
+      // a tight corner). The engine then draws every cell of the level,
+      // without objects and lightmaps. While the camera is still close to the
+      // last cell it was in, start from that cell instead.
+      static int last_cell = CELL_INVALID;
+      static mxs_vector last_vec;
+      if (cell != CELL_INVALID) {
+         last_cell = cell;
+         last_vec = loc->vec;
+      } else {
+         static int prints;   // TEMP
+         const float dx = loc->vec.x - last_vec.x, dy = loc->vec.y - last_vec.y,
+                     dz = loc->vec.z - last_vec.z;
+         if (last_cell != CELL_INVALID && last_cell < wr_num_cells &&
+             dx*dx + dy*dy + dz*dz < 8.0f * 8.0f)
+            cell = last_cell;
+         PS2_ZONE_COUNT("p:nocell", 1);   // TEMP
+         if (prints < 60) {
+            ++prints;
+            printf("[view] camera in no cell at %d.%02d %d.%02d %d.%02d, drawn from cell %d\n",
+                   (int)loc->vec.x, abs((int)(loc->vec.x * 100.0f) % 100),
+                   (int)loc->vec.y, abs((int)(loc->vec.y * 100.0f) % 100),
+                   (int)loc->vec.z, abs((int)(loc->vec.z * 100.0f) % 100),
+                   cell == CELL_INVALID ? -1 : cell);
+         }
+      }
+   }
+#endif
+
    if (cell == CELL_INVALID) {
       bool save_state = punt_hardware_lighting;
 
@@ -1981,8 +2015,14 @@ void portal_render_scene(Position *pos, float zoom)
          r3_end_block();
          CLIP_DATA(wr_cell[i]) = PortalClipRectangle(0,0, grd_bm.w, grd_bm.h);
          draw_region(i);
+#ifdef DARK_PLATFORM_PS2
+         ps2_world_flush();   // the deferred polygons use the cell's points
+#endif
          free_cell(wr_cell[i]);
       }
+#ifdef DARK_PLATFORM_PS2
+      ps2_sky_pass();
+#endif
       punt_hardware_lighting = save_state;
       goto cleanup;
    }

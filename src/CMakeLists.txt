@@ -238,9 +238,14 @@ endif()
 
 if(DARK_PLATFORM_PS2)
   include("${PROJECT_SOURCE_DIR}/cmake/ps2_irx.cmake")
-  target_sources(thief2 PRIVATE entry/ps2_main.cpp entry/ps2_alloc.c entry/ps2_unaligned.c entry/ps2_watchdog.c entry/ps2_cmdchan.cpp ${DARK_PS2_IRX_SOURCES})
+  target_sources(thief2 PRIVATE entry/ps2_main.cpp entry/ps2_alloc.c entry/ps2_unaligned.c entry/ps2_watchdog.c entry/ps2_cmdchan.cpp entry/ps2_dblcount.c ${DARK_PS2_IRX_SOURCES})
   # Small-block allocator (src/entry/ps2_alloc.c).
   target_link_options(thief2 PRIVATE -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=malloc_usable_size,--wrap=sceSifCallRpc)
+  # TEMP: counts the software double routines (src/entry/ps2_dblcount.c).
+  foreach(f __adddf3 __subdf3 __muldf3 __divdf3 __eqdf2 __nedf2 __gtdf2 __gedf2 __ltdf2 __ledf2
+            __extendsfdf2 __truncdfsf2 __fixdfsi __floatsidf sqrt floor atan2 pow)
+    target_link_options(thief2 PRIVATE -Wl,--wrap=${f})
+  endforeach()
   target_link_libraries(thief2 PRIVATE fileXio patches -ldebug kernel)
   set_target_properties(thief2 PROPERTIES OUTPUT_NAME thief SUFFIX ".elf")
 else()

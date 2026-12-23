@@ -22,6 +22,7 @@
 #include <objedit.h>
 #include <appsfx.h>
 #include <schprop.h>
+#include <schbase.h>
 #include <iobjnet.h>
 #include <netman.h>
 #include <lazyagg.h>
@@ -66,6 +67,18 @@ int        g_SndWatchHandle = -1;
 // TBD : Should be in module more closely related to the types themselves?
 // TBD : Maybe make function to initialize with (possibly dynamic) values.
 int gSoundTypeCaps[] = { 4, 4, 4, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 };
+
+// The caps that go with a number of channels (the audio options' rule; the
+// PS2 also applies it at start-up).
+void SndSetTypeCaps(int channels)
+{
+   const int cap = channels > 12 ? 6 : 4;
+
+   for (int i = 0; i < kNumSchemaTypes; i++)
+      gSoundTypeCaps[i] = cap;
+   if (channels > 8)
+      gSoundTypeCaps[kSchemaTypeAmbient] = channels > 12 ? 10 : 8;
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

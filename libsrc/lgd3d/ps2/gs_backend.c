@@ -1309,6 +1309,16 @@ void RenderBackendPopDrawState(void)
 }
 void RenderBackendSetDepth(int compareEnabled, int writeEnabled)
 { G.st.depthCompare = compareEnabled; G.st.depthWrite = writeEnabled; }
+// TEMP: the draw state as bits for the [sky] line (ptdrawhw.c): 0-3 blend
+// mode, 4 alpha test, 5 z test, 6 z write, 7 fog, 8 repeating texture,
+// 9 not the frame's draw buffer.
+unsigned Ps2GsStateBits(void)
+{
+   return ((unsigned)G.st.blend & 15u) | (unsigned)(G.st.alphaTest != 0) << 4 |
+          (unsigned)(G.st.depthCompare != 0) << 5 | (unsigned)(G.st.depthWrite != 0) << 6 |
+          (unsigned)(G.st.fog != 0) << 7 | (unsigned)(G.st.wrap[0] != 0) << 8 |
+          (unsigned)(G.fbp != (int)(G.gs->ScreenBuffer[0] / 8192)) << 9;
+}
 void RenderBackendSetBlend(int blendMode) { G.st.blend = blendMode; }
 void RenderBackendSetAlphaTest(int enabled) { G.st.alphaTest = enabled; }
 void RenderBackendSetSampler(int level, int wrap, int smooth)
@@ -3503,6 +3513,16 @@ static void prof_tick(void)
 #endif
 }
 
+// TEMP: every write to stdout is an IOP call of ~0.76 ms, and line by line
+// the report took 19-26 ms of one frame every five seconds: a hitch of its
+// own. It now leaves in pieces of one network packet each.
+static void report_buffered(int on)
+{
+   static char packet[1400], line[1024];
+   if (on) setvbuf(stdout, packet, _IOFBF, sizeof(packet));
+   else setvbuf(stdout, line, _IOLBF, sizeof(line));   // writes the rest out
+}
+
 static void perf_report(void)
 {
    uint32_t now = perf_ticks();
@@ -3516,16 +3536,17 @@ static void perf_report(void)
       P.start = now;
       return;
    }
+   report_buffered(1);
    printf("[perf] convRows=%d rows=%ums upload=%ums sprite=%ums linear=%d ", g_convRows,
           (unsigned)(g_tRows / 294912u), (unsigned)(g_tUpload / 294912u), (unsigned)(g_tSprite / 294912u), g_lutLinear);
    g_convRows = 0; g_tRows = g_tUpload = g_tSprite = 0;
    { extern void Ps2SndReport(void); Ps2SndReport(); }   // TEMP
    { extern void Ps2RpcReport(void); Ps2RpcReport(); }   // TEMP
    { extern void Ps2AllocStats(unsigned *, unsigned *); unsigned pg, sb; struct mallinfo mi = mallinfo(); Ps2AllocStats(&pg, &sb); printf("[heap] used=%d arena=%d brk=%p slabPages=%u slabUsed=%u ", mi.uordblks, mi.arena, sbrk(0), pg, sb); }
-   {  // TEMP: [mem] census every 10 s (ps2_alloc.c)
+   {  // TEMP: [mem] census once a minute, it takes ~28 ms (ps2_alloc.c)
       extern void Ps2MemCensus(void);
       static unsigned censusSec;
-      if (++censusSec >= 10) { censusSec = 0; printf("\n"); Ps2MemCensus(); }
+      if (++censusSec >= 60) { censusSec = 0; printf("\n"); Ps2MemCensus(); }
    }
    { extern void Ps2UnalignedStats(uint32_t *, uint32_t *, uint32_t *); uint32_t n, pc, c; Ps2UnalignedStats(&n, &pc, &c); if (n) printf("[ua] total=%u top=%08x:%u ", (unsigned)n, (unsigned)pc, (unsigned)c); }
    { extern unsigned Ps2StackUsed(void); printf("[stack] %u ", Ps2StackUsed()); }
@@ -3546,6 +3567,7 @@ static void perf_report(void)
      g_zFlush = g_zFlushN = g_zUp = g_zUpN = g_zVerts = g_zVertsN = g_zUpBytes = 0;
      g_drawCycles = g_drawCalls = 0; }
    { extern void Ps2ZoneReport(void); Ps2ZoneReport(); }
+   { extern void Ps2DblReport(void); Ps2DblReport(); }   // TEMP
    {
       sGsTex *t; unsigned n = 0, bytes = 0, grey = 0, small = 0;
       for (t = G.lruHead; t; t = t->next) {
@@ -3570,6 +3592,7 @@ static void perf_report(void)
    printf("[perf] 1s: presents=%d full=%d rects=%d canvas=%d rectRows=%d | ms conv=%u flush=%u vsync=%u blit=%u\n",
           P.presents, P.full, P.rects, P.canvas, P.rectArea,
           P.conv / 294912u, P.flush / 294912u, P.vsync / 294912u, P.blit / 294912u);
+   report_buffered(0);
    memset(&P, 0, sizeof(P));
    P.start = now;
    prof_tick();
@@ -3669,8 +3692,10 @@ static void present_frame(void)
    g_blitWaited = 0;
    {  // TEMP: stutter: the longest frame and frames over 50 ms per second
       const uint32_t frameMs = (t0 - lastPresent) / 294912u;
+      extern void Ps2ZoneFrame(unsigned);   // ps2_watchdog.c
       if (frameMs > g_dbgMaxMs) g_dbgMaxMs = frameMs;
       if (frameMs > 50) ++g_dbgHitches;
+      Ps2ZoneFrame(frameMs);
    }
    lastPresent = t0;
    g_dbgWorkMs += work / 294912u; ++g_dbgFrames;

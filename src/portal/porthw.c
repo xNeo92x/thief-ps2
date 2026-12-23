@@ -39,7 +39,29 @@ struct porthw_elem {
    char u0, v0;         // offset within texture
    uchar flags;         // are we dynamic?
    uchar texture_index;
+#ifdef DARK_PLATFORM_PS2
+   float su, sv, ou, ov;   // the lightmap's place on the page, see below
+#endif
 };
+
+#ifdef DARK_PLATFORM_PS2
+// The GS filters in steps of 1/16 texel and rounds down.  Most polygons end
+// exactly on the border of their lightmap, and there the smallest rounding
+// error mixed in 1/16 of the lightmap that lies next to it on the page: bright
+// dots along the edges in dark rooms.  So a lightmap is read from 1/16 inside
+// its first texel to exactly its last one, which leaves 1/16 texel of room for
+// errors on both sides.  !lminset 0 = as the original.
+int g_ps2LmInset = 1;
+#define LM_STEP (1.0f / 16.0f)
+
+static void lm_inset(porthw_elem *elem, int w, int h)
+{
+   elem->su = w > 1 ? 1.0f - LM_STEP / (w - 1) : 1.0f;
+   elem->sv = h > 1 ? 1.0f - LM_STEP / (h - 1) : 1.0f;
+   elem->ou = w > 1 ? LM_STEP : 0.5f * LM_STEP;
+   elem->ov = h > 1 ? LM_STEP : 0.5f * LM_STEP;
+}
+#endif
 
 struct porthw_strip {
    int elem_index;
@@ -348,6 +370,9 @@ static void porthw_alloc_lightmap(PortalLightMap *lt, short *ptr)
       strip = alloc_strip(texture, h);
    }
    elem = alloc_elem(texture, texture_index, strip, w, ptr);
+#ifdef DARK_PLATFORM_PS2
+   lm_inset(elem, lt->w, lt->h);
+#endif
    bits = texture->bits + elem->u0 * sizeof(LightmapEntry) + elem->v0 * texture->bm->row;
    portsurf_update_bits(bits, texture->bm->row, lt);
    texture->flags |= HWF_UPDATED;
@@ -519,6 +544,11 @@ void porthw_preload_lightmap(
 
    if (render->cached_surface == 0) {
       porthw_alloc_lightmap(lt, &render->cached_surface);
+      // Too big for a page (water in five of the original missions): drawn
+      // without a lightmap.  Element 0 was never set, and its texture_index
+      // led anywhere.
+      if (render->cached_surface == 0)
+         return;
       elem = &elem_list[render->cached_surface];
    } else {
       elem = &elem_list[render->cached_surface];
@@ -559,5 +589,14 @@ void porthw_get_cached_lightmap(hw_render_info *hw,
       hw->lm = texture_list[elem->texture_index].bm;
       hw->lm_u0 = elem->u0 + 0.5f;
       hw->lm_v0 = elem->v0 + 0.5f;
+#ifdef DARK_PLATFORM_PS2
+      if (g_ps2LmInset) {
+         hw->lm_su = elem->su; hw->lm_sv = elem->sv;
+         hw->lm_ou = elem->ou; hw->lm_ov = elem->ov;
+      } else {
+         hw->lm_su = hw->lm_sv = 1.0f;
+         hw->lm_ou = hw->lm_ov = 0.0f;
+      }
+#endif
    }
 }

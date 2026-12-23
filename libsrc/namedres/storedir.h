@@ -11,6 +11,13 @@ enum class eExistenceState
 	kExistenceUnchecked
 };
 
+enum class eListingState
+{
+	kNotListed,
+	kListed,         // m_pStreamTable knows every file of the directory
+	kListingFailed   // ask the device for each name
+};
+
 class cDirectoryStorage : public cStorageBase
 {
 public:
@@ -48,6 +55,7 @@ private:
 	void EnumerateLevelHelper(cFilePath* pPath, tStoreLevelEnumCallback callback, bool bAbsolute, bool bRecurse, void* pClientData);
 	void EnumerateStreamHelper(cFilePath* pPath, tStoreLevelEnumCallback callback, bool bAbsolute, bool bRecurse, void* pClientData);
 	void EnumerateStreamPath(cFilePath* pPath, tStoreLevelEnumCallback callback, bool bAbsolute, void* pClientData);
+	void ListStreams();
 
 private:
 	cFilePath* m_pFilePath;
@@ -56,6 +64,7 @@ private:
 	cStorageHashByName* m_pSubstorageTable;
 	cStreamHashByName* m_pStreamTable;
 	eExistenceState m_Exists;
+	eListingState m_Listing;
 	IStoreManager* m_pStoreManager;
 	unsigned int m_fFlags;
 };
