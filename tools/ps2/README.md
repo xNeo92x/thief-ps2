@@ -44,7 +44,7 @@ from the git history, so a shallow clone is not enough.
 | `widen` | `ps2_widen` (`ptdrawhw.c`): widened polygons never get smaller |
 | `donors` | the property donor cache against a plain search, while objects and links change |
 | `fuzz` | the script interpreter against its slow, exact path: 600,000 random programs |
-| `input` | the input binder, old against new, with random commands and every stick position |
+| `input` | the input binder, old against new, with random commands, every stick position and 180,000 key and button events in the game's layout |
 | `dirs` | folder lists and path conversion, old against new |
 | `archive` | every entry of the `.crf` archives by checksum, with the drive module missing, working and failing at times; streams and loads mixed |
 | `sound` | archive, streams, decoder, ring and mixer together, against a plain decoder |
@@ -54,7 +54,9 @@ from the git history, so a shallow clone is not enough.
 | `lightmaps` | which lightmap corners the GS would read from a neighbour |
 
 A test for new code: a program in `pctests/`, a function `t_name` in `run.sh`
-and its name in `FREE` or `DATA`.
+and its name in `FREE` or `DATA`. Then put an error into the new code once and
+see whether the test notices it; all but `cracks` and
+`lightmaps`, which measure, passed that check.
 
 `pctests/levels.py` also stands alone: it lists lightmaps over 64 texels and
 T-junctions of a level.

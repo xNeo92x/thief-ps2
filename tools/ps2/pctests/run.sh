@@ -76,7 +76,10 @@ t_input() {   # the input binder, old against new
    for s in 1 2 3 4 5 6; do timeout 60 ./test_new $s > new.$s.txt 2> new.$s.err & (timeout 60 ./test_old $s > old.$s.txt 2> old.$s.err; echo $? > old.$s.end) & timeout 90 ./test_new $s wild > wild.$s.txt 2> wild.$s.err & done; all || { echo "the new code failed"; r=1; }
    for s in 1 2 3 4 5 6; do   # the old code dies on some inputs (endless aliases): then its text is the beginning of the new one's
       if [ "$(cat old.$s.end)" = 0 ]; then n=$((n+1)); cmp old.$s.txt new.$s.txt || r=1; else cmp -n "$(stat -c %s old.$s.txt)" old.$s.txt new.$s.txt || r=1; fi; done
-   echo "6 seeds, $n with the old code alive to the end, $(cat new.*.txt | wc -l) lines: $([ $r = 0 ] && echo same || echo DIFFERENT)"; return $r
+   # keys, mouse and pad buttons with the game's layout: here both have to live to the end
+   for s in 1 2 3 4 5 6; do for v in new old; do timeout 60 ./test_$v $s buttons > buttons_$v.$s.txt 2> buttons_$v.$s.err & done; done; all || { echo "the button test died"; r=1; }
+   for s in 1 2 3 4 5 6; do cmp buttons_old.$s.txt buttons_new.$s.txt || r=1; done
+   echo "6 seeds, $n with the old code alive to the end, $(cat new.*.txt | wc -l) lines, buttons $(cat buttons_new.*.txt | wc -l) lines: $([ $r = 0 ] && echo same || echo DIFFERENT)"; return $r
 }
 t_dirs() {   # folder lists: same answers as before, fewer questions to the disc
    local D=$B/dirs/data; mkdir -p "$D"/{RES/tief,SAVES,LEER}; printf dark > "$D/DARK.GAM"; printf foo > "$D/Foo.wav"; printf ab > "$D/a b.txt"; printf x > "$D/noext"; printf crf > "$D/RES/snd.crf"; printf w > "$D/RES/windlp1.wav"; printf drin > "$D/RES/tief/drin.wav"

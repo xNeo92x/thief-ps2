@@ -20,11 +20,35 @@ extern "C" void LGAPI _AddToAggregate(IUnknown*, const sAggAddInfo* p, unsigned 
 static cOuter g_outer;
 static const GUID IID_NULL_{};
 extern "C" const GUID IID_IInputBinder; const GUID IID_IInputBinder{1,2,3,{4}};
+// keys, mouse and pad buttons with the game's own layout: pressed and released in any order, several at once, also twice in a row
+static void Buttons(IInputBinder* b, std::mt19937& rng) {
+  tBindHandler h; b->GetHandler(&h);
+  const char* binds[][2] = { {"w","+walkfast"}, {"s","+back"}, {"a","+moveleft"}, {"x","+jump"}, {"x+shift","crouch toggle"}, {"w+ctrl","+forward"}, {"a+alt","mode x"}, {"z","walk 2"}, {"mouse1","+use_weapon"}, {"mouse2","+forward 2"},
+    {"mouse4","-forward"}, {"mouse_wheel","walk"}, {"joy_hatup","+forward"}, {"joy1","+back"}, {"pad_a","+jump"}, {"pad_b","crouch"}, {"pad_x","+use_item"}, {"pad_rt","+use_weapon"}, {"pad_lt","+block"}, {"pad_lb","+gamepad_lean"},
+    {"pad_dpad_up","gamepad_cycle_weapon 1"}, {"pad_dpad_left","+moveleft"}, {"pad_dpad_right","-moveleft"}, {"pad_rightstick","gamepad_force_sneak"}, {"pad_view","automap"}, {"pad_y","walk 3 ; +forward ; crouch"} };
+  for (auto& p : binds) { const BOOL r = b->Bind(p[0], p[1]); char t[128] = ""; b->QueryBind(p[0], t, 128); printf("bind %s: %d '%s'\n", p[0], (int)r, t); }
+  const short scan[] = { 17, 31, 30, 45, 44, 17, 31, 30, 29, 157, 42, 54, 56, 184, 58 };   // w s a x z, twice the first ones, then ctrl, shift, alt, caps lock
+  for (int i = 0; i < 30000; ++i) {
+    union { uiEvent any; uiJoyEvent joy; uiMouseEvent mouse; } e; memset(&e, 0, sizeof(e)); const int what = rng() % 8, down = rng() & 1;
+    if (what < 4) { e.any.type = UI_EVENT_JOY; e.joy.action = down ? 3 : 1; e.joy.joynum = (what ? GAMEPAD_UI_EVENT_MARKER : 0) | rng() % 28; }
+    else if (what == 4) { e.any.type = UI_EVENT_KBD_RAW; e.any.subtype = scan[rng() % (sizeof(scan) / sizeof(*scan))]; e.any.data[0] = down; }
+    else if (what == 5) { e.any.type = UI_EVENT_KBD_COOKED; e.any.subtype = "wsaxzWSAX1"[rng() % 10] | down << 8 | (rng() % 4 ? 0 : 0x1000); }
+    else if (what == 6) { e.any.type = UI_EVENT_MOUSE; e.mouse.action = 1 << rng() % 8; if (rng() % 4 == 0) { e.mouse.action = 0x80; e.mouse.wheel = (int)(rng() % 5) - 2; } }
+    else { e.any.type = UI_EVENT_JOY; e.joy.joynum = 2; e.joy.joypos.x = (int)(rng() % 3) - 1; e.joy.joypos.y = (int)(rng() % 3) - 1; }
+    printf("event %d %d %d\n", what, e.any.subtype, e.any.type == UI_EVENT_JOY ? e.joy.joynum : (int)e.any.data[0]);
+    const int r = h(&e.any); printf("  = %d\n", r);
+    if (rng() % 50 == 0) for (auto* v : { "forward", "sidestep", "crouch", "walk", "jump" }) { char t[64]; b->GetVarValue(v, t, 64); printf("  %s '%s'\n", v, t); } }
+  printf("buttons: %ld calls, checksum %lx\n", g_calls, g_hash);
+}
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOFBF, 1 << 20);
+  for (const char* k = "w\021s\037a\036x\055z\054"; *k; k += 2) { kb_cnv_table[(int)k[1]][0] = k[0]; kb_cnv_table[(int)k[1]][1] = k[0] - 32; }   // key and scan code
   IInputBinder* b = nullptr; _CreateInputBinder(IID_NULL_, &b, &g_outer);
   static IB_var vars[] = { {"gamepad_forward","0",0,Cb,IBAddActiveAgg}, {"gamepad_sidestep","0",0,Cb,IBAddActiveAgg}, {"gamepad_turn","0",0,Cb,nullptr}, {"gamepad_look","0",0,Cb,nullptr},
-    {"forward","0",0,Cb,IBAddActiveAgg}, {"freelook","1",0,Cb,nullptr}, {"crouch","0",0,Cb,nullptr}, {"walk","1.0",0,Cb,nullptr}, {"mode","a b;c",0,Cb,nullptr}, {"leer","",0,Cb,nullptr}, {"",""} };
+    {"forward","0",0,Cb,IBAddActiveAgg}, {"freelook","1",0,Cb,nullptr}, {"crouch","0",0,Cb,nullptr}, {"walk","1.0",0,Cb,nullptr}, {"mode","a b;c",0,Cb,nullptr}, {"leer","",0,Cb,nullptr},
+    {"sidestep","0",0,Cb,IBAddActiveAgg}, {"jump","0",0,Cb,nullptr}, {"gamepad_lean","0",0,Cb,nullptr}, {"gamepad_force_sneak","0",0,Cb,nullptr},
+    {"+walkfast","+forward 4",IBFLAG_ALIAS,nullptr,nullptr}, {"-walkfast","-forward 4",IBFLAG_ALIAS,nullptr,nullptr}, {"+back","+forward -2",IBFLAG_ALIAS,nullptr,nullptr}, {"-back","-forward -2",IBFLAG_ALIAS,nullptr,nullptr},
+    {"+moveleft","+sidestep -1",IBFLAG_ALIAS,nullptr,nullptr}, {"-moveleft","-sidestep -1",IBFLAG_ALIAS,nullptr,nullptr}, {"",""} };
   b->Init(vars, nullptr); b->SetMasterProcessCallback(Master); b->SetValidEvents(0xffffffff);
   auto cmd = [&](const char* c) { const char* r = b->ProcessCmd(c); if (g_log) printf("> %s\n  = %s\n", c, r ? r : "(nothing)"); H(r ? r : "-"); };
   for (auto* c : { "bind w +forward", "bind s +forward -1.0", "bind pad_left_x gamepad_sidestep", "bind pad_left_y gamepad_forward", "bind pad_right_x gamepad_turn", "bind pad_right_y \"gamepad_look\"",
@@ -34,8 +58,9 @@ int main(int argc, char** argv) {
       "echo a b c d e f g h i j k l m n o p q r s t u v w x y z 1 2 3 4 5 6 7 8 9", "bind q \"echo a very long command with many words and even more of them here\"", "bind q" }) cmd(c);
   for (auto* v : { "freelook", "FREELOOK", "walk", "mode", "leer", "gibtsnicht", "lauf", "forward", "gamepad_look" }) for (int len : { 64, 5, 1 }) { char t[65]; memset(t, '#', 65); t[64] = 0; b->GetVarValue(v, t, len); printf("value %s (%d) '%s'\n", v, len, t); H(t); }
   for (auto* v : { "-0.5", "1e5", "0x10", "3.25000000", "walk", "+1", "1 2", "\"5\"", "7;8" }) { std::string c = std::string("freelook ") + v; b->ProcessCmd(c.c_str()); char t[64]; b->GetVarValue("freelook", t, 64); printf("freelook %s -> '%s'\n", v, t); H(t); }
-  // fuzz: random commands of known pieces
   std::mt19937 rng(argc > 1 ? atoi(argv[1]) : 1);
+  if (argc > 2 && !strcmp(argv[2], "buttons")) { Buttons(b, rng); fflush(stdout); b->Term(); return 0; }
+  // fuzz: random commands of known pieces
   const char* bits[] = { "bind", "unbind", "ibset", "echo", "alias", "forward", "+forward", "-forward", "freelook", "walk", "$walk", "$freelook", "$mode", "$leer", "$nix", "toggle", "delta", "abs", "1.5", "-2", "0", "w", "e", "pad_a", "pad_b", "x+ctrl", "control:", ";", "=", "\"", "\"a b\"", "\"echo $walk\"", " ", "  ", "wort", "crouch", "lauf", "gamepad_turn", "joy1", "mouse1" };
   g_log = true;
   // wild = everything (only the new code survives that), else without what
