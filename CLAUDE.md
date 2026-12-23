@@ -81,6 +81,10 @@ reached only the main menu. Its fixes are **checked on the PC only**.
   `wrfunc.c`, `sphrcst.cpp`, `!sphfar`), the second light ray only if an object
   shadow property exists (`objlight.c`). `[dbl]` counts the software doubles
   left (TEMP, `ps2_dblcount.c`).
+- **PC tests and analysis tools** are in the repository since 2026-12-23, see
+  `tools/ps2/README.md`. `tools/ps2/pctests/run.sh` runs all 17 tests in ~40 s
+  (game data from `~/thief_gold`). Run it after every change to the files it
+  covers, and extend it. `analysis/runlog.py` evaluates the output of a run.
 - **Next on hardware:** restart from the in-game menu, quitting, the edges with
   `!lminset`/`!widen` 0 and 1, `[wr]`, `[dbl]`, `o:shadowrays`, `sph:exact`.
 - **Next on the PC:**

@@ -104,6 +104,11 @@ PS2DEV=~/ps2dev tools/ps2/build_ps2.sh      # -> build-ps2/thief.elf
 A Windows build recipe is in `tools/ps2/build_ps2.ps1` and
 [docs/ps2-port.md](docs/ps2-port.md).
 
+Large parts of the port can be tested without a console. `tools/ps2/pctests/run.sh`
+compiles its sources for the PC and checks them against the original code, in
+about 40 seconds. [tools/ps2/README.md](tools/ps2/README.md) describes the tests
+and the analysis tools.
+
 ## Running on a PS2
 
 1. Format a USB stick as FAT32 or exFAT and create a `THIEF/` folder on it.
