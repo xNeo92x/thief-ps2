@@ -1,11 +1,8 @@
 # PlayStation 2 (Emotion Engine) cross toolchain for ps2dev/ps2sdk.
 #
-# STATUS: all platform layers have PS2 implementations (GS renderer,
-# libpad input, audsrv mixer, BDM/newlib file I/O; see docs/ps2-port.md), but
-# the tree has never been built with this toolchain.  Expect a first round of
-# compile fixes.  Mission scripts (.osm) still need native replacements (P4).
-#
 #   cmake -B build-ps2 -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/ps2.toolchain.cmake
+#
+# or simply tools/ps2/build_ps2.sh.  See docs/ps2-port.md for the port itself.
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR mips64r5900el)
 
@@ -39,8 +36,10 @@ set(CMAKE_C_FLAGS_INIT   "${_ps2_flags}")
 set(CMAKE_CXX_FLAGS_INIT "${_ps2_flags}")
 # Release: -Os, not CMake's -O3. The EE has 32 MB for code, data and heap;
 # -O3 made the code 7.8 MB, -Os 5.2 MB (-O2: 7.1 MB).
-set(CMAKE_C_FLAGS_RELEASE_INIT   "-Os -DNDEBUG")
-set(CMAKE_CXX_FLAGS_RELEASE_INIT "-Os -DNDEBUG")
+# As cache entries, not as CMAKE_C_FLAGS_RELEASE_INIT: CMake appends its own
+# "-O3 -DNDEBUG" to that one, and the last -O wins.
+set(CMAKE_C_FLAGS_RELEASE   "-Os -DNDEBUG" CACHE STRING "Flags for C in Release builds")
+set(CMAKE_CXX_FLAGS_RELEASE "-Os -DNDEBUG" CACHE STRING "Flags for C++ in Release builds")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-T${PS2SDK}/ee/startup/linkfile -L${PS2SDK}/ee/lib -L${PS2SDK}/ports/lib -L${PS2DEV}/gsKit/lib -Wl,--gc-sections")
 
 include_directories(SYSTEM ${PS2SDK}/ee/include ${PS2SDK}/common/include ${PS2SDK}/ports/include ${PS2DEV}/gsKit/include)

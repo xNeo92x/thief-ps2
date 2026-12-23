@@ -85,6 +85,10 @@ reached only the main menu. Its fixes are **checked on the PC only**.
   `tools/ps2/README.md`. `tools/ps2/pctests/run.sh` runs all 17 tests in ~40 s
   (game data from `~/thief_gold`). Run it after every change to the files it
   covers, and extend it. `analysis/runlog.py` evaluates the output of a run.
+- **New build folders** got CMake's `-O3` on top of `-Os` (text 8.1 MB, too much
+  for the PS2's memory; older folders kept the right flags in their cache). Fixed
+  in `cmake/ps2.toolchain.cmake`: a fresh clone builds build 376 again (text
+  5.4 MB, every symbol of the same size) and passes all PC tests.
 - **Next on hardware:** restart from the in-game menu, quitting, the edges with
   `!lminset`/`!widen` 0 and 1, `[wr]`, `[dbl]`, `o:shadowrays`, `sph:exact`.
 - **Next on the PC:**
